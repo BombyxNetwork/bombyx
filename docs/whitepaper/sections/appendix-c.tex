@@ -1,0 +1,38 @@
+\section{Proof-System Parameters}
+
+These parameters underlie the security ledger of \cref{tab:ledger}.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Proof-level parameters. Every level uses a degree-four extension
+(approximately $2^{256}$); level 0 has at most $2^{18}$ rows and the routed
+wire count is 80.}
+\begin{tabular}{@{}clrrrr@{}}
+\toprule
+Level & Repeated challenge & Repetitions & Rate bits & PoW bits & Queries \\
+\midrule
+0 & LogUp & 6 & 2 & 20 & 90 \\
+1 & Permutation & 5 & 3 & 20 & 60 \\
+2 & Permutation & 5 & 5 & 25 & 35 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Digest and challenger parameters.}
+\begin{tabular}{@{}p{.42\linewidth}p{.52\linewidth}@{}}
+\toprule
+Component & Parameter \\
+\midrule
+Poseidon digest & 6 field elements (384 bits) \\
+Poseidon capacity & 6 field elements (384 bits) \\
+Poseidon rate & Reduced from 8 to 6 field elements \\
+Outer Merkle hash & 48-byte BLAKE3 XOF \\
+Outer challenger capacity & 6 field elements \\
+Public-data commitment & Six 16-byte XOF outputs, each reduced modulo $p$ \\
+\bottomrule
+\end{tabular}
+\end{table}

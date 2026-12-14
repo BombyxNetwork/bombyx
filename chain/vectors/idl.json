@@ -1,0 +1,258 @@
+{
+  "about": "Contract IDL (token example): instruction data encoding, invalid argument values, event log decoding, program/PDA ids",
+  "deposits": {
+    "account": [
+      {
+        "atoms": "400000",
+        "data_len": 0
+      },
+      {
+        "atoms": "442000",
+        "data_len": 42
+      },
+      {
+        "atoms": "4496000",
+        "data_len": 4096
+      }
+    ],
+    "deploy": [
+      {
+        "atoms": "833000",
+        "code_len": 0
+      },
+      {
+        "atoms": "933000",
+        "code_len": 100
+      },
+      {
+        "atoms": "4929000",
+        "code_len": 4096
+      }
+    ]
+  },
+  "encode": [
+    {
+      "args": {
+        "amount": "258"
+      },
+      "data": "030201000000000000",
+      "instruction": "transfer"
+    },
+    {
+      "args": {
+        "amount": "18446744073709551615"
+      },
+      "data": "03ffffffffffffffff",
+      "instruction": "transfer"
+    },
+    {
+      "args": {
+        "amount": "0"
+      },
+      "data": "020000000000000000",
+      "instruction": "mint_to"
+    },
+    {
+      "args": {
+        "authority": "abababababababababababababababababababababababababababababababab",
+        "decimals": "8",
+        "tag": "text:SILK"
+      },
+      "data": "000453494c4babababababababababababababababababababababababababababababababab08",
+      "instruction": "init_mint"
+    },
+    {
+      "args": {
+        "authority": "abababababababababababababababababababababababababababababababab",
+        "decimals": "255",
+        "tag": "hex:"
+      },
+      "data": "0000ababababababababababababababababababababababababababababababababff",
+      "instruction": "init_mint"
+    },
+    {
+      "args": {
+        "owner": "abababababababababababababababababababababababababababababababab"
+      },
+      "data": "01abababababababababababababababababababababababababababababababab",
+      "instruction": "init_account"
+    }
+  ],
+  "events": [
+    {
+      "event": {
+        "fields": [
+          [
+            "from",
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          [
+            "to",
+            "0202020202020202020202020202020202020202020202020202020202020202"
+          ],
+          [
+            "amount",
+            "7"
+          ]
+        ],
+        "name": "transfer"
+      },
+      "log": "4556547472616e73666572010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020700000000000000"
+    },
+    {
+      "event": {
+        "fields": [
+          [
+            "mint",
+            "0303030303030303030303030303030303030303030303030303030303030303"
+          ],
+          [
+            "to",
+            "0404040404040404040404040404040404040404040404040404040404040404"
+          ],
+          [
+            "amount",
+            "18446744073709551615"
+          ]
+        ],
+        "name": "mint"
+      },
+      "log": "4556546d696e740000000003030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404ffffffffffffffff"
+    },
+    {
+      "event": null,
+      "log": "4556547472616e736665720101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020202020202020202020202020202020207000000000000"
+    },
+    {
+      "event": null,
+      "log": "4556546e6f706500000000"
+    },
+    {
+      "event": null,
+      "log": "4c4f477472616e73666572"
+    }
+  ],
+  "format": "bombyx-vectors/1",
+  "idl": "{\"bombyx_idl\":1,\"name\":\"bombyx-example-token\",\"version\":\"0.1.0\",\"instructions\":[{\"tag\":0,\"name\":\"init_mint\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"tag\",\"type\":\"bytes(32)\"},{\"name\":\"authority\",\"type\":\"id\"},{\"name\":\"decimals\",\"type\":\"u8\"}]},{\"tag\":1,\"name\":\"init_account\",\"accounts\":[{\"name\":\"mint\",\"writable\":false,\"signer\":false},{\"name\":\"account\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"owner\",\"type\":\"id\"}]},{\"tag\":2,\"name\":\"mint_to\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":3,\"name\":\"transfer\",\"accounts\":[{\"name\":\"from\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":4,\"name\":\"burn\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"from\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]}],\"events\":[{\"name\":\"mint\",\"topic\":\"6d696e7400000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"transfer\",\"topic\":\"7472616e73666572\",\"fields\":[{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"burn\",\"topic\":\"6275726e00000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]}],\"errors\":[]}",
+  "ids": {
+    "loader": "78f104f28948dcb76612f60d898631ea395977e0b8e041f72e5d8122d9f7434c",
+    "pda": [
+      {
+        "id": "974494bbe943e53541b7d0e1b9171b465c9b05244e912b30912ae3aa9e6ab8bd",
+        "program": "1111111111111111111111111111111111111111111111111111111111111111",
+        "seeds": [
+          "7661756c74",
+          "22222222"
+        ],
+        "seeds_hex": "02057661756c740422222222"
+      }
+    ],
+    "program_id": [
+      {
+        "id": "5828fe1ee5081e374b174874075ce1735af2482447b1fcb20e7036cebc305ab1",
+        "index": 0,
+        "txid": "333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+      },
+      {
+        "id": "e3bc89410f7f1a3efd51969583b24be9223295d334f7a67b4ac4d6811fdfdd80",
+        "index": 2,
+        "txid": "333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ],
+    "program_meta": [
+      {
+        "id": "eae4bc4bff6e2c0a950e58f6012cf1358f1d1254db81ce20360eca02277ed8df",
+        "program": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    ]
+  },
+  "invalid": [
+    {
+      "args": {},
+      "instruction": "transfer",
+      "why": "missing argument"
+    },
+    {
+      "args": {
+        "amount": "1",
+        "x": "1"
+      },
+      "instruction": "transfer",
+      "why": "unknown argument"
+    },
+    {
+      "args": {
+        "amount": "-1"
+      },
+      "instruction": "transfer",
+      "why": "sign"
+    },
+    {
+      "args": {
+        "amount": "+1"
+      },
+      "instruction": "transfer",
+      "why": "sign"
+    },
+    {
+      "args": {
+        "amount": "01"
+      },
+      "instruction": "transfer",
+      "why": "leading zero"
+    },
+    {
+      "args": {
+        "amount": ""
+      },
+      "instruction": "transfer",
+      "why": "empty"
+    },
+    {
+      "args": {
+        "amount": "18446744073709551616"
+      },
+      "instruction": "transfer",
+      "why": "u64 overflow"
+    },
+    {
+      "args": {
+        "amount": "0x10"
+      },
+      "instruction": "transfer",
+      "why": "not decimal"
+    },
+    {
+      "args": {
+        "authority": "abababababababababababababababababababababababababababababababab",
+        "decimals": "1",
+        "tag": "SILK"
+      },
+      "instruction": "init_mint",
+      "why": "bytes without hex:/text: prefix"
+    },
+    {
+      "args": {
+        "authority": "abababababababababababababababababababababababababababababababab",
+        "decimals": "1",
+        "tag": "text:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "instruction": "init_mint",
+      "why": "bytes(32) too long"
+    },
+    {
+      "args": {
+        "authority": "abababababababababababababababababababababababababababababababab",
+        "decimals": "256",
+        "tag": "text:a"
+      },
+      "instruction": "init_mint",
+      "why": "u8 overflow"
+    },
+    {
+      "args": {},
+      "instruction": "nope",
+      "why": "unknown instruction"
+    }
+  ]
+}

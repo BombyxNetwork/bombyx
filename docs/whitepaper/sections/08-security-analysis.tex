@@ -1,0 +1,209 @@
+\section{Security Analysis}\label{sec:security}
+
+We argue goals G1--G6 of \cref{sec:model-goals} at the level of the
+construction. Where an argument rests on an assumption or on measurement
+rather than proof, we say so. \Cref{sec:limits} collects what remains open.
+
+\subsection{Work binding and replay (G1)}\label{sec:sec-binding}
+
+The miner derives every Merkle key, noise seed and lottery key from
+$\mathit{job\_key}$, which the circuit computes from the mapped header. That
+header embeds all 48 bytes of $\challenge$ (\cref{sec:pouw-binding}), and
+$\challenge$ commits to the chain identifier, parent, ledger anchor,
+transaction root (and so the coinbase recipient), vote key, timestamp, target
+and kernel profile.
+Reusing a witness under any other template would require two base headers
+with the same challenge, which is a SHA-384 collision. A certificate is
+likewise bound to its version through $\sigma$. Replay across networks fails
+on the chain identifier, and replay across protocol upgrades fails on the
+profile and the version. Signatures are bound to the network by the same
+identifier inside $\mathit{sighash}$ (\cref{sec:pq-auth}).
+
+\subsection{Re-randomization and malleability (G2)}\label{sec:sec-malleability}
+
+One witness determines the public data $\mathit{pd}$, and with it $\sigma$ and
+$\mathit{block\_id}$. Re-proving the same witness therefore yields the same
+block, with no new identity and no new ticket. Pools deduplicate on
+$(\challenge,\sigma)$ for the same reason. Because the proof is outside the
+identifier, an attacker can relay the valid header with a corrupted proof. The
+relay rule of \cref{sec:pouw-binding} confines that failure to the pair
+$(\mathit{block\_id}, \mathit{cert\_hash})$, so a corrupted copy cannot
+blacklist the valid block, and the sender is scored and disconnected.
+In end-to-end tests on a three-node network, each of eight tampering
+variants was rejected in its expected error class, and the original block was
+accepted afterwards.
+
+\subsection{Shortcut attacks (G2, G3)}\label{sec:sec-shortcuts}
+
+The miner chooses $\mA$ and $\mB$ freely, so the relevant question is whether
+some choice makes the credited transcript cheaper than $hwk$
+multiply-accumulates per tile.
+
+\paragraph{Low-rank reuse.} Fix $\mA,\mB$ and cache every prefix of
+$\mA\mB$. For a new header, only the noise terms are new, and the checkpoint-$c$
+transcript differs from the cached prefix by
+\[
+\bigl[\,U_c \;\big|\; \mE_{AL}^{\mathrm{tile}}\,\bigr]\cdot
+\begin{bmatrix}\mE_{BR}^{\mathrm{tile}}\\ V_c\end{bmatrix},
+\qquad U_c = (\mA+\mE_A)^{\mathrm{tile}}_{\le c}\mE_{BL,\le c},\quad
+V_c = \mE_{AR,\le c}\mB^{\mathrm{tile}}_{\le c},
+\]
+which costs $2hwr$ multiplications per checkpoint against $hwr$ for direct
+computation. The attack is therefore twice as expensive as honest mining, for
+every $r$, because checkpoints are exactly $r$ apart. A probe confirmed this
+bit for bit for $r\in\{64,128,256\}$ and several $k$, under both the old and the
+new noise. This agrees with the analysis in~\cite[p.~16]{S3}.
+
+\paragraph{Zero matrices.} Upstream v2 does not constrain matrix content, so a
+miner may set $\mA=\mB=0$. The checkpoint increment is then
+$\mE_{AL}^{\mathrm{tile}}\,\Delta M_c\,\mE_{BR}^{\mathrm{tile}}$, where $\Delta M_c$ is the
+segment-$c$ part of $\mE_{AR}\mE_{BL}$. Under the earlier noise, each column of $\mE_{AR}$ and each row of $\mE_{BL}$
+held one $+1$ and one $-1$, so $\Delta M_c$ was a sum of products of
+edge vectors of a random graph on $r$ vertices. Its rank is $r$ minus the
+number of connected components. Sampling 400 segments gave a mean rank of
+$0.817r$ at $r=128$, so a zero-matrix miner needed about 18\% fewer
+multiplications per unit of credit, an advantage of about $1.22\times$ that
+favours useless mining over useful mining. \Cref{lem:fullrank} closes this
+gap: at profile~4, $\Delta M_c$ is a permutation matrix, and the minimum rank
+ratio over the sampled segments is $1.000$ for every tested $r$. We found
+this issue in our own analysis, and it was fixed in the same profile upgrade
+that lowered the rank floor, which avoided a second fork.
+
+\paragraph{Rank 64.} \cite{S3} states its hardness assumption asymptotically
+and gives no concrete lower bound on $r$. Writing out the transcript takes
+$\Theta(n^3/r)$ bits, so a smaller $r$ \emph{strengthens} this lower bound. The
+remaining $r$-dependent effect is credit, and the rule of
+\cref{sec:pouw-credit} charges exactly the multiply-accumulates performed. We
+checked cross-block and cross-tile precomputation, arithmetic narrower than
+int7 (noise is 7-bit and noised values 8-bit, with nothing narrower to
+exploit), and the masking role of the 64-dimensional noise subspace. None
+yields a shortcut specific to $r=64$. The noise is not relied on for privacy.
+
+\paragraph{What these arguments do not cover.} They concern specific attack
+families. The construction's security reduction in~\cite{S3} assumes uniformly
+random rank-$r$ noise. Neither Pearl's sparse $\pm1$ noise nor our permutation
+noise is uniform, so that reduction does not transfer directly
+(\cref{sec:limits}).
+
+\subsection{Quantum adversaries (G4 and beyond)}\label{sec:sec-quantum}
+
+\paragraph{Authorization.} Forging a spend requires breaking ML-DSA-87
+(category~5), or finding a second policy with the same 256-bit address, which
+costs about $2^{128}$ with Grover search. Collisions between addresses cost less,
+about $2^{85}$ under BHT, but help only in the two settings described in
+\cref{sec:pq-hash}. A seed has 256 bits of entropy, about 128
+bits against Grover. Votes and ledger blocks are signed with ML-DSA-44
+(category~2); breaking it would affect finality for the seats of the broken
+keys, not the ownership of funds (\cref{sec:fin-keys}).
+
+\paragraph{Identifiers and commitments.} Transaction, block and order identifiers
+and all commitments are 384-bit; addresses, program identifiers and account
+identifiers are 256-bit. All are domain separated (\cref{sec:pq-hash}). Inside the certificate, every hash that protects
+soundness is 384-bit (\cref{tab:ledger}).
+
+\paragraph{Certificate soundness.} The non-FRI terms of \cref{tab:ledger} are at least 104 quantum bits, under a
+halving of classical bits. The FRI term lies between a conservative 55 and a
+nominal 100, and limits the total. Forging a certificate would let an attacker
+claim work it did not do; it would not let it spend anyone's coins. A full
+analysis
+of the Fiat--Shamir transform in the quantum random-oracle model has not been
+done.
+
+\paragraph{Mining and difficulty.} A quantum miner could in principle run
+Grover search over the lottery, a quadratic speed-up in the number of
+attempts. Each oracle call would have to evaluate a committed, noised GEMM and
+its transcript coherently. Analyses of hash-based proof of
+work~\cite{aggarwal2018} suggest that such speed-ups are offset for a long time
+by slow quantum gate speeds, but no corresponding analysis exists for
+matrix-multiplication work. Bailey and Sattath~\cite{S11} show that a small quantum
+miner can raise the difficulty of a private branch through its timestamps:
+heavier blocks count in proportion to their difficulty, but cost Grover search
+only its square root. How strongly the attack applies to ASERT with our
+parameters has not been analysed. We
+list both as open problems rather than claims.
+
+\subsection{Denial of service}\label{sec:sec-dos}
+
+Every untrusted input is length-checked before it is decoded. A mining-block
+header must be exactly 392~bytes, and the certificate's proof field at most
+237{,}568~bytes, checked before deserialization. A ledger block is at most
+4~MiB, with at most 8 mining blocks, 401 participation votes, 16 pieces of
+evidence and 401 finality signatures, and every count is checked before
+allocation. A vote counts towards justification only if its target slot lies
+in the last 60 seconds or the next slot, and a node stores one vote per key,
+epoch and slot. The proof itself is constant-size, and
+verification takes about 8~ms. Plaintext shares decode against lengths derived
+from their declared shape, with a hard ceiling of 522{,}262~bytes. Peers are
+scored by bandwidth and verification time spent on invalid data. Malformed
+ML-DSA keys and signatures are rejected on encoding and length before any
+arithmetic.
+
+\subsection{Finality and the committee (G6)}\label{sec:sec-finality}
+
+\Cref{sec:fin-safety} derives the bounds: conflicting finality needs at least
+33.7\% of seats to commit offences while both sides have votes, 26.9\% or
+20.2\% after one or both sides have gone two hours without finality, and a
+partition longer than about 24 hours for finality by depth. Every seat in the
+overlap of two quorums has signed conflicting messages, which anyone can
+submit as evidence, so its unsettled rewards are burned. Liveness does not
+depend on the committee: a backup leader takes over after 30~seconds, and
+without finality the ledger is as secure as the mining chain beneath it.
+
+Seats cannot be bought outside mining. A seat is a mining block, so holding a
+third of the committee means having found a third of the last 401 blocks,
+and a miner who stops voting loses the rewards of its seats. A miner who
+withholds a mining block and later releases it with a cooperating leader can
+reorder transactions that are not yet final: a few seconds of them while votes
+flow, and otherwise only by outweighing the mining work of the current chain.
+Leaders are predictable for the duration of an epoch and can be attacked by
+denial of service; each such attack costs one empty slot.
+
+\subsection{Service-layer attacks (G5)}\label{sec:sec-service}
+
+\begin{table}[t]
+\centering
+\caption{Service-layer threats and the mechanism that bounds each.}
+\label{tab:service-threats}
+\begin{tabular}{@{}p{0.42\linewidth}p{0.52\linewidth}@{}}
+\toprule
+Threat & Mechanism \\
+\midrule
+Customer takes results and refuses to sign & Pre-authorized micro-batches with locked funds; on-chain delivery claim and review window \\
+Customer disputes every batch & Dispute deposit, forfeited if the ruling favours the provider; provider may stop accepting batches and close \\
+Stale receipt at unilateral close & Challenge period in which the counterparty submits a higher sequence number \\
+Receipt replay across orders or chains & Receipts bind chain, order, sequence and cumulative amount \\
+Fee evasion by splitting into small batches & Fees computed on cumulative differences \\
+Provider over-commits one bond & Bond sliced into separate outputs, each bound to one order \\
+Provider submits only a hash & On-chain delivery requires the gateway's signature that the full result is retrievable \\
+Gateway or arbitrator offline & Bounded deadlines; arbitration timeout refunds the pending batch \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:service-threats} summarizes the service-layer mechanisms of
+\cref{sec:service}. These bound losses. They do not make AI delivery
+trustless, and the arbitrator chosen in an order remains a trusted party for
+that order.
+
+\subsection{Privacy of plaintext shares}\label{sec:sec-privacy}
+
+A plaintext-witness share reveals 8 rows of one layer's activations, an
+intermediate representation of part of a customer's input, to the pool the
+miner chose. The 8 rows of weights reveal nothing, because the model is
+public. Inverting intermediate activations to the input is not ruled out, so
+we treat this as disclosure. An order may forbid plaintext shares through an
+off-chain field that the provider's software enforces; the default allows
+them. The rule cannot be put on chain, because no chain rule can control where
+a miner sends a witness. Orders that forbid plaintext shares are mined with ZK
+shares or solo.
+
+\subsection{Hardware neutrality as an attack surface}\label{sec:sec-neutral}
+
+Device neutrality also means consensus cannot tell rented, owned or stolen
+compute apart. Botnets or applications that mine on other people's devices are
+therefore a reputational and concentration risk that no protocol rule can
+eliminate. The default policy specified for the reference mining software is to be
+disclosed and switchable, to run only while charging, and to pause when the
+device throttles. Unusual concentration of hash rate is to be monitored and
+disclosed. A kernel that deviates from the reference harms only its
+operator: its certificates fail, and so do the inference outputs it serves.

@@ -1,0 +1,280 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use bombyx_consensus::{Certificate, HEADER_LEN, Header, MAX_CERTIFICATE_BYTES, WorkError, WorkVerifier};
+use bombyx_pouw::plain::{MAX_PLAIN_SHARE_BYTES, PlainShareBackend, SHARE_PLAIN, prove_plain_share, verify_plain_share};
+use bombyx_crypto::Address;
+use bombyx_primitives::{Amount, Hash48, Target, U256, block_work, round_to_compact};
+use bombyx_prover::{Outcome, Template, get_template, submit_work};
+use bombyx_wallet::rpc::{SeatStatus, seat};
+use bombyx_tx::ChainId;
+use bombyx_tx::codec::Reader;
+use bombyx_wallet::rpc::{Rpc, TipWatch};
+use bombyx_wallet::Result;
+
+use crate::store::{BlockRecord, BlockStatus, HASHRATE_WINDOW_SECS, Recorded, Share, Store, WorkerName};
+
+pub const TIP_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+pub const JOB_REFRESH_SECS: u64 = 30;
+pub const STALE_GRACE_SECS: u64 = 2;
+pub const MAX_JOBS: usize = 16;
+pub const MAX_SHARE_BODY: usize =
+    HEADER_LEN + 2 + if MAX_CERTIFICATE_BYTES > MAX_PLAIN_SHARE_BYTES { MAX_CERTIFICATE_BYTES } else { MAX_PLAIN_SHARE_BYTES };
+pub const MAX_SHARE_SHIFT: u32 = 64;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub rpc: Rpc,
+    pub address: Address,
+    pub share_shift: u32,
+    pub fee_bps: u64,
+    pub window_factor: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Job {
+    pub header: Header,
+    pub share_target: Target,
+    pub coinbase: Amount,
+    pub issued: u64,
+}
+
+impl Job {
+    pub fn id(&self) -> Hash48 {
+        self.header.challenge()
+    }
+}
+
+pub fn share_target(block_target: Target, shift: u32) -> Target {
+    let t = if block_target.bits() + shift as usize > 256 { U256::MAX } else { block_target << shift as usize };
+    round_to_compact(t).max(block_target)
+}
+
+struct Jobs {
+    list: VecDeque<Job>,
+    tip: Hash48,
+    mined: u64,
+    best: u64,
+    best_changed_at: u64,
+    refetch: bool,
+    checked_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reject {
+    Invalid(String),
+    Duplicate,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accepted {
+    Share { seq: u64 },
+    Block { seq: u64, id: Hash48, outcome: Outcome },
+    BlockRejected { seq: u64, reason: String },
+}
+
+pub struct Pool {
+    pub cfg: Config,
+    pub chain: ChainId,
+    pub network: String,
+    pub net: bombyx_crypto::NetClass,
+    pub maturity: u64,
+    pub store: Store,
+    verifier: Box<dyn WorkVerifier>,
+    plain: Option<Box<dyn PlainShareBackend>>,
+    jobs: Mutex<Jobs>,
+    tips: TipWatch,
+}
+
+struct NodeInfo {
+    network: String,
+    mining_height: u64,
+    tip: Hash48,
+}
+
+fn node_info(rpc: &Rpc) -> Result<NodeInfo> {
+    let i = bombyx_wallet::rpc::info(rpc)?;
+    Ok(NodeInfo { network: i.network, mining_height: i.mining_height, tip: i.tip })
+}
+
+pub(crate) fn node_heights(rpc: &Rpc) -> Result<(u64, u64)> {
+    let i = bombyx_wallet::rpc::info(rpc)?;
+    Ok((i.height, i.final_height))
+}
+
+
+pub fn parse_share(body: &[u8]) -> std::result::Result<(Header, Certificate), Reject> {
+    let bad = |m: &str| Reject::Invalid(m.into());
+    if body.len() < HEADER_LEN + 2 {
+        return Err(bad("share body too short"));
+    }
+    if body.len() > MAX_SHARE_BODY {
+        return Err(bad("share body too long"));
+    }
+    let (hb, rest) = body.split_at(HEADER_LEN);
+    let mut r = Reader::new(hb);
+    let header = Header::read(&mut r).map_err(|e| Reject::Invalid(format!("header: {e}")))?;
+    r.finish().map_err(|e| Reject::Invalid(format!("header: {e}")))?;
+    let version = u16::from_le_bytes([rest[0], rest[1]]);
+    Ok((header, Certificate { version, proof: rest[2..].to_vec() }))
+}
+
+impl Pool {
+    pub fn new(cfg: Config, store: Store, verifier: Box<dyn WorkVerifier>, maturity: u64) -> Result<Self> {
+        if cfg.share_shift > MAX_SHARE_SHIFT {
+            return Err(format!("share_shift must be ≤ {MAX_SHARE_SHIFT}"));
+        }
+        if cfg.fee_bps > crate::ledger::MAX_FEE_BPS {
+            return Err(format!("fee_bps must be ≤ {}", crate::ledger::MAX_FEE_BPS));
+        }
+        if cfg.window_factor == 0 {
+            return Err("window_factor must be ≥ 1".into());
+        }
+        let i = node_info(&cfg.rpc)?;
+        let tips = TipWatch::start(cfg.rpc.clone());
+        let chain = ChainId::from_network(&i.network);
+        let net = bombyx_crypto::NetClass::of(&i.network)?;
+        let jobs = Jobs { list: VecDeque::new(), tip: Hash48::ZERO, mined: 0, best: 0, best_changed_at: 0, refetch: true, checked_at: None };
+        Ok(Self { cfg, chain, network: i.network, net, maturity, store, verifier, plain: None, jobs: Mutex::new(jobs), tips })
+    }
+
+    pub fn with_plain(mut self, backend: Box<dyn PlainShareBackend>) -> Self {
+        self.plain = Some(backend);
+        self
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Jobs>> {
+        self.jobs.lock().map_err(|_| "pool jobs poisoned".to_string())
+    }
+
+    pub fn job(&self, now: u64) -> Result<Job> {
+        let mut j = self.lock()?;
+        let mut fresh = std::mem::take(&mut j.refetch);
+        if j.checked_at.is_none_or(|t| t.elapsed() >= TIP_CHECK) || self.tips.stale(&j.tip) {
+            let i = node_info(&self.cfg.rpc)?;
+            j.checked_at = Some(std::time::Instant::now());
+            j.tip = i.tip;
+            if i.mining_height != j.mined {
+                j.mined = i.mining_height;
+                fresh = true;
+            }
+        }
+        let current = j.list.back().copied();
+        match current {
+            Some(c) if !fresh && now < c.issued.saturating_add(JOB_REFRESH_SECS) => Ok(c),
+            _ => {
+                let t: Template = get_template(&self.cfg.rpc, &self.cfg.address.0.to_string())?;
+                let coinbase = Amount::from_atoms(t.reward).map_err(|e| e.to_string())?;
+                let job = Job { header: t.header, share_target: share_target(t.header.target, self.cfg.share_shift), coinbase, issued: now };
+                if job.header.height != j.best {
+                    j.best = job.header.height;
+                    j.best_changed_at = now;
+                }
+                if let Some(pos) = j.list.iter().position(|x| x.id() == job.id()) {
+                    j.list.remove(pos);
+                    j.list.push_back(job);
+                } else {
+                    if j.list.len() >= MAX_JOBS {
+                        j.list.pop_front();
+                    }
+                    j.list.push_back(job);
+                }
+                Ok(job)
+            }
+        }
+    }
+
+    pub fn submit_share(&self, miner: Address, worker: WorkerName, body: &[u8], now: u64) -> Result<std::result::Result<Accepted, Reject>> {
+        let (header, cert) = match parse_share(body) {
+            Ok(v) => v,
+            Err(r) => return Ok(Err(r)),
+        };
+        let id = header.challenge();
+        let job = {
+            let j = self.lock()?;
+            let Some(job) = j.list.iter().find(|x| x.id() == id).copied() else {
+                return Ok(Err(Reject::Invalid("unknown job".into())));
+            };
+            if job.header.encode_base() != header.encode_base() {
+                return Ok(Err(Reject::Invalid("unknown job".into())));
+            }
+            let recent = job.header.height.saturating_add(1) >= j.best && now <= j.best_changed_at.saturating_add(STALE_GRACE_SECS);
+            if job.header.height < j.best && !recent {
+                return Ok(Err(Reject::Stale));
+            }
+            job
+        };
+        let (is_block, plain) = if cert.version == SHARE_PLAIN {
+            let Some(backend) = self.plain.as_deref() else {
+                return Ok(Err(Reject::Invalid("plain shares not accepted by this pool".into())));
+            };
+            match verify_plain_share(backend, &header, &cert.proof, job.share_target) {
+                Ok(v) => (v.is_block, Some(v)),
+                Err(WorkError::Target) => return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target)))),
+                Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
+            }
+        } else {
+            let is_block = match self.verifier.verify(&header, &cert) {
+                Ok(()) => true,
+                Err(WorkError::Target) => match self.verifier.verify_share(&header, &cert, job.share_target) {
+                    Ok(()) => false,
+                    Err(e) => return Ok(Err(Reject::Invalid(format!("share: {e}")))),
+                },
+                Err(e) => return Ok(Err(Reject::Invalid(format!("certificate: {e}")))),
+            };
+            (is_block, None)
+        };
+        let mut dedup = [0u8; 96];
+        dedup[..48].copy_from_slice(id.as_bytes());
+        dedup[48..].copy_from_slice(header.statement_commitment.as_bytes());
+        let share = Share { miner, work: block_work(job.share_target), time: now, height: header.height, worker };
+        let seq = match self.store.record_share(&dedup, &share)? {
+            Recorded::Accepted { seq } => seq,
+            Recorded::Duplicate => return Ok(Err(Reject::Duplicate)),
+        };
+        if !is_block {
+            return Ok(Ok(Accepted::Share { seq }));
+        }
+        let cert = match (&plain, self.plain.as_deref()) {
+            (Some(v), Some(backend)) => match prove_plain_share(backend, &header, v) {
+                Ok(c) => c,
+                Err(e) => return Ok(Ok(Accepted::BlockRejected { seq, reason: format!("pool prover: {e}") })),
+            },
+            _ => cert,
+        };
+        match submit_work(&self.cfg.rpc, &header, &cert) {
+            Ok((bid, outcome)) => {
+                if outcome == Outcome::Accepted {
+                    self.lock()?.refetch = true;
+                }
+                let window = block_work(header.target).checked_mul(U256::from(self.cfg.window_factor)).unwrap_or(U256::MAX);
+                self.store.record_block(&bid, header.height, job.coinbase, seq, now, miner, window, self.cfg.fee_bps)?;
+                Ok(Ok(Accepted::Block { seq, id: bid, outcome }))
+            }
+            Err(reason) => Ok(Ok(Accepted::BlockRejected { seq, reason })),
+        }
+    }
+
+    pub fn settle(&self) -> Result<Vec<BlockRecord>> {
+        let tip = node_info(&self.cfg.rpc)?.mining_height;
+        let mut done = Vec::new();
+        for b in self.store.blocks()? {
+            if b.status != BlockStatus::Pending || tip < b.height.saturating_add(self.maturity) {
+                continue;
+            }
+            let status = match seat(&self.cfg.rpc, b.height)? {
+                Some((id, _)) if id != b.id => BlockStatus::Orphaned,
+                Some((_, SeatStatus::Paid)) => BlockStatus::Matured,
+                Some((_, SeatStatus::Burned)) => BlockStatus::Burned,
+                Some((_, SeatStatus::Pending)) => continue,
+                None => BlockStatus::Orphaned,
+            };
+            self.store.settle(&b.id, status)?;
+            done.push(BlockRecord { status, ..b });
+        }
+        self.store.prune_seen(tip.saturating_sub(MAX_JOBS as u64 + 1))?;
+        self.store.prune_recent(bombyx_wallet::http::now().saturating_sub(HASHRATE_WINDOW_SECS))?;
+        Ok(done)
+    }
+}

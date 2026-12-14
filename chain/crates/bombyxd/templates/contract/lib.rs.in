@@ -1,0 +1,43 @@
+//! {{name}}: counter contract (`bombyxd contract new` template).
+//!
+//! One counter account per owner: the PDA `["counter", owner]` of this program, with data `owner:32 ‖ value:u64`.
+//! - 0 `init(counter: mut; owner: id)`: create a counter. Anyone can call it; the caller deposits the storage deposit into the account.
+//! - 1 `bump(counter: mut; by: u64)`: add `by` to the counter. Requires the owner's signature. Emits `bumped`.
+
+// no_std on chain (wasm32); `cargo test` on the host links std.
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+use bombyx_contract::{Acc, Ctx, Error, Id, Result, instructions, require};
+
+instructions! {
+    instructions {
+        0 => init(counter: mut; owner: id);
+        1 => bump(counter: mut; by: u64);
+    }
+    events {
+        bumped(counter: id, value: u64);
+    }
+    errors {
+        NOT_OWNER = 0;
+    }
+}
+
+/// Counter account length.
+pub const COUNTER_LEN: usize = 32 + 8;
+const OWNER: usize = 0;
+const VALUE: usize = 32;
+
+fn init(_ctx: &Ctx, counter: Acc, owner: Id) -> Result {
+    counter.create_pda(&[b"counter", &owner], COUNTER_LEN)?;
+    counter.write(OWNER, &owner);
+    Ok(())
+}
+
+fn bump(ctx: &Ctx, counter: Acc, by: u64) -> Result {
+    counter.expect_owned(ctx)?;
+    require!(counter.len() == COUNTER_LEN, Error::WRONG_ACCOUNT);
+    require!(ctx.is_signer(&counter.read_id(OWNER)), NOT_OWNER);
+    let value = counter.read_u64(VALUE).checked_add(by).ok_or(Error::OVERFLOW)?;
+    counter.write_u64(VALUE, value);
+    events::bumped(ctx, &counter.id(), value)
+}

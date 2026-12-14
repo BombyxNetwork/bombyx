@@ -1,0 +1,107 @@
+{
+ "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+ "manifest": "{\"decoding\":\"temperature=0 top_p=1 non-thinking\",\"eval_suite_hash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"kernel_profile\":\"pouw-mixed-int7\",\"max_input_tokens\":32768,\"max_lines\":1024,\"max_output_tokens\":2048,\"model_weights_hash\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"name\":\"qwen3-8b-int7\",\"price_in_per_1k\":1234,\"price_out_per_1k\":4567,\"quantization\":\"w8a8-int7-pouw\",\"runtime\":\"vllm-0.9.2 bombyx-worker-0.1\",\"tokenizer_sha256\":\"aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4\"}",
+ "manifest_hash": "72b7f89cca5db534ac0ca167225685a690b55b2980c6f79244c5a1cd6a273f3704ad864996b2b31f16aa56f1d4e1b2d4",
+ "tokens": [
+  [
+   "",
+   0
+  ],
+  [
+   "hello world",
+   2
+  ],
+  [
+   "Hello, World!  Multiple   spaces\tand\ttabs\n\nnewlines",
+   14
+  ],
+  [
+   "用一句话概括：比特币是一种点对点的电子现金系统。",
+   14
+  ],
+  [
+   "日本語のテキストとemoji 🙂🚀 mixed",
+   11
+  ],
+  [
+   "<|im_start|>user\nspecial-looking text<|im_end|>",
+   7
+  ],
+  [
+   "{\"json\": [1, 2, 3], \"nested\": {\"a\": null}}",
+   20
+  ],
+  [
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   38
+  ],
+  [
+   "def f(x):\n    return x ** 2  # 平方\n",
+   16
+  ]
+ ],
+ "cases": [
+  {
+   "input": "{\"custom_id\": \"extract-1\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"system\", \"content\": \"Extract the company name as JSON.\"}, {\"role\": \"user\", \"content\": \"用一句话概括：比特币是一种点对点的电子现金系统。\"}], \"max_tokens\": 64}}\n{\"custom_id\": \"classify-2\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"日本語のテキストとemoji 🙂🚀 mixed\"}], \"max_tokens\": 8}}\n{\"custom_id\": \"sum-3\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello, World!  Multiple   spaces\\tand\\ttabs\\n\\nnewlines\"}, {\"role\": \"assistant\", \"content\": \"ok\"}, {\"role\": \"user\", \"content\": \"def f(x):\\n    return x ** 2  # 平方\\n\"}]}}\n",
+   "result": "{\"id\": \"batch_req_extract-1\", \"custom_id\": \"extract-1\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-extract-1\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"{\\\"company\\\": \\\"比特币\\\"}\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_classify-2\", \"custom_id\": \"classify-2\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-classify-2\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive positive \"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_sum-3\", \"custom_id\": \"sum-3\", \"response\": null, \"error\": {\"code\": \"server_error\", \"message\": \"worker crashed\"}}\n",
+   "input_tokens": [
+    34,
+    19,
+    49
+   ],
+   "max_price": 9808,
+   "output_tokens": [
+    6,
+    8,
+    null
+   ],
+   "metered": 130
+  },
+  {
+   "input": "{\"custom_id\": \"only\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"\"}], \"max_tokens\": 1}}\n",
+   "result": "{\"id\": \"batch_req_only\", \"custom_id\": \"only\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-only\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n",
+   "input_tokens": [
+    8
+   ],
+   "max_price": 15,
+   "output_tokens": [
+    0
+   ],
+   "metered": 10
+  },
+  {
+   "input": "{\"custom_id\": \"x0\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"\"}], \"max_tokens\": 1}}\n{\"custom_id\": \"x1\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"hello world\"}], \"max_tokens\": 38}}\n{\"custom_id\": \"x2\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello, World!  Multiple   spaces\\tand\\ttabs\\n\\nnewlines\"}], \"max_tokens\": 75}}\n{\"custom_id\": \"x3\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"用一句话概括：比特币是一种点对点的电子现金系统。\"}], \"max_tokens\": 112}}\n{\"custom_id\": \"x4\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"日本語のテキストとemoji 🙂🚀 mixed\"}], \"max_tokens\": 149}}\n{\"custom_id\": \"x5\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"<|im_start|>user\\nspecial-looking text<|im_end|>\"}], \"max_tokens\": 186}}\n{\"custom_id\": \"x6\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"{\\\"json\\\": [1, 2, 3], \\\"nested\\\": {\\\"a\\\": null}}\"}], \"max_tokens\": 223}}\n{\"custom_id\": \"x7\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}], \"max_tokens\": 260}}\n{\"custom_id\": \"x8\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"def f(x):\\n    return x ** 2  # 平方\\n\"}], \"max_tokens\": 297}}\n{\"custom_id\": \"x9\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"\"}], \"max_tokens\": 334}}\n{\"custom_id\": \"x10\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"hello world\"}], \"max_tokens\": 371}}\n{\"custom_id\": \"x11\", \"method\": \"POST\", \"url\": \"/v1/chat/completions\", \"body\": {\"model\": \"qwen3-8b-int7\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello, World!  Multiple   spaces\\tand\\ttabs\\n\\nnewlines\"}], \"max_tokens\": 408}}\n",
+   "result": "{\"id\": \"batch_req_x0\", \"custom_id\": \"x0\", \"response\": null, \"error\": {\"code\": \"server_error\", \"message\": \"worker crashed\"}}\n{\"id\": \"batch_req_x1\", \"custom_id\": \"x1\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x1\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"日本語のテキストとemoji 🙂🚀 mixed\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x2\", \"custom_id\": \"x2\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x2\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"<|im_start|>user\\nspecial-looking text<|im_end|><|im_start|>user\\nspecial-looking text<|im_end|>\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x3\", \"custom_id\": \"x3\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x3\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x4\", \"custom_id\": \"x4\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x4\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x5\", \"custom_id\": \"x5\", \"response\": null, \"error\": {\"code\": \"server_error\", \"message\": \"worker crashed\"}}\n{\"id\": \"batch_req_x6\", \"custom_id\": \"x6\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x6\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x7\", \"custom_id\": \"x7\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x7\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"hello world\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x8\", \"custom_id\": \"x8\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x8\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"Hello, World!  Multiple   spaces\\tand\\ttabs\\n\\nnewlinesHello, World!  Multiple   spaces\\tand\\ttabs\\n\\nnewlines\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x9\", \"custom_id\": \"x9\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x9\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n{\"id\": \"batch_req_x10\", \"custom_id\": \"x10\", \"response\": null, \"error\": {\"code\": \"server_error\", \"message\": \"worker crashed\"}}\n{\"id\": \"batch_req_x11\", \"custom_id\": \"x11\", \"error\": null, \"response\": {\"status_code\": 200, \"request_id\": \"r-x11\", \"body\": {\"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"<|im_start|>user\\nspecial-looking text<|im_end|><|im_start|>user\\nspecial-looking text<|im_end|>\"}}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0}}}}\n",
+   "input_tokens": [
+    8,
+    10,
+    22,
+    22,
+    19,
+    15,
+    28,
+    46,
+    24,
+    8,
+    10,
+    22
+   ],
+   "max_price": 11497,
+   "output_tokens": [
+    null,
+    11,
+    14,
+    0,
+    38,
+    null,
+    0,
+    2,
+    28,
+    0,
+    null,
+    14
+   ],
+   "metered": 737
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "bombyx-pouw"
+description = "Consensus binding of Bombyx PoUW certificates: certificate envelope of the forked zk-pow v2 proof system, header mapping, statement commitment, and profile rules (no Pearl code dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+mainnet = []
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-consensus = { path = "../bombyx-consensus" }
+
+[dev-dependencies]
+bombyx-tx = { path = "../bombyx-tx" }
+sha2.workspace = true
+
+[lints]
+workspace = true

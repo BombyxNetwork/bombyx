@@ -1,0 +1,37 @@
+[package]
+name = "bombyx-net"
+description = "Bombyx P2P: ML-KEM encrypted transport, message codecs, mempool, and node runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+faults = []
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-consensus = { path = "../bombyx-consensus" }
+bombyx-chain = { path = "../bombyx-chain" }
+bombyx-vm = { path = "../bombyx-vm" }
+bombyx-channel = { path = "../bombyx-channel" }
+tokio = { version = "1.54", features = ["net", "io-util", "rt-multi-thread", "sync", "time", "macros"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+bombyx-orders = { path = "../bombyx-orders" }
+bombyx-consensus = { path = "../bombyx-consensus", features = ["dev-work"] }
+bombyx-chain = { path = "../bombyx-chain", features = ["testkit"] }
+
+[[test]]
+name = "faults"
+required-features = ["faults"]
+
+[[test]]
+name = "scenarios"
+required-features = ["faults"]
+
+[lints]
+workspace = true

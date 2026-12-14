@@ -1,0 +1,19 @@
+[package]
+name = "bombyx-crypto"
+description = "Bombyx post-quantum authorization: ML-DSA-87 signatures, spending policies, and addresses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+thiserror.workspace = true
+getrandom = "0.4"
+
+[dev-dependencies]
+hex.workspace = true
+
+[lints]
+workspace = true

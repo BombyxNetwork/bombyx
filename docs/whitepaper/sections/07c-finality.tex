@@ -1,0 +1,295 @@
+\section{Fast Confirmation}\label{sec:finality}
+
+Proof of work alone confirms a payment only probabilistically. At one block
+every 120~s, a recipient who wants several blocks of depth waits many minutes.
+Bombyx separates ordering from mining. Mining blocks keep their role in
+issuance and Sybil resistance but carry no user transactions. Transactions are
+ordered in \emph{ledger blocks}, one per two-second slot, produced by the
+miners of recent blocks. The same miners vote on ledger blocks under a
+checkpoint rule taken from Casper FFG~\cite{casperffg}, and a block that
+gathers enough votes is final.
+
+One principle governs the design: \emph{the ledger never waits for votes}.
+Ledger blocks are produced on schedule whether or not anyone votes. Votes
+decide only when a block becomes final. While votes are missing, transactions
+are still included, and their security rests on the mining blocks that follow,
+as in ordinary proof of work.
+
+\subsection{Two chains}\label{sec:fin-chains}
+
+\input{figures/fig-two-chains}
+
+A \emph{mining block} has the header of \cref{sec:pouw-binding} and a
+certificate. Its only transaction is the coinbase, whose amount must equal
+$\mathit{reward}(h)$, and its state root is zero. Mining blocks link by
+$\mathit{parent}$ into a mining tree. Difficulty and accumulated work are
+computed along that tree, but the tree does not choose a chain by itself.
+
+A \emph{ledger block} belongs to a two-second slot,
+$\mathit{slot} = \lfloor(\mathit{time}-\mathit{genesis})/2\rfloor$, and must
+have a slot higher than its parent's and at most one second ahead of the local
+clock. It contains transactions and \emph{includes} mining blocks, which it
+lists in parent order, at most eight per block. A mining block can be included
+only by a descendant of its $\mathit{anchor}$, the ledger tip its miner saw.
+Because $\mathit{anchor}$ is part of the challenge, a miner's work counts only
+for the ledger it endorsed and cannot be redirected afterwards. A mining
+block's timestamp may be at most 10~s later than the time of the ledger block
+that includes it.
+
+Two heights follow (\cref{tab:heights}). Order deadlines and reward maturity
+use the mining height, so they keep their meaning in wall-clock terms.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Heights of a ledger block.}
+\label{tab:heights}
+\begin{tabular}{@{}p{.18\linewidth}p{.40\linewidth}p{.34\linewidth}@{}}
+\toprule
+Height & Definition & Used for \\
+\midrule
+Mining height & Height of the last mining block included in the ledger up to this block & Issuance, settlement, epochs, order deadlines \\
+Ledger height & Position in the ledger & Contract \texttt{block\_height} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Contracts see the ledger height, the mining height and a time of
+$\mathit{genesis}+2\cdot\mathit{slot}$. The ledger-block header commits to its
+parent, slot, the mining blocks it includes, its transactions, the
+post-execution state root, the leader's key, the number of finalized epochs
+and auxiliary data (votes, evidence and a finality proof); its encoding is in
+\cref{app:encodings}.
+
+\subsection{Committee, epochs and leaders}\label{sec:fin-committee}
+
+The parameters are $N=401$ seats and epochs of $L=10$ mining blocks (about
+20 minutes). Each mining block carries a 48-byte $\mathit{vote\_key}$, the hash
+of an ML-DSA-44 public key that the including ledger block supplies
+(\cref{sec:fin-keys}).
+
+\begin{definition}[Epoch, committee, leader]
+A ledger block belongs to epoch $e=\lfloor h_P/L\rfloor$, where $h_P$ is its
+parent's mining height. The committee of epoch $e$ is the $N$ mining blocks at
+heights $Le-N+1$ through $Le$ on the block's branch, one seat each; seats with
+the same $\mathit{vote\_key}$ are merged and weighted by count. Let $C_e$ be
+the identifier of the mining block at height $Le$. The leader of slot $s$ is
+seat
+\[
+i = \mathrm{u64}_{\mathrm{le}}\bigl(\Hdom{leader}{\mathit{chain\_id}\parallel
+e_{\mathrm{u64}}\parallel C_e\parallel s_{\mathrm{u64}}}[0..8)\bigr)\bmod N.
+\]
+\end{definition}
+
+The committee depends only on the mining chain. It does not require any block
+to be final, so a change of committee can never halt block production. A seat
+lives for 401 mining blocks, about 13.4 hours. The leader signs the ledger-block
+identifier with its vote key. An offline leader leaves its slot empty, and the
+next slot has a new leader.
+
+\paragraph{Backup leaders.} When the parent is at least 15 slots (30~s) old,
+or before 401 mining blocks exist, a ledger block may also be signed by the
+vote key of any mining block it includes, or of the last mining block already
+included. As long as anyone mines, the ledger advances.
+
+\paragraph{Fees and capacity.} A block's transaction fees are credited to its
+leader's seat and paid with that seat's reward (\cref{sec:fin-settle}). Ledger
+blocks propagate in compact form, as lists of transaction identifiers that
+peers fill from their mempools. Transactions and participation votes in one
+block are limited to 1~MiB, any 60 consecutive blocks to 15~MiB and $10^9$
+units of contract fuel, and a whole encoded block to 4~MiB.
+
+\subsection{Votes and finality}\label{sec:fin-votes}
+
+A checkpoint is a pair (block, slot). A vote is a link from a source checkpoint
+to a target checkpoint, signed with a vote key over
+\[
+\mathit{vote\_msg} = \Hdom{vote}{\mathit{chain\_id}\parallel e_{\mathrm{u64}}
+\parallel C_e\parallel \mathit{src}\parallel s_{\mathrm{u64}}\parallel
+\mathit{tgt}\parallel t_{\mathrm{u64}}}.
+\]
+
+\begin{enumerate}
+  \item \emph{Voting.} In every slot each seat votes once. The target is the
+        current tip, or the epoch's last block once the tip has passed the
+        epoch. The source is the highest justified checkpoint among the
+        target's ancestors. An empty slot yields a new vote for the same block
+        at the new slot.
+  \item \emph{Justification.} A target is justified when the votes for one
+        link from a justified source reach the threshold. The first source of
+        each epoch is the last block of the previous epoch, which must already
+        be final.
+  \item \emph{Finality.} If $(A,s)$ is justified and the link from $(A,s)$ to
+        a target at slot $s+1$ also reaches the threshold, then $A$ and all its
+        ancestors are final. An offline leader does not prevent this step.
+  \item \emph{Threshold.} Normally 268 seats, just over two thirds. When the
+        target lies at least 60 mining blocks deep on a known branch (about
+        two hours without finality), 241 seats suffice. A block 720 mining
+        blocks deep (about 24 hours) is final without votes.
+  \item \emph{Epoch chaining.} Votes of epoch $e$ can finalize at most up to the
+        last block of $e$, and the next epoch starts from that final block. The
+        committee of every epoch is therefore unique.
+\end{enumerate}
+
+Ledger blocks carry a counter of finalized epochs that can only increase. A
+block that increases it beyond what depth alone implies must include a
+finality proof: the signatures on the final link, sorted by key. Nodes keep
+these proofs, so a node that synchronizes later can verify finality without
+the full vote history.
+
+\paragraph{Fork choice.} Among ledger chains that contain every block the
+node already considers final, a node prefers, in order: the chain containing
+the highest justified checkpoint; the chain whose included mining blocks carry
+more accumulated work; the greater ledger height; the block received first. A
+node never reverts a block it considers final. If it sees a conflicting
+finality proof, it stops reporting finality and raises an alarm, but continues
+to produce and relay blocks.
+
+\begin{definition}[Slashable offences]
+A vote key commits an offence in epoch $e$ if it signs, within that epoch, two
+different votes with the same target slot; two votes such that one's source
+and target slots strictly surround the other's; or two different ledger blocks
+for the same slot.
+\end{definition}
+
+Anyone may include two conflicting signed messages in a ledger block as
+evidence. Every seat of the offending key that has not yet been settled is
+then burned, with its fees. Honest nodes avoid offences mechanically: before
+signing, a node records the slots of the vote in a guard file and flushes it to
+disk, and it signs only votes whose target slot increases and whose source slot
+does not decrease. A node that loses this record votes again only from an
+epoch it has not taken part in.
+
+\subsection{Participation and settlement}\label{sec:fin-settle}
+
+Seats do not expire early, so a miner who mines but never votes keeps its
+weight and delays finality. In simulation, 34\% of such seats kept finality
+about 2.5 hours behind, and 41\% left only finality by depth. Rewards are
+therefore conditional.
+
+A mining block's coinbase creates no outputs when it is included. When the
+ledger's mining height passes $m+500$ (about 17 hours later), seat $m$ is
+\emph{settled}: its coinbase outputs and accumulated fees are either created,
+already mature, or burned.
+
+\begin{definition}[Participation]
+For each epoch $k$, one slot $t_k$ is sampled from the epoch's slot range
+using the identifier of the mining block at height $L(k+1)$, which is unknown
+while epoch $k$ runs. A vote whose target slot is $t_k$ may be included as a
+\emph{participation vote} by a ledger block of epoch $k+1$, $k+2$ or $k+3$, once
+per key and epoch. Among the participation votes of epoch $k$ on a branch, only
+those on the link of greatest seat weight count. Seat $m$ is \emph{eligible}
+in epoch $k$ if, during that epoch, the network was voting for an epoch whose
+committee contains $m$. With $E$ the number of eligible epochs and $S$ the
+number of those in which a counted vote of $m$'s key was included, seat $m$ is
+paid if $3S\ge 2E$ and its key has no slashing record, and burned otherwise.
+\end{definition}
+
+Sampling a single unannounced slot, and counting only the heaviest link, close
+two cheaper strategies: a staller who votes once per epoch, or who votes in
+every slot for a deliberately divergent target, would otherwise satisfy any
+rule that counts valid votes. To pass, a seat must vote on the honest link in
+about two thirds of slots. Eligibility protects honest miners during outages:
+while the network can vote only for the oldest unfinalized epoch, miners
+outside that epoch's committee cannot vote, and they are not penalized. The
+two-thirds requirement leaves a margin for slots in which nobody could vote.
+
+\subsection{Vote keys}\label{sec:fin-keys}
+
+Votes and leader signatures use ML-DSA-44~\cite{S1} (category~2, 1{,}312-byte
+public key, 2{,}420-byte signature) under the context string
+\texttt{bombyx/v1/ml-dsa-44}. The vote message and the ledger-block identifier
+use different hash tags, so neither signature can be passed off as the other.
+Spending still requires ML-DSA-87. A vote key is derived from the wallet seed
+with its own algorithm number in the derivation path (\cref{sec:pq-hd}), so
+it is unrelated to spending keys and can be recovered from the mnemonic. The
+node's encrypted vote keystore holds only the 32-byte vote seed: a compromised
+voting node can sign votes, but it cannot spend.
+
+A broken vote key would let an attacker sign votes and ledger blocks for that
+key's seats, but never spend coins. Votes count only while their epoch is
+being finalized, nodes never revert a block they consider final, and a key
+suspected of compromise is replaced by mining under a new derivation index. We
+therefore accept the smaller parameter set for the 2{,}636-byte votes, which
+each seat sends every two seconds.
+
+Pools mine with the pool node's vote key, so the seats, the votes and the
+seat rewards of a pool's miners belong to the pool, which pays its miners as
+it does today.
+
+\subsection{Safety and liveness}\label{sec:fin-safety}
+
+No rule can keep producing blocks under arbitrary partitions and also never
+finalize conflicting blocks. Bombyx keeps the ledger live and places the
+trade-off in how long a branch must go without votes before the threshold is
+relaxed. Two conflicting finalized blocks require two quorums, and every seat
+in their overlap has committed a slashable offence. \Cref{tab:fin-safety}
+gives the minimum overlap.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Conditions for two conflicting finalized blocks, out of 401 seats.}
+\label{tab:fin-safety}
+\begin{tabular}{@{}p{.30\linewidth}p{.60\linewidth}@{}}
+\toprule
+Finality on each side & Required \\
+\midrule
+268 and 268 seats & At least 135 seats (33.7\%) commit offences \\
+268 and 241 seats & At least 108 seats (26.9\%) commit offences, and one side has lacked votes for about 2 hours \\
+241 and 241 seats & At least 81 seats (20.2\%) commit offences, and both sides have lacked votes for about 2 hours \\
+Depth 720 & A partition longer than about 24 hours with mining on both sides \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Conflicts across epochs are excluded by epoch chaining. The relaxed threshold
+cannot be reached early with a private branch: votes are cast only for the
+current slot, honest nodes do not vote for branches they have not seen, and a
+branch that becomes deep later only causes votes already received to be
+recounted. A private branch must therefore gather 241 seats from offenders
+alone. Only when honest seats are split between partitions does the smaller
+side finalize with 241, and even with all hash rate on one side, 60 mining
+blocks take about two hours. A finality proof carries only the signatures of
+the final link. It can be trusted because, while offenders hold fewer than 135
+seats, at least one honest seat signed it, and honest seats vote only from
+checkpoints they have seen justified; the full votes kept by honest nodes
+remain available as evidence.
+
+Without finality, rewriting the ledger requires outweighing the mining work of
+the current chain, as in plain proof of work. Transactions after the latest
+included mining block correspond to unconfirmed transactions there. Wallets
+display a transaction as final, or as included with its number of mining
+confirmations.
+
+\Cref{tab:fin-liveness} shows how the ledger and finality behave when seats
+leave, from a discrete-event simulation of the full rules over four random
+seeds.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Behaviour when seats leave or stop voting (simulation).}
+\label{tab:fin-liveness}
+\begin{tabular}{@{}p{.34\linewidth}p{.26\linewidth}p{.32\linewidth}@{}}
+\toprule
+Event & Ledger & Finality \\
+\midrule
+Up to one third offline & Continues; empty slots in proportion & Unchanged, about 3~s after inclusion \\
+34\% leave permanently & Longest pause 12--18~s & Resumes after about 2.5--3~h \\
+40\% leave permanently & Continues & Resumes after about 5~h \\
+50\% leave permanently & Continues & Resumes after about 28~h \\
+All miners replaced & Longest pause 70--150~s & Resumes after about 32--33~h \\
+34\% mine but do not vote & Continues & Resumes after 6--19~h; their rewards are burned \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Recovery is slow when a third or more leave because epochs must finalize in
+order, and an epoch that cannot gather votes waits for finality by depth. This
+ordering is what prevents conflicts under partition. With a 12-hour depth
+instead of 24, a 20-hour partition produced conflicting finality in every run.
+Departing seats drop out of the window as new mining blocks arrive, with no
+manual step. A large miner that stops mining but keeps its voting node running
+for 13.4 hours leaves finality unaffected; the reference miner exits this way
+by default.

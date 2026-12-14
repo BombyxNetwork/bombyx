@@ -1,0 +1,28 @@
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=7mm,
+    box/.style={draw,rounded corners,align=center,text width=61mm,
+                minimum height=9mm,font=\small},
+    flow/.style={-{Stealth},semithick}
+  ]
+    \node[box] (inputs) {activations $\mA$ / weights $\mB^{\top}$};
+    \node[box,below=of inputs] (commit) {keyed-BLAKE3 Merkle commit};
+    \node[box,below=of commit] (noise) {noise from header challenge};
+    \node[box,below=of noise] (gemm) {noised int7 GEMM};
+    \node[box,below=of gemm] (lottery) {tile lottery + jackpot fold};
+    \node[box,below=of lottery] (target) {$J \leq \mathrm{target}\cdot\credit$?};
+    \node[box,below=10mm of target] (proof) {STARK certificate (CPU)};
+    \node[box,text width=49mm,right=10mm of gemm] (output)
+      {exact denoise $\rightarrow$ useful output $\mC$};
+    \draw[flow] (inputs) -- (commit);
+    \draw[flow] (commit) -- (noise);
+    \draw[flow] (noise) -- (gemm);
+    \draw[flow] (gemm) -- (lottery);
+    \draw[flow] (lottery) -- (target);
+    \draw[flow] (target) -- node[right,font=\small] {yes} (proof);
+    \draw[flow] (gemm) -- (output);
+  \end{tikzpicture}
+  \caption{One mining attempt inside an inference linear layer. The useful output $\mC$ and the lottery value $J$ come from the same noised product.}
+  \label{fig:mining-flow}
+\end{figure}

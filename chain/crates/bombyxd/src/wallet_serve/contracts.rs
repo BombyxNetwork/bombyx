@@ -1,0 +1,289 @@
+use bombyx_crypto::Address;
+use bombyx_primitives::Amount;
+use bombyx_tx::contract::MIN_FUEL_PRICE;
+use bombyx_tx::{AccountMeta, CallBody, Deposit, Lock, Transaction};
+use bombyx_vm::{MAX_ACCOUNTS, MAX_INPUT, Meta, deploy_deposit, loader_id, program_id, program_meta_id};
+use bombyx_wallet::account::{DEFAULT_GAP, scan, slot};
+use bombyx_wallet::contract::{Coin, FeePolicy, build_call, build_deploy};
+use bombyx_wallet::rpc::submit_tx;
+use bombyx_wallet::idl::{self, Idl};
+use bombyx_wallet::{Result, parse_id};
+use serde_json::{Value, json};
+
+use super::{Action, Response, WalletServer, amount_json, err, lock, ok};
+
+fn atoms_field(body: &Value, k: &str) -> std::result::Result<Option<u64>, String> {
+    match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse().ok())
+            .map(Some)
+            .ok_or(format!("{k} must be an atom decimal string")),
+    }
+}
+
+fn call_body(body: &Value) -> std::result::Result<CallBody, String> {
+    let program = parse_id(body.get("program").and_then(Value::as_str).ok_or("program required")?)?;
+    let list = body.get("accounts").and_then(Value::as_array).ok_or("accounts must be an array")?;
+    if list.len() >= MAX_ACCOUNTS {
+        return Err(format!("at most {} accounts", MAX_ACCOUNTS - 1));
+    }
+    let accounts = list
+        .iter()
+        .map(|a| {
+            Ok(AccountMeta {
+                id: parse_id(a.get("id").and_then(Value::as_str).ok_or("accounts[].id required")?)?,
+                writable: a.get("writable").and_then(Value::as_bool).ok_or("accounts[].writable must be a boolean")?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    let data = hex::decode(body.get("data_hex").and_then(Value::as_str).unwrap_or("")).map_err(|e| format!("data_hex: {e}"))?;
+    if data.len() > MAX_INPUT {
+        return Err(format!("data_hex: at most {MAX_INPUT} bytes"));
+    }
+    let deposit = match body.get("deposit") {
+        None | Some(Value::Null) => None,
+        Some(d) => {
+            let account = d.get("account").and_then(Value::as_u64).and_then(|a| u8::try_from(a).ok()).ok_or("deposit.account must be an account position")?;
+            if usize::from(account) >= accounts.len() {
+                return Err("deposit.account is not a listed account".into());
+            }
+            let amount = atoms_field(d, "amount")?.ok_or("deposit.amount required")?;
+            Some(Deposit { account, amount: Amount::from_atoms(amount).map_err(|e| e.to_string())? })
+        }
+    };
+    Ok(CallBody {
+        program,
+        accounts,
+        data,
+        deposit,
+        fuel_limit: body.get("fuel_limit").and_then(Value::as_u64).unwrap_or(0),
+        fuel_price: body.get("fuel_price").and_then(Value::as_u64).unwrap_or(MIN_FUEL_PRICE),
+    })
+}
+
+fn summarize(tx: &Transaction, change: Address, locked: u64, value_of: impl Fn(&bombyx_tx::OutPoint) -> Option<Amount>) -> Result<(usize, u64, u64, u64)> {
+    let mut back = 0u64;
+    for o in tx.outputs() {
+        match o.lock {
+            Lock::Pay(a) if a == change => back = back.checked_add(o.value.atoms()).ok_or("overflow")?,
+            _ => return Err("unexpected output in built transaction".into()),
+        }
+    }
+    let mut total = 0u64;
+    let ins = tx.spent_outpoints();
+    for op in &ins {
+        total = total.checked_add(value_of(op).ok_or("input not owned by this wallet")?.atoms()).ok_or("overflow")?;
+    }
+    let fee = total.checked_sub(back).and_then(|x| x.checked_sub(locked)).ok_or("outputs exceed inputs")?;
+    Ok((ins.len(), total, back, fee))
+}
+
+impl WalletServer {
+    pub(super) fn contract_post(&self, op: &str, body: &Value) -> Response {
+        if let Err(r) = self.signing() {
+            return r;
+        }
+        match op {
+            "call/prepare" => self.contract_prepare(body, false),
+            "deploy/prepare" => self.contract_prepare(body, true),
+            "call/confirm" => self.contract_confirm(body, "call"),
+            "deploy/confirm" => self.contract_confirm(body, "deploy"),
+            _ => err(404, "not found"),
+        }
+    }
+
+    pub(super) fn contract_idl(&self, program: &str) -> Response {
+        let id = match parse_id(program) {
+            Ok(h) => h,
+            Err(e) => return err(400, format!("program: {e}")),
+        };
+        let acct = match bombyx_wallet::rpc::account(&self.rpc, id) {
+            Ok(a) => a,
+            Err(e) => return err(502, e),
+        };
+        let Some(code) = acct.filter(|a| a.executable && a.owner == loader_id()).map(|a| a.data) else {
+            return err(404, "no such program");
+        };
+        let meta = match crate::contract::account(&self.rpc, &program_meta_id(&id)) {
+            Ok(a) => a.as_ref().and_then(Meta::of),
+            Err(e) => return err(502, e),
+        };
+        let parse = |raw: &[u8]| -> std::result::Result<Value, String> {
+            let text = std::str::from_utf8(raw).map_err(|_| "IDL is not UTF-8".to_string())?;
+            Idl::parse(text)?;
+            serde_json::from_str(text).map_err(|e| e.to_string())
+        };
+        let found = match meta.as_ref().filter(|m| !m.idl.is_empty()) {
+            Some(m) => parse(&m.idl).map(|v| Some((v, "registry"))),
+            None => idl::section(&code).and_then(|sec| sec.map(|s| parse(s).map(|v| (v, "chain"))).transpose()),
+        };
+        let net = lock(&self.ks).net;
+        let mut out = json!({
+            "program": id.to_string(),
+            "authority": meta.and_then(|m| m.authority).map(|a| a.to_text(net)),
+            "idl": null,
+        });
+        match found {
+            Ok(Some((v, source))) => {
+                out["idl"] = v;
+                out["idl_source"] = json!(source);
+            }
+            Ok(None) => {}
+            Err(e) => out["idl_error"] = json!(e),
+        }
+        ok(out)
+    }
+
+    fn simulate(&self, b: &CallBody, signers: &[Address]) -> std::result::Result<Value, Response> {
+        crate::contract::simulate(&self.rpc, b, signers).map_err(|e| err(400, format!("simulation rejected: {e}")))
+    }
+
+    fn contract_prepare(&self, body: &Value, deploy: bool) -> Response {
+        let fee = match atoms_field(body, "fee_atoms") {
+            Ok(f) => f.map_or(FeePolicy::default(), FeePolicy::Fixed),
+            Err(e) => return err(400, e),
+        };
+        let (mut call, code) = if deploy {
+            match body.get("code_hex").and_then(Value::as_str).map(hex::decode) {
+                Some(Ok(c)) => (None, c),
+                Some(Err(e)) => return err(400, format!("code_hex: {e}")),
+                None => return err(400, "code_hex required"),
+            }
+        } else {
+            match call_body(body) {
+                Ok(c) => (Some(c), Vec::new()),
+                Err(e) => return err(400, e),
+            }
+        };
+        let g = match self.seed() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        let Some(seed) = g.as_ref() else { return err(423, "wallet is locked") };
+        let (net, next) = {
+            let ks = lock(&self.ks);
+            (ks.net, ks.next_index)
+        };
+        let s = match scan(&self.rpc, seed, net, next, DEFAULT_GAP) {
+            Ok(s) => s,
+            Err(e) => return err(502, e),
+        };
+        let from = match body.get("from_index") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().and_then(|i| u32::try_from(i).ok()) {
+                Some(i) if i < s.next_index => Some(i),
+                _ => return err(400, "from_index is not one of this wallet's addresses"),
+            },
+        };
+        let change_index = from.unwrap_or(s.next_index);
+        let change = slot(seed, net, change_index).address;
+        let coins: Vec<Coin<'_>> = s
+            .coins
+            .iter()
+            .filter(|(k, _, _)| from.is_none_or(|i| s.slots[*k].index == i))
+            .map(|(k, op, o)| (*op, o.clone(), &s.slots[*k].key))
+            .collect();
+        let Some(payer) = coins.first().and_then(|(_, o, _)| o.lock.signer()) else {
+            return err(400, if from.is_some() { "no spendable coins at from_index" } else { "no spendable coins" });
+        };
+        if let Some(c) = call.as_mut()
+            && c.fuel_limit == 0
+            && let Err(e) = crate::contract::fit_fuel(&self.rpc, c, &[payer], self.params.max_block_fuel)
+        {
+            return err(400, format!("simulation rejected: {e}"));
+        }
+        let built = match &call {
+            Some(c) => build_call(&self.params.chain_id, &coins, &[], change, c.clone(), fee),
+            None => build_deploy(&self.params.chain_id, &coins, change, code.clone(), fee),
+        };
+        let (tx, fee) = match built {
+            Ok(v) => v,
+            Err(e) => return err(400, e),
+        };
+        let locked = call.as_ref().map_or(deploy_deposit(code.len()), |c| c.deposit_amount().atoms());
+        let value_of = |op: &bombyx_tx::OutPoint| s.coins.iter().find(|(_, o, _)| o == op).map(|(_, _, t)| t.value);
+        let (inputs, inputs_total, back, real_fee) = match summarize(&tx, change, locked, value_of) {
+            Ok(v) => v,
+            Err(e) => return err(500, e),
+        };
+        if real_fee != fee {
+            return err(500, "internal: built transaction does not match request");
+        }
+        let mut signers: Vec<Address> = Vec::new();
+        for op in tx.spent_outpoints() {
+            if let Some(a) = s.coins.iter().find(|(_, o, _)| *o == op).and_then(|(_, _, t)| t.lock.signer())
+                && !signers.contains(&a)
+            {
+                signers.push(a);
+            }
+        }
+        let Some(spent) = super::spent_hex(&tx, |op| s.coins.iter().find(|(_, o, _)| o == op).map(|(_, _, t)| t)) else {
+            return err(500, "internal: spent output missing");
+        };
+        drop(g);
+        let a = |v: u64| amount_json(Amount::from_atoms(v).unwrap_or(Amount::ZERO));
+        let txid = tx.txid();
+        let mut shown = json!({
+            "kind": if deploy { "deploy" } else { "call" },
+            "txid": txid.to_string(),
+            "fee": a(fee),
+            "locked": a(locked),
+            "change": a(back),
+            "change_address": change.to_text(net),
+            "from_index": from,
+            "refund_address": signers.first().map(|x| x.to_text(net)),
+            "signers": signers.iter().map(|x| x.to_text(net)).collect::<Vec<_>>(),
+            "inputs": inputs,
+            "inputs_total": a(inputs_total),
+            "size": tx.encode().len(),
+            "tx_hex": hex::encode(tx.encode()),
+            "spent_hex": spent,
+            "expires_in_secs": super::PREPARED_TTL.as_secs(),
+        });
+        match &call {
+            Some(c) => {
+                let sim = match self.simulate(c, &signers) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                shown["program"] = json!(c.program.to_string());
+                shown["accounts"] = json!(c.accounts.iter().map(|m| json!({ "id": m.id.to_string(), "writable": m.writable })).collect::<Vec<_>>());
+                shown["data_hex"] = json!(hex::encode(&c.data));
+                shown["deposit"] = c.deposit.as_ref().map_or(Value::Null, |d| json!({ "account": d.account, "amount": a(d.amount.atoms()) }));
+                shown["fuel_limit"] = json!(c.fuel_limit);
+                shown["fuel_price"] = json!(c.fuel_price);
+                shown["simulation"] = sim;
+            }
+            None => {
+                shown["program_id"] = json!(program_id(&txid, 0).to_string());
+                shown["code_bytes"] = json!(code.len());
+            }
+        }
+        match self.stash(Action::Tx { tx, change_index, kind: if deploy { "deploy" } else { "call" } }) {
+            Ok(id) => {
+                shown["id"] = json!(id);
+                ok(shown)
+            }
+            Err(r) => r,
+        }
+    }
+
+    fn contract_confirm(&self, body: &Value, kind: &str) -> Response {
+        let (tx, change_index) = match self.take(body) {
+            Ok(Action::Tx { tx, change_index, kind: k }) if k == kind => (tx, change_index),
+            Ok(_) => return err(400, format!("id is not a contract {kind}")),
+            Err(r) => return r,
+        };
+        let Some(next) = change_index.checked_add(1) else { return err(500, "index overflow") };
+        if let Err(e) = self.persist_next(next) {
+            return err(500, e);
+        }
+        match submit_tx(&self.rpc, &tx) {
+            Ok(_) => ok(json!({ "txid": tx.txid().to_string() })),
+            Err(e) => err(502, format!("node refused: {e}")),
+        }
+    }
+}

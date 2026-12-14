@@ -1,0 +1,894 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use bombyx_consensus::ConsensusParams;
+use bombyx_crypto::Address;
+use bombyx_gateway::cli::{self, Conn};
+use bombyx_gateway::pricing::Meter;
+use bombyx_gateway::rules;
+use bombyx_primitives::{Amount, Hash48};
+use bombyx_tx::{OrderTerms, Transaction};
+use bombyx_wallet::auth::AuthFile;
+use bombyx_wallet::http::{http, now};
+use bombyx_wallet::open::Draft;
+use bombyx_wallet::rpc::{Rpc, mempool, spendable, state, submit_tx};
+use bombyx_wallet::service::manifest_hash;
+use bombyx_wallet::{Result, parse_address_hex, parse_bomx, parse_hash};
+use serde_json::{Value, json};
+
+use crate::input::{self, check_upload};
+use crate::store::{BatchError, BatchRec, Chunk, DisputeWatch, FileRec, OrderRec, Phase, Store};
+
+#[derive(Clone, Debug)]
+pub struct OrderPolicy {
+    pub provider: Address,
+    pub arbitrator: Address,
+    pub bond: Amount,
+    pub deposit: Amount,
+    pub max_penalty: Amount,
+    pub challenge_blocks: u32,
+    pub review_blocks: u32,
+    pub arb_blocks: u32,
+    pub min_budget: Amount,
+}
+
+pub struct Config {
+    pub data: PathBuf,
+    pub conn: Conn,
+    pub rpc: Rpc,
+    pub params: ConsensusParams,
+    pub policy: OrderPolicy,
+    pub max_batch_price: Amount,
+    pub deliver_in: u64,
+    pub manual_accept: bool,
+    pub accept_timeout: u64,
+    pub open_timeout: u64,
+    pub submit_timeout: u64,
+    pub explorer: Option<std::net::SocketAddr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayInfo {
+    pub address: Address,
+    pub models: Vec<(String, Hash48)>,
+    pub max_input_bytes: usize,
+    pub max_lines: u64,
+    pub max_line_bytes: usize,
+    pub raw: Value,
+}
+
+impl GatewayInfo {
+    pub fn fetch(conn: &Conn) -> Result<Self> {
+        let v = http(conn.gateway, "GET", "/v1/info", &[], b"")?.json()?;
+        let u = |k: &str| v["limits"][k].as_u64().ok_or_else(|| format!("gateway info: bad limits.{k}"));
+        let size = |k: &str| u(k).and_then(|x| usize::try_from(x).map_err(|e| e.to_string()));
+        let models = v["models"]
+            .as_array()
+            .ok_or("gateway info: missing models")?
+            .iter()
+            .map(|m| Ok((m["name"].as_str().ok_or("gateway info: bad model name")?.to_string(), parse_hash(m["manifest"].as_str().unwrap_or(""))?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            address: parse_address_hex(v["gateway"].as_str().ok_or("gateway info: missing gateway")?)?,
+            models,
+            max_input_bytes: size("max_input_bytes")?,
+            max_lines: u("max_lines")?,
+            max_line_bytes: size("max_line_bytes")?,
+            raw: v,
+        })
+    }
+}
+
+pub struct Bridge {
+    pub cfg: Config,
+    pub store: Store,
+    pub gw: GatewayInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub model: String,
+    pub manifest: Hash48,
+    pub manifest_bytes: Vec<u8>,
+    pub chunks: Vec<Chunk>,
+    pub input_tokens: u64,
+    pub max_output_tokens: u64,
+    pub total: Amount,
+}
+
+fn new_id(prefix: &str) -> Result<String> {
+    let mut r = [0u8; 12];
+    getrandom::fill(&mut r).map_err(|e| format!("random: {e}"))?;
+    Ok(format!("{prefix}{}", hex::encode(r)))
+}
+
+fn atoms(a: u64) -> Result<Amount> {
+    Amount::from_atoms(a).map_err(|e| e.to_string())
+}
+
+fn replay(prior: BatchRec, input_file_id: &str, endpoint: &str, window: &str, metadata: &Value) -> Result<(BatchRec, bool)> {
+    let same = prior.input_file_id == input_file_id && prior.endpoint == endpoint && prior.completion_window == window && &prior.metadata == metadata;
+    if !same {
+        return Err(format!("idempotency key reused with different parameters (batch {})", prior.id));
+    }
+    Ok((prior, true))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub order: String,
+    pub seq: u64,
+    pub receipt_cumulative: u64,
+    pub metered: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Accept,
+    Dispute,
+}
+
+fn awaiting_review(b: &BatchRec, manual: bool) -> Result<()> {
+    if !manual {
+        return Err("the bridge signs receipts automatically (start it with --manual-accept)".into());
+    }
+    if !matches!(b.phase, Phase::Review { .. }) {
+        return Err("no result is awaiting review".into());
+    }
+    Ok(())
+}
+
+fn sum(xs: impl IntoIterator<Item = u64>) -> Result<u64> {
+    xs.into_iter().try_fold(0u64, |a, x| a.checked_add(x).ok_or_else(|| "amount overflow".to_string()))
+}
+
+impl Bridge {
+    pub fn new(cfg: Config) -> Result<Self> {
+        let store = Store::open(&cfg.data)?;
+        let gw = GatewayInfo::fetch(&cfg.conn)?;
+        Ok(Self { cfg, store, gw })
+    }
+
+    fn me(&self) -> Result<Address> {
+        Ok(cli::connect(&self.cfg.conn)?.signer.address())
+    }
+
+    fn evidence(&self, order: &Hash48, seq: u64, ext: &str) -> PathBuf {
+        cli::file(&self.cfg.conn, order, seq, ext)
+    }
+
+    pub fn upload(&self, filename: &str, purpose: &str, raw: &[u8]) -> Result<FileRec> {
+        if purpose != "batch" {
+            return Err("purpose must be \"batch\"".into());
+        }
+        let u = check_upload(raw, self.gw.max_line_bytes)?;
+        let tmp = self.cfg.data.join("tmp");
+        let expanded = crate::tools::expand(&u.data, || crate::tools::Live::new(self.cfg.rpc.clone(), &tmp))?;
+        let u = if expanded == u.data { u } else { check_upload(&expanded, self.gw.max_line_bytes)? };
+        let f = FileRec {
+            id: new_id("file-")?,
+            filename: filename.chars().filter(|c| !c.is_control()).take(256).collect(),
+            bytes: u.data.len() as u64,
+            created_at: now(),
+            purpose: purpose.into(),
+            lines: u.lines,
+        };
+        self.store.put_file(&f, &u.data)?;
+        Ok(f)
+    }
+
+    fn manifest_bytes(&self, m: &Hash48) -> Result<Vec<u8>> {
+        let key = format!("manifest/{m}");
+        if let Some(b) = self.store.blob(&key)? {
+            return Ok(b);
+        }
+        let b = http(self.cfg.conn.gateway, "GET", &format!("/v1/models/{m}/manifest"), &[], b"")?.ok()?;
+        if manifest_hash(&b) != *m {
+            return Err("gateway returned a manifest that does not match its hash".into());
+        }
+        self.store.put_blob(&key, &b)?;
+        Ok(b)
+    }
+
+    fn meter(&self, manifest: &[u8]) -> Result<Meter> {
+        cli::meter(&self.cfg.conn, manifest)
+    }
+
+    pub fn plan(&self, input_file_id: &str) -> Result<Plan> {
+        let f = self.store.file(input_file_id)?.ok_or_else(|| format!("no such file {input_file_id}"))?;
+        if f.purpose != "batch" {
+            return Err(format!("file {input_file_id} is not a batch input"));
+        }
+        let data = self.store.blob(input_file_id)?.ok_or("file content missing")?;
+        let model = check_upload(&data, self.gw.max_line_bytes)?.model;
+        let manifest = self
+            .gw
+            .models
+            .iter()
+            .find(|(n, _)| *n == model)
+            .map(|(_, m)| *m)
+            .ok_or_else(|| format!("the gateway does not serve model {model:?}"))?;
+        let manifest_bytes = self.manifest_bytes(&manifest)?;
+        let meter = self.meter(&manifest_bytes)?;
+        let max_lines = meter.manifest.max_lines.min(self.gw.max_lines);
+        let (mut chunks, mut tin, mut tout) = (Vec::new(), 0u64, 0u64);
+        for (start, end) in input::split(&data, max_lines, self.gw.max_input_bytes)? {
+            let q = meter.quote(&input::lines(&data, start, end)?).map_err(|e| format!("lines {}..{}: {e}", start + 1, end))?;
+            tin = tin.checked_add(q.input_tokens).ok_or("token overflow")?;
+            tout = tout.checked_add(q.max_output_tokens).ok_or("token overflow")?;
+            chunks.push(Chunk { start, end, quote: q.max_price.atoms(), seq: None, metered: None, succeeded: 0, failed: 0 });
+        }
+        let total = atoms(sum(chunks.iter().map(|c| c.quote))?)?;
+        Ok(Plan { model, manifest, manifest_bytes, chunks, input_tokens: tin, max_output_tokens: tout, total })
+    }
+
+    pub fn create_batch(&self, input_file_id: &str, endpoint: &str, window: &str, metadata: Value, key: Option<&str>) -> Result<(BatchRec, bool)> {
+        let metadata = if metadata.is_null() { json!({}) } else { metadata };
+        if let Some(k) = key {
+            if k.is_empty() || k.len() > 255 || !k.bytes().all(|c| c.is_ascii_graphic()) {
+                return Err("Idempotency-Key must be 1..=255 visible ASCII characters".into());
+            }
+            if let Some(prior) = self.store.batch_by_key(k)? {
+                return replay(prior, input_file_id, endpoint, window, &metadata);
+            }
+        }
+        if endpoint != "/v1/chat/completions" {
+            return Err("endpoint must be /v1/chat/completions".into());
+        }
+        if window != "24h" {
+            return Err("completion_window must be 24h".into());
+        }
+        if !metadata.is_object() {
+            return Err("metadata must be an object".into());
+        }
+        let mut cap = self.cfg.max_batch_price;
+        if let Some(m) = metadata.get("max_price") {
+            let want = parse_bomx(m.as_str().ok_or("metadata.max_price must be a BOMX string")?)?;
+            if want > cap {
+                return Err(format!("metadata.max_price {want} exceeds the bridge limit {cap}"));
+            }
+            cap = want;
+        }
+        rules::parse_plain_shares(metadata.get("plain_shares")).map_err(|e| format!("metadata.{e}"))?;
+        let p = self.plan(input_file_id)?;
+        if p.total > cap {
+            return Err(format!("quote {} exceeds the price limit {cap}", p.total));
+        }
+        let b = BatchRec {
+            id: new_id("batch_")?,
+            input_file_id: input_file_id.into(),
+            endpoint: endpoint.into(),
+            completion_window: window.into(),
+            metadata,
+            model: p.model,
+            manifest: p.manifest.to_string(),
+            created_at: now(),
+            status: "validating".into(),
+            max_price: cap.atoms(),
+            chunks: p.chunks,
+            next: 0,
+            phase: Phase::Pending,
+            cancel_requested: false,
+            accept_requested: false,
+            dispute_requested: false,
+            output_file_id: None,
+            error_file_id: None,
+            errors: Vec::new(),
+            last_error: None,
+            in_progress_at: None,
+            finalizing_at: None,
+            completed_at: None,
+            failed_at: None,
+            cancelling_at: None,
+            cancelled_at: None,
+        };
+        match self.store.insert_batch(&b, key)? {
+            Ok(()) => Ok((b, false)),
+            Err(prior) => replay(prior, input_file_id, &b.endpoint, &b.completion_window, &b.metadata),
+        }
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<BatchRec> {
+        self.store.update_batch(id, |b| {
+            if b.terminal() {
+                return Err(format!("batch is already {}", b.status));
+            }
+            if !b.cancel_requested {
+                b.cancel_requested = true;
+                b.cancelling_at = Some(now());
+                b.status = "cancelling".into();
+            }
+            Ok(())
+        })
+    }
+
+    pub fn decide(&self, id: &str, seen: &Seen, d: Decision) -> Result<BatchRec> {
+        let manual = self.cfg.manual_accept;
+        self.store.batch(id)?.ok_or_else(|| format!("no such batch {id}")).and_then(|b| {
+            if b.terminal() {
+                return Err(format!("batch is already {}", b.status));
+            }
+            awaiting_review(&b, manual)
+        })?;
+        let (p, _) = self.review_preview(id)?;
+        let micro = p["micro_batch"].as_u64().ok_or("bad review")?;
+        let num = |k: &str| p[k].as_str().and_then(|s| s.parse::<u64>().ok());
+        let now = Seen {
+            order: p["order"].as_str().unwrap_or_default().to_string(),
+            seq: p["seq"].as_u64().ok_or("bad review")?,
+            receipt_cumulative: num("receipt_cumulative").ok_or("bad review")?,
+            metered: num("metered").ok_or("bad review")?,
+        };
+        if now != *seen {
+            return Err(format!(
+                "review changed: now order {} seq {} receipt_cumulative {} metered {}",
+                now.order, now.seq, now.receipt_cumulative, now.metered
+            ));
+        }
+        self.store.update_batch(id, |b| {
+            if b.terminal() {
+                return Err(format!("batch is already {}", b.status));
+            }
+            awaiting_review(b, manual)?;
+            match &b.phase {
+                Phase::Review { order, seq } if *order == seen.order && *seq == seen.seq && b.next as u64 == micro => {}
+                _ => return Err("review changed: the micro-batch under review moved on; fetch the review again".into()),
+            }
+            match d {
+                Decision::Accept => b.accept_requested = true,
+                Decision::Dispute => b.dispute_requested = true,
+            }
+            Ok(())
+        })
+    }
+
+    pub fn tick(&self) {
+        let batches = match self.store.batches() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("[client] {e}"),
+        };
+        for b in batches.iter().filter(|b| !b.terminal()) {
+            if let Err(e) = self.step(b) {
+                eprintln!("[client] {}: {e}", b.id);
+                let _ = self.store.update_batch(&b.id, |r| {
+                    r.last_error = Some(e);
+                    Ok(())
+                });
+            }
+        }
+        if let Err(e) = self.watch_disputes() {
+            eprintln!("[client] disputes: {e}");
+        }
+    }
+
+    fn set_phase(&self, id: &str, phase: Phase, f: impl FnOnce(&mut BatchRec)) -> Result<BatchRec> {
+        self.store.update_batch(id, |r| {
+            r.phase = phase;
+            r.last_error = None;
+            f(r);
+            Ok(())
+        })
+    }
+
+    fn step(&self, b: &BatchRec) -> Result<()> {
+        match b.phase.clone() {
+            Phase::Pending => self.assign_order(b),
+            Phase::Proposed { order, draft, since } => self.await_acceptance(b, &order, &draft, since),
+            Phase::Opening { order, tx, since } => self.await_open(b, &order, &tx, since),
+            Phase::Ready { order } => self.next_chunk(b, &order),
+            Phase::Submitting { order, since } => self.submit_chunk(b, &order, since),
+            Phase::Submitted { order, seq, deliver_by } => self.await_result(b, &order, seq, deliver_by),
+            Phase::Review { order, seq } => self.review(b, &order, seq),
+            Phase::Done => Ok(()),
+        }
+    }
+
+    fn leased(&self, except: &str) -> Result<HashSet<String>> {
+        Ok(self
+            .store
+            .batches()?
+            .iter()
+            .filter(|b| b.id != except && !b.terminal())
+            .filter_map(|b| b.phase.order().map(str::to_string))
+            .collect())
+    }
+
+    fn usable(&self, order: &Hash48, need: Amount) -> Result<bool> {
+        let c = cli::connect(&self.cfg.conn)?;
+        let nb = cli::next_batch(&self.cfg.conn, &c, &self.cfg.rpc, order)?;
+        let t = &nb.escrow.terms;
+        let p = &self.cfg.policy;
+        let left = t.budget.checked_sub(nb.base).map_err(|e| e.to_string())?;
+        Ok(t.provider == p.provider && t.arbitrator == p.arbitrator && nb.escrow.closing.is_none() && left >= need)
+    }
+
+    fn assign_order(&self, b: &BatchRec) -> Result<()> {
+        if b.cancel_requested {
+            return self.finish(b, "cancelled", None);
+        }
+        let need = atoms(b.remaining_quote()?)?;
+        let leased = self.leased(&b.id)?;
+        for o in self.store.orders()?.iter().filter(|o| !o.retired && !leased.contains(&o.order)) {
+            let oid = parse_hash(&o.order)?;
+            match self.usable(&oid, need) {
+                Ok(true) => {
+                    let order = o.order.clone();
+                    self.set_phase(&b.id, Phase::Ready { order }, |r| {
+                        r.status = "in_progress".into();
+                        r.in_progress_at.get_or_insert(now());
+                    })?;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) if e.contains("no live escrow") => self.store.update_order(&o.order, |r| r.retired = true)?,
+                Err(_) => {}
+            }
+        }
+        let opening = self.store.batches()?.iter().any(|x| x.id != b.id && matches!(x.phase, Phase::Proposed { .. } | Phase::Opening { .. }));
+        if opening {
+            return Ok(());
+        }
+        let p = &self.cfg.policy;
+        let me = self.me()?;
+        let terms = OrderTerms {
+            customer: me,
+            provider: p.provider,
+            gateway: self.gw.address,
+            arbitrator: p.arbitrator,
+            budget: need.max(p.min_budget),
+            bond_required: p.bond,
+            dispute_deposit: p.deposit,
+            max_penalty: p.max_penalty,
+            challenge_blocks: p.challenge_blocks,
+            review_blocks: p.review_blocks,
+            arb_blocks: p.arb_blocks,
+        };
+        let d = cli::connect(&self.cfg.conn)?.signer.propose(&self.cfg.rpc, terms)?;
+        let order = d.order_id()?.to_string();
+        eprintln!("[client] {}: proposing order {order} budget {}", b.id, terms.budget);
+        self.set_phase(&b.id, Phase::Proposed { order, draft: d.encode(), since: now() }, |_| {})?;
+        Ok(())
+    }
+
+    fn proposal_path(order: &str) -> String {
+        format!("/v1/proposals/{order}")
+    }
+
+    fn await_acceptance(&self, b: &BatchRec, order: &str, draft: &str, since: u64) -> Result<()> {
+        let c = cli::connect(&self.cfg.conn)?;
+        let withdraw = || c.call("DELETE", &Self::proposal_path(order), b"");
+        if b.cancel_requested {
+            let _ = withdraw();
+            return self.finish(b, "cancelled", None);
+        }
+        if now() > since.saturating_add(self.cfg.accept_timeout) {
+            let _ = withdraw();
+            return self.finish(b, "failed", Some(("order_not_accepted", "the provider did not accept the order in time".into())));
+        }
+        let r = c.call("GET", &Self::proposal_path(order), b"")?;
+        if r.status == 404 {
+            c.call("POST", "/v1/proposals", draft.as_bytes())?.json()?;
+            return Ok(());
+        }
+        let v = r.json()?;
+        let Some(accepted) = v["accepted"].as_str() else { return Ok(()) };
+        let (mine, theirs) = (Draft::decode(draft)?, Draft::decode(accepted)?);
+        if theirs.escrow()? != mine.escrow()? {
+            let _ = withdraw();
+            return self.finish(b, "failed", Some(("order_rejected", "the provider returned a draft with different order terms".into())));
+        }
+        let tx = c.signer.finish_open(&self.cfg.params.chain_id, theirs)?;
+        self.store.put_order(&OrderRec { order: order.into(), created_at: now(), retired: false, dispute: None })?;
+        self.set_phase(&b.id, Phase::Opening { order: order.into(), tx: hex::encode(tx.encode()), since: now() }, |_| {})?;
+        if let Err(e) = submit_tx(&self.cfg.rpc, &tx) {
+            eprintln!("[client] {}: open tx: {e} (will retry)", b.id);
+        }
+        Ok(())
+    }
+
+    fn await_open(&self, b: &BatchRec, order: &str, tx: &str, since: u64) -> Result<()> {
+        let oid = parse_hash(order)?;
+        if state(&self.cfg.rpc, &oid)?.escrow.is_some() {
+            eprintln!("[client] {}: order {order} open", b.id);
+            self.set_phase(&b.id, Phase::Ready { order: order.into() }, |r| {
+                r.status = if r.cancel_requested { "cancelling".into() } else { "in_progress".into() };
+                r.in_progress_at.get_or_insert(now());
+            })?;
+            return Ok(());
+        }
+        if now() > since.saturating_add(self.cfg.open_timeout) {
+            self.store.update_order(order, |r| r.retired = true)?;
+            return self.finish(b, "failed", Some(("order_not_opened", "the order-opening transaction did not confirm in time".into())));
+        }
+        let tx = Transaction::decode(&hex::decode(tx).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        if !mempool(&self.cfg.rpc)?.contains(&tx.txid()) {
+            submit_tx(&self.cfg.rpc, &tx)?;
+        }
+        Ok(())
+    }
+
+    fn next_chunk(&self, b: &BatchRec, order: &str) -> Result<()> {
+        if b.next >= b.chunks.len() {
+            return self.finish(b, "completed", None);
+        }
+        if b.cancel_requested {
+            return self.finish(b, "cancelled", None);
+        }
+        self.set_phase(&b.id, Phase::Submitting { order: order.into(), since: now() }, |_| {})?;
+        self.submit_chunk(b, order, now())
+    }
+
+    fn chunk_input(&self, b: &BatchRec) -> Result<Vec<u8>> {
+        let data = self.store.blob(&b.input_file_id)?.ok_or("input file missing")?;
+        let c = &b.chunks[b.next];
+        input::lines(&data, c.start, c.end)
+    }
+
+    fn submit_chunk(&self, b: &BatchRec, order: &str, since: u64) -> Result<()> {
+        let oid = parse_hash(order)?;
+        let chunk = self.chunk_input(b)?;
+        let conn = &self.cfg.conn;
+        let c = cli::connect(conn)?;
+        let open = cli::order_view(&c, &oid)?.and_then(|v| v["open_batch"].as_u64());
+        let seq = match open.filter(|&s| std::fs::read(self.evidence(&oid, s, "input")).ok().as_deref() == Some(chunk.as_slice())) {
+            Some(s) => s,
+            None => {
+                let manifest = self.manifest_bytes(&parse_hash(&b.manifest)?)?;
+                let text = String::from_utf8(chunk).map_err(|_| "input is not UTF-8")?;
+                let quote = atoms(b.chunks[b.next].quote)?;
+                let forbid_plain = rules::parse_plain_shares(b.metadata.get("plain_shares"))?;
+                match cli::submit_batch(conn, &self.cfg.rpc, &oid, &manifest, &text, Some(quote), self.cfg.deliver_in, forbid_plain) {
+                    Ok((s, _, price)) if price == quote => s,
+                    Ok((_, _, price)) => return Err(format!("internal: price {price} differs from quote {quote}")),
+                    Err(e) if now() > since.saturating_add(self.cfg.submit_timeout) => {
+                        return self.finish(b, "failed", Some(("submit_failed", e)));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let auth = AuthFile::decode(&std::fs::read_to_string(self.evidence(&oid, seq, "batch")).map_err(|e| e.to_string())?)?.batch()?;
+        let i = b.next;
+        self.set_phase(&b.id, Phase::Submitted { order: order.into(), seq, deliver_by: auth.deliver_by }, |r| r.chunks[i].seq = Some(seq))?;
+        Ok(())
+    }
+
+    fn await_result(&self, b: &BatchRec, order: &str, seq: u64, deliver_by: u64) -> Result<()> {
+        let oid = parse_hash(order)?;
+        let c = cli::connect(&self.cfg.conn)?;
+        let view = cli::order_view(&c, &oid)?.ok_or("gateway does not know the order")?;
+        let ready = view["batches"]
+            .as_array()
+            .and_then(|bs| bs.iter().find(|x| x["seq"].as_u64() == Some(seq)))
+            .is_some_and(|x| x["result_commitment"].is_string());
+        if !ready {
+            if state(&self.cfg.rpc, &oid)?.mining_height > deliver_by {
+                self.store.update_order(order, |r| r.retired = true)?;
+                return self.finish(b, "failed", Some(("provider_timeout", format!("no result for micro-batch {seq} before height {deliver_by}"))));
+            }
+            return Ok(());
+        }
+        let result = cli::fetch_result(&self.cfg.conn, &self.cfg.rpc, &oid, seq, false)?;
+        let usage = self.meter(&self.manifest_bytes(&parse_hash(&b.manifest)?)?)?.metered(&self.chunk_input(b)?, &result)?;
+        let (ok, n) = (usage.succeeded, usage.lines.len() as u64);
+        self.store.put_blob(&format!("{}/{}", b.id, b.next), &result)?;
+        let i = b.next;
+        let rec = self.set_phase(&b.id, Phase::Review { order: order.into(), seq }, |r| {
+            r.chunks[i].succeeded = ok;
+            r.chunks[i].failed = n - ok;
+        })?;
+        if self.cfg.manual_accept {
+            return Ok(());
+        }
+        self.receipt(&rec, order, seq)
+    }
+
+    fn receipt(&self, b: &BatchRec, order: &str, seq: u64) -> Result<()> {
+        let oid = parse_hash(order)?;
+        let result = self.store.blob(&format!("{}/{}", b.id, b.next))?.ok_or("chunk result missing")?;
+        let c = cli::connect(&self.cfg.conn)?;
+        let cumulative = cli::sign_receipt(&self.cfg.conn, &c, &oid, seq, &result)?;
+        let auth = AuthFile::decode(&std::fs::read_to_string(self.evidence(&oid, seq, "batch")).map_err(|e| e.to_string())?)?.batch()?;
+        let base = auth.cumulative.checked_sub(auth.price).map_err(|e| e.to_string())?;
+        let metered = cumulative.checked_sub(base).map_err(|e| e.to_string())?.atoms();
+        let i = b.next;
+        self.set_phase(&b.id, Phase::Ready { order: order.into() }, |r| {
+            r.chunks[i].metered = Some(metered);
+            r.next = i + 1;
+            r.accept_requested = false;
+        })?;
+        Ok(())
+    }
+
+    pub fn review_preview(&self, id: &str) -> Result<(Value, Vec<u8>)> {
+        let b = self.store.batch(id)?.ok_or_else(|| format!("no such batch {id}"))?;
+        let Phase::Review { order, seq } = &b.phase else { return Err("no result is awaiting review".into()) };
+        let oid = parse_hash(order)?;
+        let result = self.store.blob(&format!("{}/{}", b.id, b.next))?.ok_or("chunk result missing")?;
+        let (cumulative, usage) = cli::receipt_preview(&self.cfg.conn, &oid, *seq, &result)?;
+        let auth = AuthFile::decode(&std::fs::read_to_string(self.evidence(&oid, *seq, "batch")).map_err(|e| e.to_string())?)?.batch()?;
+        let c = &b.chunks[b.next];
+        let n = usage.lines.len() as u64;
+        let v = json!({
+            "object": "batch.review",
+            "batch_id": b.id,
+            "order": order,
+            "seq": seq,
+            "micro_batch": b.next,
+            "lines": { "start": c.start, "end": c.end },
+            "request_counts": { "total": n, "completed": usage.succeeded, "failed": n - usage.succeeded },
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "metered": usage.cost.atoms().to_string(),
+            "authorized_price": auth.price.atoms().to_string(),
+            "receipt_cumulative": cumulative.atoms().to_string(),
+            "deliver_by": auth.deliver_by,
+            "unit": "atom",
+        });
+        Ok((v, result))
+    }
+
+    fn review(&self, b: &BatchRec, order: &str, seq: u64) -> Result<()> {
+        if b.dispute_requested {
+            let oid = parse_hash(order)?;
+            let auth = AuthFile::decode(&std::fs::read_to_string(self.evidence(&oid, seq, "batch")).map_err(|e| e.to_string())?)?.batch()?;
+            self.store.update_order(order, |r| {
+                r.retired = true;
+                r.dispute = Some(DisputeWatch { seq, deliver_by: auth.deliver_by, submitted: false });
+            })?;
+            return self.finish(b, "failed", Some(("disputed", format!("micro-batch {seq} refused; the bridge disputes it if the provider delivers it on chain"))));
+        }
+        if b.accept_requested || !self.cfg.manual_accept {
+            return self.receipt(b, order, seq);
+        }
+        Ok(())
+    }
+
+    fn watch_disputes(&self) -> Result<()> {
+        for o in self.store.orders()? {
+            let Some(w) = o.dispute.filter(|w| !w.submitted) else { continue };
+            let oid = parse_hash(&o.order)?;
+            let st = state(&self.cfg.rpc, &oid)?;
+            let pending = st.escrow.as_ref().and_then(|(_, out)| match &out.lock {
+                bombyx_tx::Lock::Escrow(e) => e.pending,
+                _ => None,
+            });
+            match pending {
+                Some(p) if p.seq == w.seq && p.arb_deadline.is_none() && !st.pending_in_mempool => {
+                    let signer = cli::connect(&self.cfg.conn)?.signer;
+                    let tx = signer.dispute_tx(&self.cfg.rpc, &self.cfg.params.chain_id, self.cfg.params.dev_fund, oid, w.seq)?;
+                    let txid = submit_tx(&self.cfg.rpc, &tx)?;
+                    eprintln!("[client] order {}: disputed micro-batch {} (tx {txid})", o.order, w.seq);
+                }
+                Some(p) if p.seq == w.seq && p.arb_deadline.is_some() => {
+                    self.store.update_order(&o.order, |r| r.dispute = Some(DisputeWatch { submitted: true, ..w }))?;
+                }
+                _ if st.escrow.is_none() || st.mining_height > w.deliver_by => {
+                    self.store.update_order(&o.order, |r| r.dispute = None)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self, b: &BatchRec, status: &str, error: Option<(&str, String)>) -> Result<()> {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut n_out, mut n_err) = (0u64, 0u64);
+        for i in 0..b.next {
+            let r = self.store.blob(&format!("{}/{i}", b.id))?.ok_or("chunk result missing")?;
+            for line in r.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+                let v: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+                let (buf, n) = if v["error"].is_null() { (&mut out, &mut n_out) } else { (&mut err, &mut n_err) };
+                buf.extend_from_slice(line);
+                buf.push(b'\n');
+                *n += 1;
+            }
+        }
+        let save = |data: &[u8], lines: u64, suffix: &str| -> Result<Option<String>> {
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let f = FileRec {
+                id: new_id("file-")?,
+                filename: format!("{}_{suffix}.jsonl", b.id),
+                bytes: data.len() as u64,
+                created_at: now(),
+                purpose: "batch_output".into(),
+                lines,
+            };
+            self.store.put_file(&f, data)?;
+            Ok(Some(f.id))
+        };
+        let (oid, eid) = (save(&out, n_out, "output")?, save(&err, n_err, "error")?);
+        let t = now();
+        self.set_phase(&b.id, Phase::Done, |r| {
+            r.status = status.into();
+            r.output_file_id = oid;
+            r.error_file_id = eid;
+            if let Some((code, message)) = error {
+                r.errors.push(BatchError { code: code.into(), message });
+            }
+            match status {
+                "completed" => {
+                    r.finalizing_at = Some(t);
+                    r.completed_at = Some(t);
+                }
+                "cancelled" => r.cancelled_at = Some(t),
+                _ => r.failed_at = Some(t),
+            }
+        })?;
+        eprintln!("[client] {}: {status}", b.id);
+        Ok(())
+    }
+
+    fn closed_order(&self, order: &str, me: &Address) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("order".into(), json!(order));
+        m.insert("open".into(), json!(false));
+        let Some(ex) = self.cfg.explorer else { return Value::Object(m) };
+        let got = http(bombyx_wallet::http::Endpoint::Plain(ex), "GET", &format!("/api/order/{order}"), &[], b"")
+            .and_then(|r| r.json())
+            .and_then(|v| closed_history(&v, order, me, &self.cfg.conn.network));
+        match got {
+            Ok(h) => m.extend(h),
+            Err(e) => {
+                m.insert("history_error".into(), json!(e));
+            }
+        }
+        Value::Object(m)
+    }
+
+    pub fn billing(&self) -> Result<Value> {
+        let rpc = &self.cfg.rpc;
+        let me = self.me()?;
+        let wallet = sum(spendable(rpc, me)?.iter().map(|(_, o)| o.value.atoms()))?;
+        let mut orders = Vec::new();
+        let (mut t_settled, mut t_auth, mut t_refund) = (0u64, 0u64, 0u64);
+        for o in self.store.orders()? {
+            let oid = parse_hash(&o.order)?;
+            let st = state(rpc, &oid)?;
+            let Some(e) = st.escrow.and_then(|(_, out)| match out.lock {
+                bombyx_tx::Lock::Escrow(e) => Some(*e),
+                _ => None,
+            }) else {
+                orders.push(self.closed_order(&o.order, &me));
+                continue;
+            };
+            let committed = self.committed(&oid, st.mining_height, e.pending.map(|p| p.seq))?.max(e.settled.atoms());
+            let settled = e.settled.atoms();
+            let authorized = committed - settled;
+            let refundable = e.terms.budget.atoms().saturating_sub(committed);
+            t_settled = t_settled.checked_add(settled).ok_or("overflow")?;
+            t_auth = t_auth.checked_add(authorized).ok_or("overflow")?;
+            t_refund = t_refund.checked_add(refundable).ok_or("overflow")?;
+            orders.push(json!({
+                "order": o.order,
+                "open": true,
+                "retired": o.retired,
+                "budget": e.terms.budget.atoms().to_string(),
+                "settled": settled.to_string(),
+                "authorized_unsettled": authorized.to_string(),
+                "refundable": refundable.to_string(),
+                "disputing": o.dispute.is_some(),
+            }));
+        }
+        let batches: Vec<Value> = self
+            .store
+            .batches()?
+            .iter()
+            .map(|b| {
+                json!({
+                    "batch": b.id,
+                    "status": b.status,
+                    "quote": b.chunks.iter().map(|c| c.quote).sum::<u64>().to_string(),
+                    "metered": b.chunks.iter().filter_map(|c| c.metered).sum::<u64>().to_string(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "object": "billing",
+            "unit": "atom",
+            "wallet": wallet.to_string(),
+            "settled": t_settled.to_string(),
+            "authorized_unsettled": t_auth.to_string(),
+            "refundable": t_refund.to_string(),
+            "orders": orders,
+            "batches": batches,
+        }))
+    }
+
+    fn committed(&self, order: &Hash48, tip: u64, chain_pending: Option<u64>) -> Result<u64> {
+        let dir = &self.cfg.conn.dir;
+        let prefix = format!("{order}-");
+        let mut best = 0u64;
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(0),
+        };
+        for ent in rd {
+            let name = ent.map_err(|e| e.to_string())?.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+            let Some((seq, ext)) = rest.split_once('.') else { continue };
+            let Ok(seq) = seq.parse::<u64>() else { continue };
+            let f = || AuthFile::decode(&std::fs::read_to_string(dir.join(&name)).map_err(|e| e.to_string())?);
+            match ext {
+                "receipt" => best = best.max(f()?.receipt()?.cumulative.atoms()),
+                "batch" if !self.evidence(order, seq, "receipt").exists() => {
+                    let a = f()?.batch()?;
+                    if tip <= a.deliver_by || chain_pending == Some(seq) {
+                        best = best.max(a.cumulative.atoms());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(best)
+    }
+}
+
+pub fn closed_history(v: &Value, order: &str, me: &Address, network: &str) -> Result<serde_json::Map<String, Value>> {
+    if v["order_id"].as_str() != Some(order) {
+        return Err("explorer returned a different order".into());
+    }
+    if v["status"].as_str() != Some("closed") {
+        return Err(format!("explorer has not indexed the close yet (status {})", v["status"]));
+    }
+    let net = bombyx_wallet::hd::NetClass::of(network)?;
+    if bombyx_wallet::parse_user_address(v["customer"].as_str().unwrap_or(""), net)? != *me {
+        return Err("explorer reports a different customer for this order".into());
+    }
+    let atoms = |k: &str| -> Result<u64> { v[k].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| format!("explorer reply: bad {k}")) };
+    let (budget, settled, penalty) = (atoms("budget_atoms")?, atoms("settled_atoms")?, atoms("penalty_atoms")?);
+    let refunded = budget.checked_sub(settled).ok_or("explorer reply: settled exceeds budget")?;
+    let closed = v["events"].as_array().and_then(|e| e.last()).filter(|e| e["action"].as_str().is_some_and(|a| a != "open"));
+    let closed_height = closed.and_then(|e| e["height"].as_u64()).ok_or("explorer reply: no closing event")?;
+    let mut m = serde_json::Map::new();
+    m.insert("budget".into(), json!(budget.to_string()));
+    m.insert("settled".into(), json!(settled.to_string()));
+    m.insert("refunded".into(), json!(refunded.to_string()));
+    m.insert("penalty_received".into(), json!(penalty.to_string()));
+    m.insert("closed_height".into(), json!(closed_height));
+    m.insert("closing_txid".into(), closed.map_or(Value::Null, |e| e["txid"].clone()));
+    Ok(m)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod closed_history_tests {
+    use super::*;
+
+    fn reply(order: &str, customer: &Address) -> Value {
+        json!({
+            "order_id": order,
+            "status": "closed",
+            "customer": customer.0.to_string(),
+            "budget_atoms": "1000",
+            "settled_atoms": "700",
+            "penalty_atoms": "50",
+            "events": [
+                {"height": 10, "txid": "aa", "action": "open", "settled_atoms": "0"},
+                {"height": 20, "txid": "bb", "action": "coop_close", "settled_atoms": "700"}
+            ]
+        })
+    }
+
+    #[test]
+    fn closed_history_checks_and_derives() {
+        let (me, other) = (Address(bombyx_primitives::Hash32([7; 32])), Address(bombyx_primitives::Hash32([8; 32])));
+        let o = Hash48([1; 48]).to_string();
+        let m = closed_history(&reply(&o, &me), &o, &me, "bombyx-devnet").unwrap();
+        assert_eq!(Value::Object(m), json!({"budget": "1000", "settled": "700", "refunded": "300", "penalty_received": "50", "closed_height": 20, "closing_txid": "bb"}));
+        let bad = |f: &dyn Fn(&mut Value)| {
+            let mut v = reply(&o, &me);
+            f(&mut v);
+            closed_history(&v, &o, &me, "bombyx-devnet").unwrap_err()
+        };
+        assert!(bad(&|v| v["order_id"] = json!(Hash48([2; 48]).to_string())).contains("different order"));
+        assert!(bad(&|v| v["status"] = json!("closing")).contains("not indexed the close"));
+        assert!(bad(&|v| v["customer"] = json!(other.0.to_string())).contains("different customer"));
+        assert!(bad(&|v| v["settled_atoms"] = json!("1001")).contains("exceeds budget"));
+        assert!(bad(&|v| v["budget_atoms"] = json!(1000)).contains("bad budget_atoms"));
+        assert!(bad(&|v| v["events"] = json!([{"height": 10, "action": "open"}])).contains("no closing event"));
+    }
+}

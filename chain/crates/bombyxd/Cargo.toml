@@ -1,0 +1,49 @@
+[package]
+name = "bombyxd"
+description = "Bombyx node and command-line tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["dev-work"]
+dev-work = ["bombyx-consensus/dev-work"]
+testnode = ["dev-work", "bombyx-chain/testkit"]
+
+[[bin]]
+name = "bombyxd"
+path = "src/main.rs"
+required-features = ["dev-work"]
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-consensus = { path = "../bombyx-consensus" }
+bombyx-chain = { path = "../bombyx-chain" }
+bombyx-net = { path = "../bombyx-net" }
+bombyx-orders = { path = "../bombyx-orders" }
+bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
+bombyx-vm = { path = "../bombyx-vm" }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hex.workspace = true
+rpassword = "=7.4.0"
+serde_json = "1"
+zeroize = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+
+[dev-dependencies]
+bombyx-chain = { path = "../bombyx-chain", features = ["testkit"] }
+bombyx-gateway = { path = "../bombyx-gateway" }
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+
+[lints]
+workspace = true

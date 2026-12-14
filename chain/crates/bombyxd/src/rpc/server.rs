@@ -1,0 +1,277 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
+use axum::extract::{Extension, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use http_body_util::{BodyExt, Limited};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::auth::Credentials;
+use super::methods::{self, RpcError, WS_ONLY};
+use super::subscribe::{EventAction, Subs, on_event};
+use crate::Service;
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_conns: usize,
+    pub max_body: usize,
+    pub max_batch: usize,
+    pub read_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_conns: 64, max_body: 8 << 20, max_batch: 50, read_timeout: Duration::from_secs(10) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    prefix: u8,
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (ip, prefix) = s.split_once('/').ok_or_else(|| format!("bad CIDR {s:?}: expected <ip>/<prefix>"))?;
+        let net: IpAddr = ip.parse().map_err(|e| format!("bad CIDR {s:?}: {e}"))?;
+        let prefix: u8 = prefix.parse().map_err(|e| format!("bad CIDR {s:?}: {e}"))?;
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return Err(format!("bad CIDR {s:?}: prefix > {max}"));
+        }
+        Ok(Self { net: net.to_canonical(), prefix })
+    }
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let p = u32::from(self.prefix);
+        match (self.net, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = u32::MAX.checked_shl(32 - p).unwrap_or(0);
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = u128::MAX.checked_shl(128 - p).unwrap_or(0);
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+pub struct RpcConfig {
+    pub allow: Vec<Cidr>,
+    pub creds: Credentials,
+    pub limits: Limits,
+}
+
+impl RpcConfig {
+    pub fn allows(&self, ip: IpAddr) -> bool {
+        ip.to_canonical().is_loopback() || self.allow.iter().any(|c| c.contains(ip))
+    }
+}
+
+#[derive(Clone)]
+struct Ctx {
+    cfg: Arc<RpcConfig>,
+    svc: Arc<Service>,
+}
+
+#[derive(Clone)]
+struct Slot(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
+
+pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>) -> std::io::Result<()> {
+    let slots = Arc::new(Semaphore::new(cfg.limits.max_conns.max(1)));
+    let router = Router::new().route("/", post(http_rpc).get(ws_rpc)).with_state(Ctx { cfg: cfg.clone(), svc });
+    loop {
+        let (mut tcp, peer) = listener.accept().await?;
+        if !cfg.allows(peer.ip()) {
+            continue;
+        }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tokio::spawn(async move {
+                let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+            });
+            continue;
+        };
+        let router = router.clone().layer(Extension(Slot(Arc::new(permit))));
+        let read_timeout = cfg.limits.read_timeout;
+        tokio::spawn(async move {
+            let _ = tcp.set_nodelay(true);
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(read_timeout)
+                .serve_connection(TokioIo::new(tcp), TowerToHyperService::new(router))
+                .with_upgrades();
+            let _ = conn.await;
+        });
+    }
+}
+
+fn authorized(cfg: &RpcConfig, h: &HeaderMap) -> bool {
+    cfg.creds.check(h.get(header::AUTHORIZATION).map(|v| v.as_bytes()))
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"bombyxd\"")]).into_response()
+}
+
+async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Response {
+    let lim = &ctx.cfg.limits;
+    if !authorized(&ctx.cfg, &headers) {
+        let drain = async {
+            let mut body = Limited::new(body, lim.max_body);
+            while let Some(Ok(_)) = body.frame().await {}
+        };
+        let _ = tokio::time::timeout(lim.read_timeout, drain).await;
+        return unauthorized();
+    }
+    let read = tokio::time::timeout(lim.read_timeout, Limited::new(body, lim.max_body).collect()).await;
+    let bytes = match read {
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Ok(Ok(c)) => c.to_bytes(),
+    };
+    match handle_blocking(ctx, bytes.to_vec()).await {
+        Some(v) => ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn ws_rpc(
+    State(ctx): State<Ctx>,
+    Extension(slot): Extension<Slot>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Ok(ws) = ws else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    if !authorized(&ctx.cfg, &headers) {
+        return unauthorized();
+    }
+    let max = ctx.cfg.limits.max_body;
+    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| ws_session(socket, ctx, slot))
+}
+
+async fn ws_session(mut socket: WebSocket, ctx: Ctx, _slot: Slot) {
+    let mut events = ctx.svc.node.subscribe();
+    let mut subs = Subs::default();
+    let close = loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                let text = match msg {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Binary(_))) => break Some((1003, "binary frames are not supported")),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
+                    Some(Ok(_)) => continue,
+                };
+                let (svc, max_batch, bytes) = (ctx.svc.clone(), ctx.cfg.limits.max_batch, text.as_bytes().to_vec());
+                let mut s = std::mem::take(&mut subs);
+                let r = tokio::task::spawn_blocking(move || {
+                    let v = handle_payload(&svc, &bytes, max_batch, Some(&mut s));
+                    (v, s)
+                })
+                .await;
+                let Ok((v, s)) = r else { break Some((1011, "handler panicked")) };
+                subs = s;
+                if let Some(v) = v
+                    && socket.send(Message::Text(v.to_string().into())).await.is_err()
+                {
+                    break None;
+                }
+            }
+            ev = events.recv() => match on_event(ev) {
+                EventAction::Push(ev) => {
+                    let frames = if subs.needs_node(&ev) {
+                        let (svc, mut s) = (ctx.svc.clone(), std::mem::take(&mut subs));
+                        let Ok((n, s)) = tokio::task::spawn_blocking(move || (s.notifications(&svc, &ev), s)).await else {
+                            break Some((1011, "handler panicked"));
+                        };
+                        subs = s;
+                        n
+                    } else {
+                        subs.notifications(&ctx.svc, &ev)
+                    };
+                    for n in frames {
+                        if socket.send(Message::Text(n.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                EventAction::Close(code, reason) => break Some((code, reason)),
+            },
+        }
+    };
+    if let Some((code, reason)) = close {
+        let _ = socket.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+    }
+}
+
+async fn handle_blocking(ctx: Ctx, bytes: Vec<u8>) -> Option<Value> {
+    let max_batch = ctx.cfg.limits.max_batch;
+    tokio::task::spawn_blocking(move || handle_payload(&ctx.svc, &bytes, max_batch, None))
+        .await
+        .unwrap_or_else(|_| Some(response(Value::Null, Err(RpcError::internal("handler panicked")))))
+}
+
+fn response(id: Value, r: Result<Value, RpcError>) -> Value {
+    match r {
+        Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
+    }
+}
+
+fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Option<&mut Subs>) -> Option<Value> {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return Some(response(Value::Null, Err(RpcError::parse())));
+    };
+    match v {
+        Value::Array(a) if a.is_empty() || a.len() > max_batch => {
+            Some(response(Value::Null, Err(RpcError::invalid_request(format!("batch must have 1..={max_batch} requests")))))
+        }
+        Value::Array(a) => {
+            let out: Vec<Value> = a.iter().filter_map(|r| handle_one(svc, r, subs.as_deref_mut())).collect();
+            (!out.is_empty()).then_some(Value::Array(out))
+        }
+        v => handle_one(svc, &v, subs),
+    }
+}
+
+fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>) -> Option<Value> {
+    let Some(o) = v.as_object() else {
+        return Some(response(Value::Null, Err(RpcError::invalid_request("request must be an object"))));
+    };
+    let id = o.get("id");
+    if !matches!(id, None | Some(Value::Null | Value::String(_) | Value::Number(_))) {
+        return Some(response(Value::Null, Err(RpcError::invalid_request("id must be a string, number or null"))));
+    }
+    let method = match (o.get("jsonrpc"), o.get("method")) {
+        (Some(Value::String(j)), Some(Value::String(m))) if j == "2.0" => m,
+        _ => {
+            let e = RpcError::invalid_request("expected jsonrpc \"2.0\" and a string method");
+            return Some(response(id.cloned().unwrap_or(Value::Null), Err(e)));
+        }
+    };
+    let r = match subs {
+        Some(s) if WS_ONLY.contains(&method.as_str()) => s.call(svc, method, o.get("params")),
+        _ => methods::dispatch(svc, method, o.get("params")),
+    };
+    id.map(|id| response(id.clone(), r))
+}

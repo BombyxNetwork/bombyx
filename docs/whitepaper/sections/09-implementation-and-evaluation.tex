@@ -1,0 +1,98 @@
+\section{Implementation and Evaluation}\label{sec:eval}
+
+\subsection{Implementation}
+
+The node, miner components, wallet, gateway, pool and contract engine are
+written in Rust; the inference worker is written in Python and calls the same
+native mining code. The proof system is a fork of Pearl pinned to one commit,
+with the changes listed in \cref{app:pearl}, and is built in an isolated
+container without network access.
+
+Consensus encodings are fixed by canonical vectors. For addresses, wallet
+derivation, transactions and signature digests, state roots, noise, transcripts
+and plaintext shares, the vectors come from a separate implementation that uses
+only the Python standard library, and the Rust code must match it byte for byte.
+ML-DSA-87 is tested against NIST ACVP known answers.
+
+\subsection{Certificates}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Certificate measurements on an Apple M4 Max, in Docker with eight pinned
+cores and 7~GiB of memory. Proving times are the median of three warm runs, for
+$m=n=128$.}
+\label{tab:cert-measure}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$k$ & $r$ & Proving & Verification & Proof size \\
+\midrule
+1024 & 64 & 5.68 s & 7.83 ms & 230{,}712 B \\
+2048 & 64 & 5.70 s & 7.99 ms & 230{,}712 B \\
+2048 & 128 & 5.41 s & 7.90 ms & 230{,}712 B \\
+4096 & 128 & 6.84 s & 7.90 ms & 230{,}712 B \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:cert-measure} shows that lowering the rank to 64 changes neither the
+proof size nor the verification time; it needs no new circuit. Peak memory was
+3.7~GB. These runs predate the segment-permutation noise, which leaves the
+circuit and its verifier cache byte-identical. A rerun with that noise gave
+medians of 6.1--7.5~s, 7--16\% higher; we attribute the shift to
+machine load but did not isolate it.
+The sample is small, and one run in the first series took 15.8~s.
+
+\subsection{Pools and networks}
+
+A pool validates a plaintext-witness share in 2.5--3~ms, against about 8~ms for a
+certificate, and the miner produces it without a six-second proof. On a
+three-node network with real certificates, a new node fetched and verified 105
+blocks in 3.79~s. The mining node peaked at 3.9~GB of memory and a relaying node
+at 72~MB. Eight kinds of tampered block were each rejected with the expected
+error.
+
+\subsection{Fast confirmation}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Time from inclusion in a ledger block to finality on a 20-node network.}
+\label{tab:fin-measure}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Phase & Blocks & Median & 95th percentile & Maximum \\
+\midrule
+Stable & 451 & 2.2 s & 2.4 s & 4.5 s \\
+7 of 20 nodes restarted per round & 391 & 2.2 s & 25.9 s & 36.3 s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We first simulated the rules at full scale: with compact blocks, 401 vote
+keys, 25--100~Mbps links and up to a third of leaders offline, the 95th
+percentile from inclusion to finality was 2.7--5.4~s. We then ran the
+implementation on 20 nodes, each mining and voting with its own key, connected
+in a ring with two peers each, for 30 minutes, with difficulty lowered to about one mining block every
+three seconds (\cref{tab:fin-measure}). Each node sent and received about
+0.21~Mbps. In the second half, 15 rounds each stopped 7 random nodes, half of
+them by force, and restarted them. After every round, all nodes converged on
+the same tip and the same finalized chain, and no node banned a peer.
+
+A multi-node test suite with real signatures and state roots, in which links
+between nodes can be cut, covers partitions of 50/50, 60/40 and 70/30 of
+several lengths, leaders that withhold blocks, sign two blocks or withhold
+justifications, voters that equivocate or vote uselessly, late voters,
+37\%, 50\% and 100\% of nodes going offline, and recovery after votes were
+missing. Apart from partitions longer than the depth that makes blocks final
+without votes, no run finalized conflicting blocks, and every node ended with
+the same tip and state root. All offenders were caught by evidence or by the
+participation rule, and no honest seat was burned in the offline, late-vote
+and recovery runs.
+
+\subsection{Mining kernels}
+
+The Metal kernel of \cref{sec:mining-neutral} matched the CPU reference in all
+856 comparisons and added about 10\% to the cost of an unmodified product at the
+same level of optimization. \Cref{tab:minable,fig:coverage} give the share of
+inference that can be mined. Throughput on CUDA devices has not been measured.

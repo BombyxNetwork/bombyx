@@ -1,0 +1,136 @@
+\section{Canonical Encodings}\label{app:encodings}
+
+\paragraph{Headers.}
+The mining-block base header is the concatenation of the following fields
+in the listed order, totaling 344 bytes. The complete header appends a 48-byte
+statement commitment, bringing its length to 392 bytes. The target is
+big-endian.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+Field & Type & Bytes \\
+\midrule
+\texttt{version} & \texttt{u32}, value 3 & 4 \\
+\texttt{chain\_id} & Hash48 & 48 \\
+\texttt{height} & \texttt{u64} & 8 \\
+\texttt{parent} & Hash48 & 48 \\
+\texttt{anchor} & Hash48 (ledger tip) & 48 \\
+\texttt{tx\_root} & Hash48 & 48 \\
+\texttt{state\_root} & Hash48 (zero) & 48 \\
+\texttt{vote\_key} & Hash48 & 48 \\
+\texttt{timestamp} & \texttt{u64} & 8 \\
+\texttt{target} & Big-endian integer & 32 \\
+\texttt{kernel\_profile\_id} & \texttt{u32} & 4 \\
+\midrule
+\texttt{statement\_commitment} & Hash48 (complete header only) & 48 \\
+\bottomrule
+\end{tabular}
+\end{center}
+All integers other than the target are little-endian. Here
+$\mathit{vote\_key}=\Hdom{vote-key}{\mathit{pk}}$ for the 1{,}312-byte
+ML-DSA-44 public key $\mathit{pk}$.
+
+\paragraph{Ledger blocks and votes.}
+The ledger-block header is 364 bytes:
+\begin{align*}
+&\mathit{version}_{\mathrm{u32}}\parallel\mathit{chain\_id}_{48}\parallel
+\mathit{slot}_{\mathrm{u64}}\parallel\mathit{ledger\_height}_{\mathrm{u64}}
+\parallel\mathit{parent}_{48}\parallel\mathit{mined\_root}_{48}\\
+&\parallel\mathit{tx\_root}_{48}\parallel\mathit{state\_root}_{48}\parallel
+\mathit{leader\_key}_{48}\parallel\mathit{final\_epochs}_{\mathrm{u64}}
+\parallel\mathit{aux\_root}_{48},
+\end{align*}
+with version 1, and its identifier is $\Hdom{tblock-id}{\cdot}$ of these
+bytes. A signed block appends the leader's 2{,}420-byte signature, the
+included mining blocks (each a header, its coinbase and the vote public key;
+certificates travel separately), the transactions and the auxiliary data:
+participation votes, evidence and an optional finality proof, committed by
+$\mathit{aux\_root}=\Hdom{tblock-aux}{\cdot}$. $\mathit{mined\_root}$ and
+$\mathit{tx\_root}$ are Merkle roots over the mining-block identifiers and the
+witness transaction identifiers. A link is the 168-byte string
+$e_{\mathrm{u64}}\parallel C_e\parallel\mathit{src}\parallel s_{\mathrm{u64}}
+\parallel\mathit{tgt}\parallel t_{\mathrm{u64}}$, and a vote is a link, the
+48-byte vote key and a signature, 2{,}636 bytes in all. A finality proof is a
+link followed by (key, signature) pairs in strictly ascending key order.
+Evidence is two votes, or two signed ledger-block headers, in strictly
+ascending order. Each object therefore has exactly one valid encoding.
+
+\paragraph{Certificate envelope.}
+A certificate concatenates a \texttt{u16} version, 164 bytes of public data
+and the ZK proof. The statement commitment is
+\[
+\Hdom{pouw-statement}{\mathit{version}_{\mathrm{le16}}
+  \parallel\mathit{public\_data}}.
+\]
+The version is thus bound together with the public data and cannot be
+changed while retaining the same statement commitment.
+The public data is Pearl's non-MoE wire format, with little-endian integers:
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Field & Offset & Bytes \\
+\midrule
+\texttt{common\_dim} ($k$, \texttt{u32}) & 0 & 4 \\
+\texttt{rank} (\texttt{u16}) & 4 & 2 \\
+\texttt{mma\_type} (\texttt{u16}, must be 0 = int7) & 6 & 2 \\
+\texttt{rows\_pattern}, \texttt{cols\_pattern} & 8, 14 & 6, 6 \\
+\texttt{moe} (must be zero) & 20 & 32 \\
+\texttt{hash\_a}, \texttt{hash\_b}, \texttt{hash\_jackpot} & 52, 84, 116 & 32 each \\
+$m$, $n$, \texttt{t\_rows}, \texttt{t\_cols} (\texttt{u32}) & 148--160 & 4 each \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Plaintext-share frame.}
+The plaintext-share version is \texttt{0x8005}. A share contains eight rows
+of $A$ and eight rows of $B^\top$, each of length $k$, their multi-leaf
+Merkle openings, the dimensions $m,n,k$, the rank and the tile start.
+Decoding is length-bounded, with a maximum of 522{,}262 bytes. Typical sizes
+are approximately 25~KiB at $k=1536$ and 66~KiB at $k=4096$.
+The request body is
+\[
+\mathsf{Hdr}_{392}\parallel \texttt{0x8005}_{\mathrm{le16}}\parallel
+m_{32}\parallel n_{32}\parallel k_{32}\parallel r_{16}\parallel
+\mathit{t\_rows}_{32}\parallel \mathit{t\_cols}_{32}
+\parallel L_A \parallel S_A \parallel L_B \parallel S_B,
+\]
+where $L_A,L_B$ are the opened 1024-byte leaves of the row-major int7
+matrices $\mA$ and $\mB^\top$ (zero-padded to a 1024-byte boundary) in
+ascending index order, and $S_A,S_B$ are the 32-byte sibling hashes in the
+order of Pearl's multi-leaf proof. The numbers of leaves and siblings are
+derived from the shape and are not transmitted, and neither are the roots,
+which are recomputed from the openings. The body must have exactly the
+derived length, so each witness has exactly one encoding.
+
+\paragraph{Domain tags.}
+All 46 hash domain tags have the prefix \texttt{bombyx/v1/} and are pinned by
+canonical vectors. The ML-DSA context strings \texttt{bombyx/v1/ml-dsa-87} and
+\texttt{bombyx/v1/ml-dsa-44} are separate and are not hash tags. The 6 tags below the
+rule, which end in \texttt{32}, are used with SHA-256; the others are used with SHA-384.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\texttt{batch-input} & \texttt{batch-result} & \texttt{block-id} \\
+\texttt{certificate} & \texttt{chain-id} & \texttt{contract-hash} \\
+\texttt{contract-sig} & \texttt{dev-work} & \texttt{final-proof-id} \\
+\texttt{gateway-body} & \texttt{gateway-request} & \texttt{leader} \\
+\texttt{merkle-empty} & \texttt{merkle-leaf} & \texttt{merkle-node} \\
+\texttt{model-manifest} & \texttt{multisig-commit} & \texttt{order-id} \\
+\texttt{order-msg} & \texttt{p2p-kdf} & \texttt{p2p-transcript} \\
+\texttt{participation-slot} & \texttt{pouw-challenge} & \texttt{pouw-statement} \\
+\texttt{receipt} & \texttt{seat-fees} & \texttt{sighash} \\
+\texttt{state-account} & \texttt{state-empty} & \texttt{state-leaf} \\
+\texttt{state-node} & \texttt{svc-auth} & \texttt{tblock-aux} \\
+\texttt{tblock-id} & \texttt{tx-id} & \texttt{vote} \\
+\texttt{vote-id} & \texttt{vote-key} & \texttt{wallet-key} \\
+\texttt{wtx-id} &  & \\
+\midrule
+\texttt{address32} & \texttt{dev-fund32} & \texttt{loader32} \\
+\texttt{pda32} & \texttt{program-meta32} & \texttt{program32} \\
+\bottomrule
+\end{tabular}
+\end{center}

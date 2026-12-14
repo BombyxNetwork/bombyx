@@ -1,0 +1,111 @@
+\section{Protocol Parameters}
+
+Timing values apply to the development and test networks. The mainnet half-life and the issuance schedule are candidates.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Header, certificate and matrix-shape parameters.}
+\begin{tabular}{@{}p{.40\linewidth}p{.54\linewidth}@{}}
+\toprule
+Parameter & Value \\
+\midrule
+Mining-block header version & 3 \\
+Base header / complete header & 344 B / 392 B \\
+Chain, parent, anchor, transaction-root, state-root, vote-key fields & 48 B each \\
+Target & 32 B, big-endian \\
+Statement commitment & 48 B \\
+Certificate version field / public data & 2 B / 164 B \\
+Retired certificate versions & \texttt{0x0002}, \texttt{0x0003}, \texttt{0x0004}; rejected, never reused \\
+Retired kernel profiles & 1, 2, 3; rejected, never reused \\
+ZK proof size & 230{,}712 B \\
+\texttt{MAX\_CERTIFICATE\_BYTES} & 237{,}568 B (232 KiB) \\
+\texttt{zk\_proof} limit & 237{,}404 B \\
+Rank shape constraint & $r$ a power of two in $[32,1024]$ \\
+Profile rank floor & $\textsf{MIN\_RANK}=64$ \\
+Inner dimension & $\max(1024,16r)\le k\le\min(4r^2,2^{16})$ \\
+Worker alignment & $k\bmod64=0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Development/test-network and authorization parameters.}
+\begin{tabular}{@{}p{.40\linewidth}p{.54\linewidth}@{}}
+\toprule
+Parameter & Value \\
+\midrule
+Block spacing & 120 s \\
+ASERT half-life & 3{,}600 s \\
+Proof-of-work limit & Compact \texttt{0x1e7fffff} (approximately $2^{239}$) \\
+Reward settlement & 500 mining blocks \\
+Median-time-past window & 11 blocks \\
+Future timestamp allowance & 2 h \\
+Mainnet half-life simulation points & 1 h, 6 h, 24 h, 48 h \\
+Address, program and account identifiers & 32 B each \\
+ML-DSA-87 public key & 2{,}592 B \\
+ML-DSA-87 signature & 4{,}627 B \\
+Public key plus signature & 7{,}219 B \\
+FIPS 204 signature context & \texttt{bombyx/v1/ml-dsa-87} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Ledger and finality parameters.}
+\begin{tabular}{@{}p{.40\linewidth}p{.54\linewidth}@{}}
+\toprule
+Parameter & Value \\
+\midrule
+Slot & 2 s \\
+Committee seats $N$ & 401 \\
+Epoch $L$ & 10 mining blocks \\
+Finality threshold & 268 seats; 241 at depth $\ge 60$ mining blocks \\
+Finality by depth & 720 mining blocks \\
+Backup leader after & 15 slots \\
+Mining blocks per ledger block & at most 8 \\
+Mining-block timestamp & at most 10 s after the including ledger block \\
+Ledger-block slot & at most 1 s ahead of the local clock \\
+Transactions and participation votes & 1 MiB per block \\
+Window of 60 ledger blocks & 15 MiB, $10^9$ fuel \\
+Ledger block, encoded & at most 4 MiB \\
+Participation & $3S\ge 2E$; votes included within 3 epochs \\
+Vote signature & ML-DSA-44, context \texttt{bombyx/v1/ml-dsa-44} \\
+Vote public key / signature / vote & 1{,}312 B / 2{,}420 B / 2{,}636 B \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Candidate issuance.}
+For non-genesis height $h$, the era is
+$e=\lfloor(h-1)/262800\rfloor$. Eras 0--10 use the integer lookup rule
+$\lfloor10^9\cdot4^e/5^e\rfloor$ in atomic units; subsequent eras pay
+1~\bomx{} per block. Genesis pays no reward and there is no pre-mine.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Candidate reward lookup table, evaluated in atomic units.}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Era & Reward (atomic units) \\
+\midrule
+0 & 1{,}000{,}000{,}000 \\
+1 & 800{,}000{,}000 \\
+2 & 640{,}000{,}000 \\
+3 & 512{,}000{,}000 \\
+4 & 409{,}600{,}000 \\
+5 & 327{,}680{,}000 \\
+6 & 262{,}144{,}000 \\
+7 & 209{,}715{,}200 \\
+8 & 167{,}772{,}160 \\
+9 & 134{,}217{,}728 \\
+10 & 107{,}374{,}182 \\
+$\ge11$ & 100{,}000{,}000 \\
+\bottomrule
+\end{tabular}
+\end{table}

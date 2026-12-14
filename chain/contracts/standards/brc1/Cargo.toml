@@ -1,0 +1,12 @@
+[package]
+name = "bombyx-std-brc1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bombyx-contract = { path = "../../bombyx-contract" }

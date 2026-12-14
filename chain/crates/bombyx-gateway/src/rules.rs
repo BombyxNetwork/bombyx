@@ -1,0 +1,556 @@
+use bombyx_crypto::{Address, Keypair, SpendPolicy};
+use bombyx_primitives::{Amount, Hash48};
+use bombyx_tx::order::{batch_msg, receipt_msg, ruling_msg};
+use bombyx_tx::{Authorization, BatchAuth, ChainId, EscrowLock, Lock, OutPoint, Receipt, TxOut};
+use bombyx_wallet::open::Draft;
+use bombyx_wallet::Result;
+use bombyx_wallet::auth::{AuthFile, AuthRequest, sign};
+use bombyx_wallet::service::{input_commitment, result_commitment};
+
+use crate::pricing::{Meter, Usage};
+
+pub const PLAIN_ALLOW: &str = "allow";
+pub const PLAIN_FORBID: &str = "forbid";
+
+pub fn parse_plain_shares(v: Option<&serde_json::Value>) -> Result<bool> {
+    match v.map(serde_json::Value::as_str) {
+        None => Ok(false),
+        Some(Some(PLAIN_ALLOW)) => Ok(false),
+        Some(Some(PLAIN_FORBID)) => Ok(true),
+        Some(_) => Err(format!("plain_shares must be \"{PLAIN_ALLOW}\" or \"{PLAIN_FORBID}\"")),
+    }
+}
+
+pub fn plain_shares_str(forbid: bool) -> &'static str {
+    if forbid { PLAIN_FORBID } else { PLAIN_ALLOW }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_input_bytes: usize,
+    pub max_result_bytes: usize,
+    pub max_lines: usize,
+    pub max_line_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_input_bytes: 8 << 20, max_result_bytes: 8 << 20, max_lines: 1024, max_line_bytes: 64 << 10 }
+    }
+}
+
+pub struct Model {
+    pub manifest: Vec<u8>,
+    pub tokenizer: Vec<u8>,
+    pub meter: Meter,
+}
+
+impl Model {
+    pub fn new(manifest: Vec<u8>, tokenizer: Vec<u8>) -> Result<Self> {
+        let meter = Meter::new(&manifest, &tokenizer)?;
+        Ok(Self { manifest, tokenizer, meter })
+    }
+}
+
+pub struct Gateway {
+    pub chain: ChainId,
+    pub key: std::sync::Arc<Keypair>,
+    pub address: Address,
+    pub models: Vec<Model>,
+    pub limits: Limits,
+}
+
+impl Gateway {
+    pub fn new(chain: ChainId, key: Keypair, models: Vec<Model>, limits: Limits) -> Result<Self> {
+        let mut seen = std::collections::HashSet::new();
+        if let Some(m) = models.iter().find(|m| !seen.insert(m.meter.hash)) {
+            return Err(format!("manifest {} listed twice", m.meter.hash));
+        }
+        let address = SpendPolicy::MlDsa87(key.public_key().clone()).address();
+        Ok(Self { chain, key: std::sync::Arc::new(key), address, models, limits })
+    }
+
+    pub fn model(&self, manifest: &Hash48) -> Result<&Model> {
+        self.models.iter().find(|m| m.meter.hash == *manifest).ok_or_else(|| format!("model manifest {manifest} is not served by this gateway"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub last_seq: u64,
+    pub receipted: Amount,
+    pub open_batch: Option<u64>,
+}
+
+pub fn chain_view(e: &EscrowLock) -> (u64, Amount) {
+    let mut seq = e.seq;
+    let mut base = e.settled;
+    if let Some(c) = e.closing {
+        seq = seq.max(c.seq);
+        base = c.cumulative;
+    }
+    if let Some(p) = e.pending {
+        seq = seq.max(p.seq);
+    }
+    (seq, base)
+}
+
+fn signed_by(auth: &Authorization, who: Address, msg: &Hash48) -> Result<()> {
+    if auth.policy.address() != who {
+        return Err("authorization is not from the expected party".into());
+    }
+    match auth.policy.authorizes(msg, &auth.signature) {
+        Ok(true) => Ok(()),
+        _ => Err("invalid signature".into()),
+    }
+}
+
+fn jsonl_lines(data: &[u8], limits: &Limits, max_bytes: usize, what: &str) -> Result<usize> {
+    if data.is_empty() || data.len() > max_bytes {
+        return Err(format!("{what}: size {} outside 1..={max_bytes} bytes", data.len()));
+    }
+    if data.last() != Some(&b'\n') {
+        return Err(format!("{what}: must end with a newline"));
+    }
+    let mut n = 0usize;
+    for (i, line) in data[..data.len() - 1].split(|&b| b == b'\n').enumerate() {
+        n += 1;
+        if n > limits.max_lines {
+            return Err(format!("{what}: more than {} lines", limits.max_lines));
+        }
+        if line.len() > limits.max_line_bytes {
+            return Err(format!("{what}: line {} longer than {} bytes", i + 1, limits.max_line_bytes));
+        }
+        match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(serde_json::Value::Object(_)) => {}
+            _ => return Err(format!("{what}: line {} is not a JSON object", i + 1)),
+        }
+    }
+    Ok(n)
+}
+
+pub fn admit_batch(
+    gw: &Gateway,
+    escrow: &EscrowLock,
+    tip_height: u64,
+    progress: &Progress,
+    batch: &AuthFile,
+    manifest: &Hash48,
+    input: &[u8],
+) -> Result<BatchAuth> {
+    let t = &escrow.terms;
+    if batch.kind != "batch" || batch.order != escrow.order_id {
+        return Err("not a batch authorization for this order".into());
+    }
+    if t.gateway != gw.address {
+        return Err("this gateway is not the order's gateway".into());
+    }
+    if let Some(p) = escrow.pending {
+        return Err(format!("batch {} is pending on chain", p.seq));
+    }
+    let b = batch.batch()?;
+    let msg = batch_msg(&gw.chain, &escrow.order_id, b.seq, b.cumulative, b.price, b.deliver_by, &b.input_commitment);
+    signed_by(&b.auth, t.customer, &msg)?;
+    let (chain_seq, chain_base) = chain_view(escrow);
+    if let Some(s) = progress.open_batch.filter(|&s| s > chain_seq) {
+        return Err(format!("batch {s} is still open (no receipt and not resolved on chain)"));
+    }
+    if b.seq <= chain_seq.max(progress.last_seq) {
+        return Err(format!("sequence {} already used", b.seq));
+    }
+    let base = chain_base.max(progress.receipted);
+    if b.price == Amount::ZERO || b.cumulative != base.checked_add(b.price).map_err(|e| e.to_string())? {
+        return Err(format!("cumulative {} must equal base {base} + price {}", b.cumulative, b.price));
+    }
+    if b.cumulative > t.budget {
+        return Err("cumulative exceeds the order budget".into());
+    }
+    if b.deliver_by <= tip_height {
+        return Err(format!("deliver_by {} is not after the chain tip {tip_height}", b.deliver_by));
+    }
+    let model = gw.model(manifest)?;
+    jsonl_lines(input, &gw.limits, gw.limits.max_input_bytes, "input")?;
+    if input_commitment(manifest, &escrow.order_id, b.seq, input) != b.input_commitment {
+        return Err("input does not match the authorized input commitment".into());
+    }
+    let q = model.meter.quote(input)?;
+    if b.price != q.max_price {
+        return Err(format!("price {} must equal the quote {} for this input", b.price, q.max_price));
+    }
+    Ok(b)
+}
+
+pub fn check_result(gw: &Gateway, manifest: &Hash48, input: &[u8], result: &[u8]) -> Result<Usage> {
+    jsonl_lines(input, &gw.limits, gw.limits.max_input_bytes, "input")?;
+    jsonl_lines(result, &gw.limits, gw.limits.max_result_bytes, "result")?;
+    gw.model(manifest)?.meter.metered(input, result)
+}
+
+pub fn avail(gw: &Gateway, order: &Hash48, batch: &BatchAuth, manifest: &Hash48, input: &[u8], result: &[u8]) -> Result<(Hash48, AuthFile)> {
+    check_result(gw, manifest, input, result)?;
+    let rc = result_commitment(order, batch.seq, &batch.input_commitment, result);
+    let f = sign(&gw.chain, &gw.key, *order, AuthRequest::Avail { seq: batch.seq, result: rc })?;
+    Ok((rc, f))
+}
+
+pub const AVAIL_GRACE_BLOCKS: u64 = 30;
+
+pub fn avail_release(batch: &BatchAuth, h_r: u64) -> u64 {
+    let margin = 2 * bombyx_orders::ANCHOR_WINDOW_BLOCKS;
+    h_r.saturating_add(AVAIL_GRACE_BLOCKS.min(batch.deliver_by.saturating_sub(h_r).saturating_sub(margin)))
+}
+
+pub fn provider_avail(release_at: u64, receipted: bool, tip: u64) -> Result<()> {
+    if receipted {
+        return Err("the customer receipted this batch; settle with the receipt instead".into());
+    }
+    if tip < release_at {
+        return Err(format!("availability is released to the provider at height {release_at} (tip {tip})"));
+    }
+    Ok(())
+}
+
+pub fn settled_cumulative(batch: &BatchAuth, usage: &Usage) -> Result<Amount> {
+    if usage.cost > batch.price {
+        return Err(format!("metered cost {} exceeds the authorized price {}", usage.cost, batch.price));
+    }
+    let base = batch.cumulative.checked_sub(batch.price).map_err(|e| e.to_string())?;
+    base.checked_add(usage.cost).map_err(|e| e.to_string())
+}
+
+pub fn admit_receipt(gw: &Gateway, escrow: &EscrowLock, batch: &BatchAuth, usage: &Usage, f: &AuthFile) -> Result<Receipt> {
+    if f.kind != "receipt" || f.order != escrow.order_id {
+        return Err("not a receipt for this order".into());
+    }
+    let r = f.receipt()?;
+    signed_by(&r.auth, escrow.terms.customer, &receipt_msg(&gw.chain, &escrow.order_id, r.seq, r.cumulative))?;
+    let want = settled_cumulative(batch, usage)?;
+    if r.seq < batch.seq || r.cumulative != want {
+        return Err(format!("receipt must cover batch {} with metered cumulative {want}", batch.seq));
+    }
+    Ok(r)
+}
+
+pub fn admit_ruling(gw: &Gateway, escrow: &EscrowLock, seq: u64, tip: u64, f: &AuthFile) -> Result<()> {
+    if f.kind != "ruling" || f.order != escrow.order_id || f.u64("seq")? != seq {
+        return Err(format!("not a ruling for batch {seq} of this order"));
+    }
+    let p = escrow.pending.filter(|p| p.seq == seq).ok_or_else(|| format!("batch {seq} is not pending on chain"))?;
+    let d = p.arb_deadline.ok_or_else(|| format!("batch {seq} is not disputed"))?;
+    if tip.saturating_add(1) >= d {
+        return Err(format!("arbitration window ended at height {d}"));
+    }
+    let (for_provider, penalty) = (f.bool("for_provider")?, f.amount("penalty")?);
+    let t = &escrow.terms;
+    signed_by(&f.auth, t.arbitrator, &ruling_msg(&gw.chain, &escrow.order_id, seq, for_provider, penalty))?;
+    let room = t.max_penalty.checked_sub(escrow.penalty).map_err(|e| e.to_string())?;
+    if (for_provider && penalty != Amount::ZERO) || penalty > room {
+        return Err(format!("penalty {penalty} not allowed (max {room}, zero when ruling for the provider)"));
+    }
+    Ok(())
+}
+
+pub fn admit_proposal(gw: &Gateway, d: &Draft, caller: &Address, coins: &[(OutPoint, TxOut)]) -> Result<EscrowLock> {
+    let e = d.escrow()?;
+    let t = &e.terms;
+    if t.gateway != gw.address {
+        return Err("this gateway is not the proposal's gateway".into());
+    }
+    if t.customer != *caller {
+        return Err("only the proposal's customer may submit it".into());
+    }
+    let inputs = d.tx.signed_inputs();
+    let first = inputs.first().ok_or("proposal has no inputs")?;
+    if bombyx_tx::order::order_id(t, &first.prev) != e.order_id {
+        return Err("order id does not match the terms and first input".into());
+    }
+    let outs = d.tx.outputs();
+    if outs.iter().any(|o| matches!(o.lock, Lock::Bond(_))) || !outs.iter().any(|o| o.value == t.budget && matches!(&o.lock, Lock::Escrow(x) if **x == e)) {
+        return Err("proposal must hold exactly the budget in escrow and no bond".into());
+    }
+    for (i, o) in inputs.iter().zip(&d.spent) {
+        if !coins.iter().any(|(op, c)| *op == i.prev && c == o) {
+            return Err(format!("input {}:{} is not a spendable coin of the customer", i.prev.txid, i.prev.index));
+        }
+    }
+    Ok(e)
+}
+
+pub fn admit_accepted(order: &Hash48, d: &Draft, caller: &Address) -> Result<()> {
+    let e = d.escrow()?;
+    if e.order_id != *order {
+        return Err("accepted draft is for a different order".into());
+    }
+    if e.terms.provider != *caller {
+        return Err("only the proposal's provider may accept it".into());
+    }
+    bombyx_orders::check_open(&d.tx, &d.spent).map_err(|e| e.to_string())
+}
+
+pub fn after_receipt(p: &Progress, r: &Receipt) -> Progress {
+    Progress { last_seq: p.last_seq.max(r.seq), receipted: p.receipted.max(r.cumulative), open_batch: None }
+}
+
+pub fn after_batch(p: &Progress, b: &BatchAuth) -> Progress {
+    Progress { last_seq: p.last_seq.max(b.seq), open_batch: Some(b.seq), ..*p }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod tests {
+    #[test]
+    fn plain_shares_field() {
+        use serde_json::json;
+        assert_eq!(parse_plain_shares(None), Ok(false));
+        assert_eq!(parse_plain_shares(Some(&json!("allow"))), Ok(false));
+        assert_eq!(parse_plain_shares(Some(&json!("forbid"))), Ok(true));
+        for bad in [json!(null), json!(true), json!("Forbid"), json!("")] {
+            assert!(parse_plain_shares(Some(&bad)).is_err(), "{bad}");
+        }
+        assert_eq!((plain_shares_str(false), plain_shares_str(true)), ("allow", "forbid"));
+    }
+
+    use bombyx_tx::order::avail_msg;
+    use bombyx_tx::{Closing, OrderTerms, Pending};
+
+    use super::*;
+    use crate::pricing::tests::{TOY_TOKENIZER, ok_line, req, toy_manifest};
+
+    fn kp(i: u8) -> Keypair {
+        Keypair::from_seed(&[i; 32])
+    }
+    fn addr(k: &Keypair) -> Address {
+        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    }
+    fn amt(v: u64) -> Amount {
+        Amount::from_atoms(v).unwrap()
+    }
+
+    pub(crate) fn toy_model() -> Model {
+        Model::new(toy_manifest(1_000, 2_000, 16).encode().into_bytes(), TOY_TOKENIZER.as_bytes().to_vec()).unwrap()
+    }
+
+    pub(crate) fn input() -> Vec<u8> {
+        format!("{}\n{}\n", req("1", "a", Some(4)), req("2", "b", Some(4))).into_bytes()
+    }
+    pub(crate) fn result() -> Vec<u8> {
+        format!("{}\n{}\n", ok_line("1", "A"), ok_line("2", "B")).into_bytes()
+    }
+    pub(crate) const Q: u64 = 34;
+    pub(crate) const M: u64 = 22;
+
+    struct T {
+        gw: Gateway,
+        cust: Keypair,
+        prov: Keypair,
+        e: EscrowLock,
+        m: Hash48,
+    }
+
+    fn setup() -> T {
+        let (cust, prov, gk) = (kp(1), kp(2), kp(4));
+        let chain = ChainId::from_network("devnet");
+        let gw = Gateway::new(chain, gk, vec![toy_model()], Limits::default()).unwrap();
+        let m = gw.models[0].meter.hash;
+        let terms = OrderTerms {
+            customer: addr(&cust),
+            provider: addr(&prov),
+            gateway: gw.address,
+            arbitrator: addr(&kp(5)),
+            budget: amt(1_000),
+            bond_required: amt(200),
+            dispute_deposit: amt(100),
+            max_penalty: amt(100),
+            challenge_blocks: 5,
+            review_blocks: 5,
+            arb_blocks: 5,
+        };
+        let e = EscrowLock {
+            order_id: Hash48([0x10; 48]),
+            terms,
+            settled: Amount::ZERO,
+            seq: 0,
+            penalty: Amount::ZERO,
+            closing: None,
+            pending: None,
+        };
+        T { gw, cust, prov, e, m }
+    }
+
+    impl T {
+        fn batch(&self, k: &Keypair, seq: u64, cum: u64, price: u64, deliver_by: u64, input: &[u8]) -> AuthFile {
+            let ic = input_commitment(&self.m, &self.e.order_id, seq, input);
+            let req = AuthRequest::Batch { seq, cumulative: amt(cum), price: amt(price), deliver_by, input: ic };
+            sign(&self.gw.chain, k, self.e.order_id, req).unwrap()
+        }
+        fn admit(&self, p: &Progress, f: &AuthFile, input: &[u8]) -> Result<BatchAuth> {
+            admit_batch(&self.gw, &self.e, 10, p, f, &self.m, input)
+        }
+        fn receipt(&self, k: &Keypair, seq: u64, cum: u64) -> AuthFile {
+            sign(&self.gw.chain, k, self.e.order_id, AuthRequest::Receipt { seq, cumulative: amt(cum) }).unwrap()
+        }
+        fn usage(&self) -> Usage {
+            check_result(&self.gw, &self.m, &input(), &result()).unwrap()
+        }
+    }
+
+    #[test]
+    fn duplicate_models_rejected() {
+        assert!(Gateway::new(ChainId::from_network("devnet"), kp(4), vec![toy_model(), toy_model()], Limits::default()).is_err());
+    }
+
+    #[test]
+    fn happy_path_batch_avail_metered_receipt_next_batch() {
+        let t = setup();
+        let (inp, res) = (input(), result());
+        let p0 = Progress::default();
+        let b1 = t.admit(&p0, &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap();
+        let p1 = after_batch(&p0, &b1);
+        assert_eq!(p1.open_batch, Some(1));
+
+        let (rc, f) = avail(&t.gw, &t.e.order_id, &b1, &t.m, &inp, &res).unwrap();
+        assert_eq!(rc, result_commitment(&t.e.order_id, 1, &b1.input_commitment, &res));
+        assert_eq!((f.kind.as_str(), f.u64("seq").unwrap(), f.hash("result").unwrap()), ("avail", 1, rc));
+        let m = avail_msg(&t.gw.chain, &t.e.order_id, 1, &rc);
+        assert_eq!(f.auth.policy.address(), t.gw.address);
+        assert_eq!(f.auth.policy.authorizes(&m, &f.auth.signature), Ok(true));
+
+        let b2f = t.batch(&t.cust, 2, M + Q, Q, 20, &inp);
+        assert!(t.admit(&p1, &b2f, &inp).unwrap_err().contains("still open"));
+        let u = t.usage();
+        assert_eq!((u.cost, settled_cumulative(&b1, &u).unwrap()), (amt(M), amt(M)));
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 1, Q)).unwrap_err().contains("metered"));
+        let r = admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 1, M)).unwrap();
+        let p2 = after_receipt(&p1, &r);
+        assert_eq!(p2, Progress { last_seq: 1, receipted: amt(M), open_batch: None });
+        assert_eq!(t.admit(&p2, &b2f, &inp).unwrap().cumulative, amt(M + Q));
+        assert!(t.admit(&p2, &t.batch(&t.cust, 2, Q + Q, Q, 20, &inp), &inp).unwrap_err().contains("base"));
+    }
+
+    #[test]
+    fn batch_rejections() {
+        let t = setup();
+        let inp = input();
+        let p = Progress::default();
+        let ok = |f: &AuthFile| t.admit(&p, f, &inp);
+        assert!(ok(&t.batch(&t.prov, 1, Q, Q, 20, &inp)).unwrap_err().contains("expected party"));
+        assert!(ok(&t.batch(&t.cust, 1, 0, 0, 20, &inp)).is_err());
+        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q, 20, &inp)).unwrap_err().contains("base"));
+        assert!(ok(&t.batch(&t.cust, 1, 1_001, 1_001, 20, &inp)).unwrap_err().contains("budget"));
+        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q - 1, 20, &inp)).unwrap_err().contains("quote"));
+        assert!(ok(&t.batch(&t.cust, 1, Q + 1, Q + 1, 20, &inp)).unwrap_err().contains("quote"));
+        assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10, &inp)).unwrap_err().contains("deliver_by"));
+        let f = t.batch(&t.cust, 1, Q, Q, 20, &inp);
+        let other = format!("{}\n{}\n", req("1", "z", Some(4)), req("2", "b", Some(4)));
+        assert!(t.admit(&p, &f, other.as_bytes()).unwrap_err().contains("commitment"));
+        let other_m = bombyx_wallet::service::manifest_hash(b"other");
+        assert!(admit_batch(&t.gw, &t.e, 10, &p, &f, &other_m, &inp).unwrap_err().contains("manifest"));
+        let mut e = t.e;
+        e.seq = 3;
+        assert!(admit_batch(&t.gw, &e, 10, &p, &t.batch(&t.cust, 3, Q, Q, 20, &inp), &t.m, &inp).unwrap_err().contains("already used"));
+        let mut e = t.e;
+        e.terms.gateway = addr(&kp(9));
+        assert!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap_err().contains("gateway"));
+        let mut e = t.e;
+        e.order_id = Hash48([0x11; 48]);
+        assert!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap_err().contains("this order"));
+        for bad in [&b"{\"id\":1}"[..], b"[1,2]\n", b"{\"id\":1}\nnot json\n", b"", b"{\"id\":1}\n"] {
+            let f = t.batch(&t.cust, 1, Q, Q, 20, bad);
+            assert!(t.admit(&p, &f, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_batch_resolved_on_chain_unblocks_next() {
+        let t = setup();
+        let inp = input();
+        let p = after_batch(&Progress::default(), &t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap());
+        let mut e = t.e;
+        e.settled = amt(Q);
+        e.seq = 1;
+        let f = t.batch(&t.cust, 2, 2 * Q, Q, 20, &inp);
+        assert_eq!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap().seq, 2);
+        let mut e = t.e;
+        e.pending = Some(Pending {
+            seq: 1,
+            cumulative: amt(Q),
+            price: amt(Q),
+            input_commitment: Hash48::ZERO,
+            result_commitment: Hash48::ZERO,
+            review_deadline: 50,
+            arb_deadline: None,
+        });
+        let f0 = t.batch(&t.cust, 2, Q, Q, 20, &inp);
+        assert!(admit_batch(&t.gw, &e, 10, &p, &f0, &t.m, &inp).unwrap_err().contains("pending on chain"));
+        let mut e = t.e;
+        e.seq = 1;
+        e.closing = Some(Closing { cumulative: amt(Q), seq: 1, deadline: 60 });
+        assert_eq!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap().cumulative, amt(2 * Q));
+    }
+
+    #[test]
+    fn ruling_checks() {
+        let t = setup();
+        let arb = kp(5);
+        let rule = |k: &Keypair, seq, fp, pen| sign(&t.gw.chain, k, t.e.order_id, AuthRequest::Ruling { seq, for_provider: fp, penalty: amt(pen) }).unwrap();
+        let pend = |arb_deadline| Pending {
+            seq: 1,
+            cumulative: amt(Q),
+            price: amt(Q),
+            input_commitment: Hash48::ZERO,
+            result_commitment: Hash48::ZERO,
+            review_deadline: 30,
+            arb_deadline,
+        };
+        let disputed = EscrowLock { pending: Some(pend(Some(50))), ..t.e };
+        assert!(admit_ruling(&t.gw, &disputed, 1, 48, &rule(&arb, 1, false, 100)).is_ok());
+        assert!(admit_ruling(&t.gw, &disputed, 1, 48, &rule(&arb, 1, true, 0)).is_ok());
+        assert!(admit_ruling(&t.gw, &disputed, 1, 49, &rule(&arb, 1, true, 0)).unwrap_err().contains("ended"));
+        assert!(admit_ruling(&t.gw, &EscrowLock { pending: Some(pend(None)), ..t.e }, 1, 10, &rule(&arb, 1, true, 0)).unwrap_err().contains("not disputed"));
+        assert!(admit_ruling(&t.gw, &t.e, 1, 10, &rule(&arb, 1, true, 0)).unwrap_err().contains("not pending"));
+        assert!(admit_ruling(&t.gw, &disputed, 2, 10, &rule(&arb, 2, true, 0)).is_err());
+        assert!(admit_ruling(&t.gw, &disputed, 2, 10, &rule(&arb, 1, true, 0)).unwrap_err().contains("batch 2"));
+        assert!(admit_ruling(&t.gw, &disputed, 1, 10, &rule(&t.cust, 1, true, 0)).unwrap_err().contains("expected party"));
+        assert!(admit_ruling(&t.gw, &disputed, 1, 10, &rule(&arb, 1, true, 1)).unwrap_err().contains("penalty"));
+        assert!(admit_ruling(&t.gw, &disputed, 1, 10, &rule(&arb, 1, false, 101)).unwrap_err().contains("penalty"));
+        let penalized = EscrowLock { penalty: amt(60), ..disputed };
+        assert!(admit_ruling(&t.gw, &penalized, 1, 10, &rule(&arb, 1, false, 41)).unwrap_err().contains("penalty"));
+        assert!(admit_ruling(&t.gw, &penalized, 1, 10, &rule(&arb, 1, false, 40)).is_ok());
+    }
+
+    #[test]
+    fn avail_grace_window() {
+        let t = setup();
+        let inp = input();
+        let b = |deliver_by| t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, deliver_by, &inp), &inp).unwrap();
+        assert_eq!(avail_release(&b(200), 100), 130);
+        assert_eq!(avail_release(&b(175), 100), 115);
+        assert_eq!(avail_release(&b(160), 100), 100);
+        assert_eq!(avail_release(&b(120), 100), 100);
+        assert_eq!(avail_release(&b(20), 100), 100);
+        assert!(provider_avail(130, false, 129).unwrap_err().contains("130"));
+        assert!(provider_avail(130, false, 130).is_ok());
+        assert!(provider_avail(130, true, 500).unwrap_err().contains("receipted"));
+    }
+
+    #[test]
+    fn result_and_receipt_checks() {
+        let t = setup();
+        let (inp, res) = (input(), result());
+        let b1 = t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap();
+        assert!(check_result(&t.gw, &t.m, &inp, format!("{}\n", ok_line("1", "A")).as_bytes()).unwrap_err().contains("lines"));
+        assert!(avail(&t.gw, &t.e.order_id, &b1, &t.m, &inp, b"{\"id\":1}\nxx\n").is_err());
+        assert!(check_result(&t.gw, &t.m, &inp, b"{\"id\":1,\"out\":\"A\"}\n{\"id\":2,\"out\":\"B\"}\n").is_err());
+        let small = Gateway { limits: Limits { max_lines: 1, ..Limits::default() }, ..setup().gw };
+        assert!(check_result(&small, &t.m, &inp, &res).is_err());
+        let u = t.usage();
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 1, M - 1)).is_err());
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 0, M)).is_err());
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.prov, 1, M)).unwrap_err().contains("expected party"));
+        let start = sign(&t.gw.chain, &t.cust, t.e.order_id, AuthRequest::Dispute { seq: 1 }).unwrap();
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &start).is_err());
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 2, M)).is_ok());
+        let over = Usage { cost: amt(Q + 1), ..u };
+        assert!(settled_cumulative(&b1, &over).unwrap_err().contains("exceeds"));
+    }
+}

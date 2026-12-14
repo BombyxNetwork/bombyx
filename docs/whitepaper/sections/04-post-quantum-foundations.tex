@@ -1,0 +1,189 @@
+\section{Post-Quantum Foundations}\label{sec:pq}
+\epigraph{Weave the silk before the rain.}
+
+Bombyx has no elliptic-curve spending path: no Schnorr or ECDSA output type
+and no fallback branch that a quantum adversary could take. This section
+specifies the hash layer, the signature layer and key management, and the scope of the resulting post-quantum claim.
+
+\subsection{Hashing and identifiers}\label{sec:pq-hash}
+
+Transaction, block and order identifiers and every ledger commitment outside
+the proof system use one domain-separated hash:
+\begin{equation}\label{eq:taggedhash}
+\Hdom{tag}{x} \;=\; \mathrm{SHA\text{-}384}\bigl(\,|\mathit{tag}|_{\mathrm{u8}}
+\parallel \mathit{tag} \parallel x\,\bigr),
+\end{equation}
+where SHA-384 is specified in FIPS~180-4~\cite{fips1804} and tags have the
+form \texttt{bombyx/v1/<purpose>}. Tags are frozen once
+published, and a new purpose always receives a new tag. Transaction
+identifiers, signature digests, block identifiers, Merkle nodes,
+the PoUW challenge and statement, order identifiers, receipts, wallet key
+seeds, ledger blocks and votes each have their own tag.
+
+Addresses, program identifiers and contract account identifiers use the same
+construction over SHA-256, with 32-byte outputs and tags of their own:
+\begin{equation}\label{eq:taggedhash32}
+\Hshort{tag}{x} \;=\; \mathrm{SHA\text{-}256}\bigl(\,|\mathit{tag}|_{\mathrm{u8}}
+\parallel \mathit{tag} \parallel x\,\bigr).
+\end{equation}
+
+\paragraph{Why 384 bits.} Transaction and block identifiers and commitments need
+collision resistance, not just preimage resistance: a collision between two
+blocks or two transactions is a direct attack on consensus. The
+Brassard--H{\o}yer--Tapp algorithm~\cite{bht1998} finds collisions in an $n$-bit
+hash in about $2^{n/3}$ quantum queries. That gives about 85 bits for a 256-bit
+output and 128 bits for a 384-bit output. Without the large quantum memory BHT
+assumes, the Chailloux--Naya-Plasencia--Schrottenloher
+algorithm~\cite{cns2017} costs about $2^{2n/5}$, which is 153.6 bits at
+$n=384$. Bombyx budgets against the more pessimistic BHT model and uses
+48-byte outputs for these values. 64-byte outputs would add margin, but they
+would also add 16 bytes to every input.
+
+\paragraph{Why 256 bits for addresses.} Taking the funds at an existing address
+without its keys requires a second policy that hashes to the same address. That
+is a second-preimage search: $2^{256}$ classically and about $2^{128}$ with
+Grover~\cite{grover1996}. A collision helps only an attacker who influences
+both colliding inputs, at a cost of $2^{128}$ classically, about $2^{85}$ under
+BHT, and about $2^{102}$ without large quantum memory~\cite{cns2017}. This
+arises in two places. The first is the creation of a threshold address, where
+the last participant could choose a key after seeing the others; committing to
+keys before revealing them removes that choice (\cref{sec:pq-auth}). The second
+is a contract that derives an account holding authority from seeds an attacker
+can choose. Such an attacker could act for that derived account, but could not
+change accounts owned by another program. Fixed seeds avoid the problem.
+
+\paragraph{Transaction Merkle tree.} Leaves are $\Hdom{merkle-leaf}{\cdot}$ and
+inner nodes $\Hdom{merkle-node}{L\parallel R}$. When a level has an odd
+number of nodes, the last node is promoted unchanged instead of being paired
+with itself, so the duplicate-last-transaction malleability of Bitcoin
+(CVE-2012-2459) cannot occur. The leaves of a block's transaction root are
+witness-inclusive identifiers, $\Hdom{wtx-id}{\cdot}$ of the full transaction,
+so the root also commits to every policy and signature.
+
+\subsection{Authorization}\label{sec:pq-auth}
+
+\paragraph{Scheme.} Ordinary accounts use ML-DSA-87~\cite{S1}, the NIST
+category-5 parameter set: public keys are 2{,}592~bytes and signatures
+4{,}627~bytes. All Bombyx signatures use the FIPS~204 context string
+\texttt{bombyx/v1/ml-dsa-87}, which separates them from ML-DSA signatures of
+any other protocol. Signing is \emph{hedged}, mixing 32 fresh random bytes into
+every signature as FIPS~204 recommends. The deterministic variant is used only
+to generate test vectors, and verification does not distinguish the two.
+
+\paragraph{Outputs bind the whole policy.} An output commits to an address,
+$\Hshort{address32}{\mathit{policy}}$, where the version-1 policy encoding is
+$\texttt{0x01}\parallel\texttt{0x01}\parallel\mathit{pk}$ (policy version,
+algorithm ML-DSA-87, public key; 2{,}594~bytes). An unknown version or algorithm is invalid, not
+anyone-can-spend. The public key is revealed only when the output is spent.
+
+\paragraph{Threshold policies.} A version-2 policy names $n$ ML-DSA-87 keys, of
+which any $m$ must sign:
+\[
+\texttt{0x02}\parallel m_{\mathrm{u8}}\parallel n_{\mathrm{u8}}\parallel
+\texttt{0x01}\parallel \mathit{pk}_1\parallel\dots\parallel\mathit{pk}_n,
+\qquad 2\le n\le 7,\quad 1\le m\le n.
+\]
+Keys must appear in strictly increasing byte order, so a set of keys has one
+encoding and one address. A spend carries exactly $m$ signatures over the same
+digest, each tagged with its key index, which lets the signers work separately
+and in any order. Single-key and threshold addresses share one space and look
+alike until spent. Off-chain authorizations in the service layer accept
+single-key policies only.
+
+A threshold address is created in two steps. Each participant first publishes a
+commitment to its public key, and keys are revealed only after all commitments
+have been exchanged. The wallet rejects a key that does not match its
+commitment. No participant can therefore search for a key that makes the shared
+address collide with one it controls alone.
+
+\begin{definition}[Signature digest]
+For input $i$ of transaction $\mathit{tx}$, which spends outputs with values
+$v_j$ and locks $\ell_j$,
+\[
+\mathit{sighash}(i) = \Hdom{sighash}{\mathit{chain\_id} \parallel
+\mathit{tx}^{\circ} \parallel n \parallel (v_1\parallel\ell_1)\parallel\dots
+\parallel(v_n\parallel\ell_n) \parallel i_{\mathrm{u16}}},
+\]
+where $\mathit{tx}^{\circ}$ is the transaction stripped of witnesses, which
+contains every input reference and every output.
+\end{definition}
+
+Including the chain identifier prevents cross-network replay. Including the
+spent values and locks lets an offline signer confirm what it is spending
+without trusting the caller. Including the input index makes signatures by
+the same key for different inputs of one transaction non-interchangeable.
+
+\paragraph{Size.} One authorization is 7{,}219~bytes, about 75 times a
+Schnorr public key and signature (96~bytes). A ledger block carries at most
+1~MiB of transactions and any 60 consecutive blocks at most 15~MiB
+(\cref{sec:fin-committee}), so the sustained capacity is about 2{,}180
+authorizations every two minutes, about 18 per second, before counting any
+other transaction bytes. Two design decisions follow.
+First, native AI orders are channelized, so that the normal path costs two
+on-chain transactions per order rather than several per batch
+(\cref{sec:service}). Second, ML-DSA-65 (5{,}261~bytes, category~3, about 27\%
+smaller) is being evaluated in parallel. Policies are versioned, so the
+choice can change without a flag day for existing outputs.
+
+\subsection{Deterministic key derivation}\label{sec:pq-hd}
+
+BIP32~\cite{bip32} cannot be reused: its non-hardened derivation adds
+elliptic-curve points, and ML-DSA has no operation that derives a child public
+key from a parent public key. Bombyx keeps the user-facing parts of BIP39 and
+replaces the rest.
+
+\begin{definition}[Key derivation]
+Let $E$ be 32 bytes of system entropy, encoded as a 24-word BIP39
+mnemonic~\cite{bip39}. With an optional passphrase,
+$S = \mathrm{PBKDF2\text{-}HMAC\text{-}SHA512}(\text{mnemonic}, \text{salt}, 2048)$
+is 64 bytes. For algorithm $a$, network class $\nu$, account $\alpha$ and
+index $\iota$ (little-endian integers),
+\begin{gather*}
+\xi = \Hdom{wallet-key}{S \parallel a_{\mathrm{u16}} \parallel \nu_{\mathrm{u32}}
+\parallel \alpha_{\mathrm{u32}} \parallel \iota_{\mathrm{u32}}}[0..32),\\
+(\mathit{pk},\mathit{sk}) = \text{ML-DSA-87.KeyGen\_internal}(\xi).
+\end{gather*}
+\end{definition}
+
+Every derivation is therefore hardened. There is no extended public key, and
+a watch-only wallet must export a list of addresses. Only 24-word mnemonics
+are accepted, because a 12-word mnemonic has 128 bits of entropy and Grover
+search~\cite{grover1996} reduces that to about 64. The algorithm number is
+part of the path, so a future SLH-DSA account type~\cite{S2} derived from the
+same seed yields unrelated keys. The network class (mainnet~0, testnet~1,
+devnet~2) is also part of the path, which separates keys across networks.
+The class is used instead of the chain identifier so that resetting a
+development network does not change its addresses.
+
+\paragraph{Keystore.} The entropy and seed are encrypted at rest with
+XChaCha20-Poly1305 under a key from Argon2id (256~MiB, 3 passes by default).
+The associated data binds the format version, network class and KDF
+parameters, so a file cannot be silently downgraded. On load, the KDF
+parameters must lie between a floor that rejects weak files and a ceiling that
+stops a malicious file from exhausting memory.
+
+\paragraph{Address text.} On chain an address is its 32 raw bytes. For
+humans it is Bech32m~\cite{bip350}: a version byte~0 and the 32 bytes under
+the human-readable prefix \texttt{bx}, \texttt{tbx} or \texttt{dbx}. That is
+62--63 characters, within the 90-character limit up to which BIP350 guarantees
+detection of up to four errors. Decoding is strict: one case only, a known
+prefix that matches the network, zero padding, and an exact length.
+
+\subsection{Scope of the post-quantum claim}\label{sec:pq-scope}
+
+The authorization layer and the hash layer are post-quantum by construction,
+given the standard assumptions on ML-DSA, SHA-384 and SHA-256 and the collision
+bounds of \cref{sec:pq-hash}. Several
+other parts need separate review before Bombyx can claim that a whole
+mainnet resists quantum attackers:
+\begin{itemize}
+  \item the transparent certificate, whose Fiat--Shamir transform must be
+        analysed in the quantum random-oracle model and whose ledger rests on
+        the two premises of \cref{sec:pouw-cert};
+  \item the effect of quantum search on the PoUW lottery and on difficulty
+        adjustment~\cite{S11} (\cref{sec:sec-quantum});
+  \item order and recovery authorizations in the service layer.
+\end{itemize}
+Until those reviews are done, the claim this paper makes is native post-quantum
+\emph{authorization}. Matrix multiplication on its own does not answer the
+consensus-level quantum questions.

@@ -1,0 +1,23 @@
+[package]
+name = "bombyx-consensus"
+description = "Bombyx block headers, blocks, work verification interface, and stateless block checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+dev-work = []
+mainnet = []
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+thiserror.workspace = true
+
+[dev-dependencies]
+bombyx-consensus = { path = ".", features = ["dev-work"] }
+
+[lints]
+workspace = true

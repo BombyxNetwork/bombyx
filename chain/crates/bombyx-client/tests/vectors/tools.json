@@ -1,0 +1,83 @@
+[
+ {
+  "name": "chain query, pinned tip",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"q1\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"system\", \"content\": \"只依据钉住的数据作答。\"}, {\"role\": \"user\", \"content\": \"解释这个地址的余额。\"}], \"bombyx_tools\": [{\"tool\": \"chain\", \"calls\": [{\"method\": \"getutxos\", \"params\": {\"address\": \"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\"}}, {\"method\": \"getaddresstxs\", \"params\": {\"address\": \"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\", \"limit\": 2}}]}], \"max_tokens\": 256}}",
+  "fetched": [
+   {
+    "height": 273459,
+    "tip": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "results": [
+     [
+      {
+       "amount": "150572491",
+       "coinbase": false,
+       "height": 267756,
+       "index": 3,
+       "spendable": true,
+       "txid": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d"
+      }
+     ],
+     {
+      "next": "273352:45",
+      "txs": [
+       {
+        "height": 273352,
+        "index": 45,
+        "txid": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"
+       },
+       {
+        "height": 270001,
+        "index": 0,
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ]
+     }
+    ]
+   }
+  ],
+  "expanded": "{\"body\":{\"max_tokens\":256,\"messages\":[{\"content\":\"只依据钉住的数据作答。\",\"role\":\"system\"},{\"content\":\"解释这个地址的余额。\\n\\n[tool: chain @ height 273459 block 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f]\\n{\\\"calls\\\":[{\\\"method\\\":\\\"getutxos\\\",\\\"params\\\":{\\\"address\\\":\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\"},\\\"result\\\":[{\\\"amount\\\":\\\"150572491\\\",\\\"coinbase\\\":false,\\\"height\\\":267756,\\\"index\\\":3,\\\"spendable\\\":true,\\\"txid\\\":\\\"5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d\\\"}]},{\\\"method\\\":\\\"getaddresstxs\\\",\\\"params\\\":{\\\"address\\\":\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\",\\\"limit\\\":2},\\\"result\\\":{\\\"next\\\":\\\"273352:45\\\",\\\"txs\\\":[{\\\"height\\\":273352,\\\"index\\\":45,\\\"txid\\\":\\\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\\\"},{\\\"height\\\":270001,\\\"index\\\":0,\\\"txid\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\"}]}}]}\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\"},\"custom_id\":\"q1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}"
+ },
+ {
+  "name": "code files plus diff, escapes and non-ASCII",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"c1\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"user\", \"content\": \"first\"}, {\"role\": \"assistant\", \"content\": \"ok\"}, {\"role\": \"user\", \"content\": \"说明接口变化\"}], \"bombyx_tools\": [{\"tool\": \"code\", \"repo\": \"https://github.com/example/repo.git\", \"commit\": \"3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a\", \"paths\": [\"src/lib.rs\", \"README.md\"]}, {\"tool\": \"code\", \"repo\": \"https://github.com/example/repo.git\", \"commit\": \"3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a\", \"diff_from\": \"4b825dc642cb6eb9a060e54bf8d69288fbee4904\", \"paths\": [\"src/lib.rs\"]}]}}",
+  "fetched": [
+   {
+    "files": [
+     "pub fn f(x: u8) -> \"q\"\t{}\n\u0001\b\f\u001f  é\\",
+     "# 标题\r\n"
+    ]
+   },
+   {
+    "diff": "diff --git a/src/lib.rs b/src/lib.rs\nindex 0000..1111 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+   }
+  ],
+  "expanded": "{\"body\":{\"messages\":[{\"content\":\"first\",\"role\":\"user\"},{\"content\":\"ok\",\"role\":\"assistant\"},{\"content\":\"说明接口变化\\n\\n[tool: code @ https://github.com/example/repo.git 3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a]\\n{\\\"files\\\":[{\\\"content\\\":\\\"pub fn f(x: u8) -> \\\\\\\"q\\\\\\\"\\\\t{}\\\\n\\\\u0001\\\\b\\\\f\\\\u001f  é\\\\\\\\\\\",\\\"path\\\":\\\"src/lib.rs\\\"},{\\\"content\\\":\\\"# 标题\\\\r\\\\n\\\",\\\"path\\\":\\\"README.md\\\"}]}\\n\\n[tool: code @ https://github.com/example/repo.git 4b825dc642cb6eb9a060e54bf8d69288fbee4904..3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a3f2a]\\n{\\\"diff\\\":\\\"diff --git a/src/lib.rs b/src/lib.rs\\\\nindex 0000..1111 100644\\\\n--- a/src/lib.rs\\\\n+++ b/src/lib.rs\\\\n@@ -1 +1 @@\\\\n-old\\\\n+new\\\\n\\\"}\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\"},\"custom_id\":\"c1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}"
+ },
+ {
+  "name": "mixed chain and code, unicode keys sorted by bytes",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"m1\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"user\", \"content\": \"\"}], \"bombyx_tools\": [{\"tool\": \"chain\", \"calls\": [{\"method\": \"getblockheader\", \"params\": [\"abababababababababababababababababababababababababababababababababababababababababababababababab\"]}]}, {\"tool\": \"code\", \"repo\": \"https://example.org/r\", \"commit\": \"4b825dc642cb6eb9a060e54bf8d69288fbee4904\", \"paths\": [\"a b/c.txt\"]}], \"temperature\": 0, \"seed\": 7}}",
+  "fetched": [
+   {
+    "height": 0,
+    "tip": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "results": [
+     {
+      "é": 1,
+      "z": -3,
+      "A": null,
+      "b": [
+       true,
+       false
+      ]
+     }
+    ]
+   },
+   {
+    "files": [
+     ""
+    ]
+   }
+  ],
+  "expanded": "{\"body\":{\"messages\":[{\"content\":\"\\n\\n[tool: chain @ height 0 block 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f]\\n{\\\"calls\\\":[{\\\"method\\\":\\\"getblockheader\\\",\\\"params\\\":[\\\"abababababababababababababababababababababababababababababababababababababababababababababababab\\\"],\\\"result\\\":{\\\"A\\\":null,\\\"b\\\":[true,false],\\\"z\\\":-3,\\\"é\\\":1}}]}\\n\\n[tool: code @ https://example.org/r 4b825dc642cb6eb9a060e54bf8d69288fbee4904]\\n{\\\"files\\\":[{\\\"content\\\":\\\"\\\",\\\"path\\\":\\\"a b/c.txt\\\"}]}\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\",\"seed\":7,\"temperature\":0},\"custom_id\":\"m1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}"
+ }
+]

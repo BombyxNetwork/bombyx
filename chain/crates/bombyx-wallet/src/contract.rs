@@ -1,0 +1,156 @@
+use bombyx_crypto::{Address, Keypair};
+use bombyx_primitives::Amount;
+use bombyx_tx::contract::{MIN_FUEL_PRICE, deploy_fuel};
+use bombyx_tx::{CallBody, ChainId, OutPoint, Transaction, TxIn, TxOut, placeholder_witness, sign_inputs};
+use bombyx_vm::{deploy_deposit, validate_code};
+
+use crate::Result;
+use crate::account::FEE_PER_BYTE;
+
+pub type Coin<'a> = (OutPoint, TxOut, &'a Keypair);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeePolicy {
+    Fixed(u64),
+    PerByte(u64),
+}
+
+impl Default for FeePolicy {
+    fn default() -> Self {
+        Self::PerByte(FEE_PER_BYTE)
+    }
+}
+
+pub fn build_deploy(chain: &ChainId, coins: &[Coin<'_>], change: Address, code: Vec<u8>, fee: FeePolicy) -> Result<(Transaction, u64)> {
+    validate_code(&code).map_err(|e| format!("code rejected: {e}"))?;
+    let locked = deploy_deposit(code.len());
+    let fuel_fee = deploy_fuel(code.len()).checked_mul(MIN_FUEL_PRICE).ok_or("fuel fee overflow")?;
+    fund(chain, coins, &[], change, locked, fuel_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs })
+}
+
+pub fn build_call(
+    chain: &ChainId,
+    coins: &[Coin<'_>],
+    cosigners: &[Coin<'_>],
+    change: Address,
+    body: CallBody,
+    fee: FeePolicy,
+) -> Result<(Transaction, u64)> {
+    let locked = body.deposit_amount().atoms();
+    let fuel_fee = body.fuel_limit.checked_mul(body.fuel_price).ok_or("fuel fee overflow")?;
+    fund(chain, coins, cosigners, change, locked, fuel_fee, fee, |funding, outputs| Transaction::Call { funding, call: body.clone(), outputs })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fund(
+    chain: &ChainId,
+    coins: &[Coin<'_>],
+    cosigners: &[Coin<'_>],
+    change: Address,
+    locked: u64,
+    fuel_fee: u64,
+    fee: FeePolicy,
+    make: impl Fn(Vec<TxIn>, Vec<TxOut>) -> Transaction,
+) -> Result<(Transaction, u64)> {
+    let owner = |o: &TxOut| o.lock.signer().ok_or_else(|| "funding coins must be plain payments".to_string());
+    let payers = coins.iter().map(|(_, o, _)| owner(o)).collect::<Result<Vec<_>>>()?;
+    let mut seen = Vec::new();
+    for (_, o, _) in cosigners {
+        let a = owner(o)?;
+        if payers.contains(&a) || seen.contains(&a) {
+            return Err("cosigners must differ from the payers and from each other".into());
+        }
+        seen.push(a);
+    }
+    let build = |fee: u64| -> Result<Transaction> {
+        let need = locked.checked_add(fee).ok_or("amount overflow")?;
+        let mut spends: Vec<&Coin<'_>> = Vec::new();
+        let mut total = 0u64;
+        for c in coins {
+            if total >= need && !spends.is_empty() {
+                break;
+            }
+            total = total.checked_add(c.1.value.atoms()).ok_or("amount overflow")?;
+            spends.push(c);
+        }
+        if total < need || spends.is_empty() {
+            return Err(format!("insufficient funds: need {need} atoms, have {total}"));
+        }
+        let mut outputs: Vec<TxOut> = cosigners.iter().map(|(_, o, _)| o.clone()).collect();
+        spends.extend(cosigners.iter());
+        let rest = total - need;
+        if rest > 0 {
+            outputs.push(TxOut::pay(Amount::from_atoms(rest).map_err(|e| e.to_string())?, change));
+        }
+        let funding = spends.iter().map(|(op, _, k)| Ok(TxIn { prev: *op, witness: placeholder_witness(k).map_err(|e| e.to_string())? })).collect::<Result<Vec<_>>>()?;
+        let mut tx = make(funding, outputs);
+        let spent: Vec<TxOut> = spends.iter().map(|(_, o, _)| o.clone()).collect();
+        let keys: Vec<&Keypair> = spends.iter().map(|(_, _, k)| *k).collect();
+        sign_inputs(chain, &mut tx, &spent, &keys).map_err(|e| e.to_string())?;
+        Ok(tx)
+    };
+    let rate = match fee {
+        FeePolicy::Fixed(f) => return Ok((build(f)?, f)),
+        FeePolicy::PerByte(r) => r,
+    };
+    let byte_fee = |tx: &Transaction| -> Result<u64> {
+        u64::try_from(tx.encode().len()).ok().and_then(|n| n.checked_mul(rate)).ok_or_else(|| "fee overflow".to_string())
+    };
+    let mut fee = fuel_fee;
+    for _ in 0..4 {
+        let tx = build(fee)?;
+        let want = fuel_fee.checked_add(byte_fee(&tx)?).ok_or("fee overflow")?;
+        if want <= fee {
+            return Ok((tx, fee));
+        }
+        fee = want;
+    }
+    Err("fee did not converge".into())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use bombyx_primitives::{Hash32, Hash48};
+    use bombyx_tx::AccountMeta;
+
+    fn kp(i: u8) -> Keypair {
+        Keypair::from_seed(&[i; 32])
+    }
+
+    fn coin<'a>(i: u8, v: u64, k: &'a Keypair) -> Coin<'a> {
+        (OutPoint { txid: Hash48([i; 48]), index: 0 }, TxOut::pay(Amount::from_atoms(v).unwrap(), crate::address_of(k)), k)
+    }
+
+    fn body(deposit: u64) -> CallBody {
+        CallBody {
+            program: Hash32([7; 32]),
+            accounts: vec![AccountMeta { id: Hash32([8; 32]), writable: true }],
+            data: vec![1, 2, 3],
+            fuel_limit: 100_000,
+            fuel_price: MIN_FUEL_PRICE,
+            deposit: (deposit > 0).then(|| bombyx_tx::Deposit { account: 0, amount: Amount::from_atoms(deposit).unwrap() }),
+        }
+    }
+
+    #[test]
+    fn call_funding_order_change_and_fee() {
+        let chain = ChainId::from_network("bombyx-devnet");
+        let (a, b, c) = (kp(1), kp(2), kp(3));
+        let coins = [coin(1, 300_000, &a), coin(2, 2_000_000, &b)];
+        let cos = [coin(3, 5_000, &c)];
+        let change = crate::address_of(&b);
+        let (tx, fee) = build_call(&chain, &coins, &cos, change, body(250_000), FeePolicy::PerByte(3)).unwrap();
+        let Transaction::Call { funding, outputs, .. } = &tx else { panic!() };
+        assert_eq!(funding.iter().map(|i| i.prev.txid.0[0]).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(outputs[0], cos[0].1);
+        let size = u64::try_from(tx.encode().len()).unwrap();
+        assert!(fee >= 100_000 * MIN_FUEL_PRICE + size * 3);
+        assert_eq!(outputs[1], TxOut::pay(Amount::from_atoms(2_300_000 - 250_000 - fee).unwrap(), change));
+        let (_, f) = build_call(&chain, &coins, &[], change, body(0), FeePolicy::Fixed(400_000)).unwrap();
+        assert_eq!(f, 400_000);
+        assert!(build_call(&chain, &coins, &[], change, body(2_300_000), FeePolicy::default()).is_err());
+        assert!(build_call(&chain, &coins, &[coin(9, 1, &a)], change, body(0), FeePolicy::default()).is_err());
+    }
+}

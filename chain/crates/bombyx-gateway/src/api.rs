@@ -1,0 +1,1258 @@
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use bombyx_crypto::Address;
+use bombyx_primitives::{Amount, Hash48};
+use bombyx_tx::{EscrowLock, Lock};
+use bombyx_wallet::auth::AuthFile;
+use bombyx_wallet::rpc::Rpc;
+use bombyx_wallet::service::{AuthError, MAX_CLOCK_SKEW_SECS, ReplayGuard};
+use bombyx_wallet::parse_hash;
+use serde_json::{Value, json};
+
+use crate::presence::Presence;
+use crate::rules;
+use crate::store::{MAX_PAGE, OrderRecord, Party, Store};
+
+pub use bombyx_wallet::http::{HDR_AUTH, HDR_NONCE, HDR_TIME, now};
+
+const MAX_REPLAY_ENTRIES: usize = 200_000;
+
+pub trait ChainSource: Send + Sync {
+    fn order(&self, order: &Hash48) -> Result<(u64, Option<EscrowLock>, bool), String>;
+    fn tip(&self) -> Result<u64, String>;
+    fn coins(&self, a: &Address) -> Result<Vec<(bombyx_tx::OutPoint, bombyx_tx::TxOut)>, String>;
+    fn mined(&self, a: &Address) -> Result<Amount, String>;
+}
+
+pub struct RpcChain(pub Rpc);
+
+impl ChainSource for RpcChain {
+    fn order(&self, order: &Hash48) -> Result<(u64, Option<EscrowLock>, bool), String> {
+        let s = bombyx_wallet::rpc::state(&self.0, order)?;
+        let e = match s.escrow.map(|(_, o)| o.lock) {
+            Some(Lock::Escrow(e)) => Some(*e),
+            Some(_) => return Err("node returned a non-escrow output for the order".into()),
+            None => None,
+        };
+        Ok((s.mining_height, e, s.pending_in_mempool))
+    }
+
+    fn tip(&self) -> Result<u64, String> {
+        Ok(bombyx_wallet::rpc::info(&self.0)?.mining_height)
+    }
+
+    fn coins(&self, a: &Address) -> Result<Vec<(bombyx_tx::OutPoint, bombyx_tx::TxOut)>, String> {
+        bombyx_wallet::rpc::spendable(&self.0, *a)
+    }
+
+    fn mined(&self, a: &Address) -> Result<Amount, String> {
+        bombyx_wallet::rpc::mined(&self.0, *a)
+    }
+}
+
+pub struct App {
+    pub store: Store,
+    pub chain: Box<dyn ChainSource>,
+    pub presence: Presence,
+    replay: ReplayGuard,
+}
+
+impl App {
+    pub fn new(store: Store, chain: Box<dyn ChainSource>) -> Arc<Self> {
+        Arc::new(Self { store, chain, presence: Presence::default(), replay: ReplayGuard::new(MAX_REPLAY_ENTRIES) })
+    }
+}
+
+pub fn body_limit(store: &Store) -> usize {
+    let l = &store.gw.limits;
+    l.max_input_bytes.max(l.max_result_bytes).saturating_mul(6).saturating_add(256 << 10)
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let limit = body_limit(&app.store);
+    Router::new()
+        .route("/v1/info", get(info))
+        .route("/v1/models/{m}/manifest", get(model_manifest))
+        .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
+        .route("/v1/providers", get(providers))
+        .route("/v1/provider/batches", get(provider_batches))
+        .route("/v1/provider/heartbeat", post(provider_heartbeat))
+        .route("/v1/provider/stats", get(get_provider_stats))
+        .route("/v1/customer/orders", get(customer_orders))
+        .route("/v1/provider/orders", get(provider_orders))
+        .route("/v1/arbitrator/disputes", get(arbitrator_disputes))
+        .route("/v1/proposals", post(post_proposal))
+        .route("/v1/provider/proposals", get(provider_proposals))
+        .route("/v1/proposals/{oid}", get(get_proposal).put(put_accepted).delete(delete_proposal))
+        .route("/v1/orders/{oid}", get(order_view))
+        .route("/v1/orders/{oid}/batches", post(upload_batch))
+        .route("/v1/orders/{oid}/receipt", post(upload_receipt))
+        .route("/v1/orders/{oid}/batches/{seq}/input", get(get_input))
+        .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
+        .route("/v1/orders/{oid}/batches/{seq}/auth", get(get_batch_auth))
+        .route("/v1/orders/{oid}/batches/{seq}/avail", get(get_avail))
+        .route("/v1/orders/{oid}/batches/{seq}/receipt", get(get_receipt))
+        .route("/v1/orders/{oid}/batches/{seq}/ruling", get(get_ruling).post(post_ruling))
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(app)
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, app: Arc<App>) -> std::io::Result<()> {
+    let cfg = bombyx_channel::server::ServerConfig::with_identity(app.store.gw.key.clone());
+    bombyx_channel::server::serve(listener, router(app), cfg).await
+}
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, format!("err {}\n", self.1)).into_response()
+    }
+}
+
+fn bad(e: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, e.into())
+}
+fn forbidden(e: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, e.into())
+}
+fn not_found(e: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, e.into())
+}
+
+type ApiResult = Result<Response, ApiError>;
+
+struct Req {
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+fn authenticate(app: &App, r: &Req, now: u64) -> Result<Address, ApiError> {
+    let get = |k: &str| r.headers.get(k).and_then(|v| v.to_str().ok());
+    app.replay.authenticate(&app.store.gw.chain, &app.store.gw.address, r.method.as_str(), &r.path, &r.body, get, now).map_err(|e| match e {
+        AuthError::Unauthorized(m) => ApiError(StatusCode::UNAUTHORIZED, m),
+        AuthError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
+    })
+}
+
+async fn run(
+    app: Arc<App>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    f: impl FnOnce(&App, Address, &[u8], u64) -> ApiResult + Send + 'static,
+) -> Response {
+    let path = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let r = Req { method, path, headers, body };
+    let res = tokio::task::spawn_blocking(move || {
+        let t = now();
+        let who = authenticate(&app, &r, t)?;
+        f(&app, who, &r.body, t)
+    })
+    .await;
+    match res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "err internal\n").into_response(),
+    }
+}
+
+fn oid(s: &str) -> Result<Hash48, ApiError> {
+    parse_hash(s).map_err(|e| bad(format!("order id: {e}")))
+}
+
+fn known_order(app: &App, order: &Hash48) -> Result<OrderRecord, ApiError> {
+    app.store.order(order).map_err(bad)?.ok_or_else(|| not_found("order unknown to this gateway"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Customer,
+    Provider,
+    Arbitrator,
+}
+
+fn role(rec: &OrderRecord, who: &Address) -> Option<Role> {
+    if *who == rec.customer {
+        Some(Role::Customer)
+    } else if *who == rec.provider {
+        Some(Role::Provider)
+    } else if *who == rec.arbitrator {
+        Some(Role::Arbitrator)
+    } else {
+        None
+    }
+}
+
+fn require(rec: &OrderRecord, who: &Address, allowed: &[Role]) -> Result<Role, ApiError> {
+    role(rec, who).filter(|r| allowed.contains(r)).ok_or_else(|| forbidden("caller is not allowed for this order"))
+}
+
+fn chain_tip(app: &App) -> Result<u64, ApiError> {
+    app.chain.tip().map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))
+}
+
+fn live_escrow(app: &App, order: &Hash48) -> Result<(u64, EscrowLock), ApiError> {
+    let (tip, e, spent_in_pool) = app.chain.order(order).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    let e = e.ok_or_else(|| not_found("order has no live escrow on chain"))?;
+    if spent_in_pool {
+        return Err(ApiError(StatusCode::CONFLICT, "an order action is waiting in the mempool; retry after it confirms".into()));
+    }
+    Ok((tip, e))
+}
+
+fn text(s: String) -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], s).into_response()
+}
+
+fn octets(b: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response()
+}
+
+fn json_resp(v: Value) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+}
+
+fn auth_text(body: &[u8]) -> Result<AuthFile, ApiError> {
+    AuthFile::decode(std::str::from_utf8(body).map_err(|_| bad("authorization file must be utf-8"))?).map_err(bad)
+}
+
+async fn info(State(app): State<Arc<App>>) -> Response {
+    let gw = &app.store.gw;
+    let l = &gw.limits;
+    json_resp(json!({
+        "gateway": gw.address.0.to_string(),
+        "chain_id": gw.chain.0.to_string(),
+        "manifests": gw.models.iter().map(|m| m.meter.hash.to_string()).collect::<Vec<_>>(),
+        "models": gw.models.iter().map(|m| {
+            let f = &m.meter.manifest;
+            json!({
+                "manifest": m.meter.hash.to_string(),
+                "name": f.name,
+                "price_in_per_1k": f.price_in_per_1k,
+                "price_out_per_1k": f.price_out_per_1k,
+                "max_input_tokens": f.max_input_tokens,
+                "max_output_tokens": f.max_output_tokens,
+                "max_lines": f.max_lines,
+                "tokenizer_sha256": f.tokenizer_sha256,
+            })
+        }).collect::<Vec<_>>(),
+        "limits": {
+            "max_input_bytes": l.max_input_bytes,
+            "max_result_bytes": l.max_result_bytes,
+            "max_lines": l.max_lines,
+            "max_line_bytes": l.max_line_bytes,
+        },
+        "max_clock_skew_secs": MAX_CLOCK_SKEW_SECS,
+        "time": now(),
+    }))
+}
+
+fn model_file(app: &App, m: &str, pick: fn(&crate::rules::Model) -> &[u8]) -> Response {
+    match parse_hash(m).map_err(|e| e.to_string()).and_then(|h| app.store.gw.model(&h).map(|m| pick(m).to_vec())) {
+        Ok(b) => octets(b),
+        Err(e) => not_found(e).into_response(),
+    }
+}
+
+async fn model_manifest(State(app): State<Arc<App>>, Path(m): Path<String>) -> Response {
+    model_file(&app, &m, |x| &x.manifest)
+}
+
+async fn model_tokenizer(State(app): State<Arc<App>>, Path(m): Path<String>) -> Response {
+    model_file(&app, &m, |x| &x.tokenizer)
+}
+
+async fn upload_batch(
+    State(app): State<Arc<App>>,
+    Path(o): Path<String>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, body, now| {
+        let order = oid(&o)?;
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
+        let field = |k: &str| v.get(k).and_then(Value::as_str).ok_or_else(|| bad(format!("missing string field {k}")));
+        let auth = AuthFile::decode(field("auth")?).map_err(bad)?;
+        let manifest = parse_hash(field("manifest")?).map_err(bad)?;
+        let input = field("input")?.as_bytes();
+        let forbid_plain = rules::parse_plain_shares(v.get("plain_shares")).map_err(bad)?;
+        let (tip, e) = live_escrow(app, &order)?;
+        if who != e.terms.customer {
+            return Err(forbidden("only the order's customer may upload batches"));
+        }
+        let b = app.store.submit_batch(&e, tip, &auth, &manifest, input, forbid_plain, now).map_err(bad)?;
+        Ok(json_resp(json!({ "seq": b.seq, "cumulative": b.cumulative.atoms(), "input_commitment": b.input_commitment.to_string() })))
+    })
+    .await
+}
+
+async fn provider_batches(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, _, _| {
+        let todo = app.store.todo_for_provider(&who).map_err(bad)?;
+        Ok(json_resp(Value::Array(todo.iter().map(|(o, s)| json!({ "order": o.to_string(), "seq": s })).collect())))
+    })
+    .await
+}
+
+async fn providers(State(app): State<Arc<App>>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> ApiResult {
+        let t = now();
+        let mut out = Vec::new();
+        for (a, b) in app.presence.live(t) {
+            let queued = app.store.todo_for_provider(&a).map_err(bad)?.len();
+            out.push(json!({ "provider": a.0.to_string(), "workers": b.workers, "idle": b.idle, "queued": queued, "last_seen": b.last_seen }));
+        }
+        Ok(json_resp(Value::Array(out)))
+    })
+    .await;
+    match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "err internal\n").into_response(),
+    }
+}
+
+async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, body, now| {
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(format!("missing u32 field {k}")));
+        let (workers, idle) = (n("workers")?, n("idle")?);
+        if workers == 0 || workers > crate::presence::MAX_WORKERS || idle > workers {
+            return Err(bad(format!("need 1 <= workers <= {} and idle <= workers", crate::presence::MAX_WORKERS)));
+        }
+        let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty() || !app.store.inbox(&who, now).map_err(bad)?.is_empty();
+        app.presence.beat(who, workers, idle, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
+        Ok(json_resp(json!({ "ttl_secs": crate::presence::HEARTBEAT_TTL_SECS })))
+    })
+    .await
+}
+
+pub const MAX_STATS_ORDERS: usize = 10_000;
+
+pub fn provider_stats(app: &App, who: &Address) -> Result<Value, String> {
+    let add = |a: &mut Amount, b: Amount| -> Result<(), String> {
+        *a = a.checked_add(b).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let tip = app.chain.tip()?;
+    let (mut receipted, mut executing, mut awaiting, mut disputed) = (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
+    let (mut orders, mut after, mut truncated) = (0usize, None::<Hash48>, false);
+    'pages: loop {
+        let page = app.store.orders_of(Party::Provider, who, after.as_ref(), MAX_PAGE)?;
+        for (o, rec) in &page {
+            if orders == MAX_STATS_ORDERS {
+                truncated = true;
+                break 'pages;
+            }
+            orders += 1;
+            add(&mut receipted, rec.progress.receipted)?;
+            let Some(seq) = rec.progress.open_batch else { continue };
+            let Some(b) = app.store.batch(o, seq)? else { continue };
+            if b.receipt.is_some() {
+                continue;
+            }
+            let ba = b.batch()?;
+            let deliverable = ba.deliver_by > tip;
+            if b.result.is_none() {
+                if deliverable {
+                    add(&mut executing, ba.price)?;
+                }
+                continue;
+            }
+            let (_, e, _) = app.chain.order(o)?;
+            let Some(e) = e else { continue };
+            match e.pending {
+                Some(p) if p.seq == seq && p.arb_deadline.is_some() => add(&mut disputed, ba.price)?,
+                Some(p) if p.seq == seq => add(&mut awaiting, ba.price)?,
+                _ if e.seq < seq && deliverable => add(&mut awaiting, ba.price)?,
+                _ => {}
+            }
+        }
+        if page.len() < MAX_PAGE {
+            break;
+        }
+        after = page.last().map(|(o, _)| *o);
+    }
+    let pouw = app.chain.mined(who)?;
+    Ok(json!({
+        "provider": who.0.to_string(),
+        "mining_height": tip,
+        "orders": orders,
+        "truncated": truncated,
+        "receipted": receipted.atoms(),
+        "executing": executing.atoms(),
+        "awaiting_acceptance": awaiting.atoms(),
+        "disputed": disputed.atoms(),
+        "pouw": pouw.atoms(),
+    }))
+}
+
+async fn get_provider_stats(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, _, _| Ok(json_resp(provider_stats(app, &who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?))).await
+}
+
+fn page(q: &std::collections::HashMap<String, String>) -> Result<(Option<Hash48>, usize), ApiError> {
+    let after = q.get("after").map(|s| oid(s)).transpose()?;
+    let limit = match q.get("limit") {
+        Some(s) => s.parse::<usize>().ok().filter(|&n| (1..=MAX_PAGE).contains(&n)).ok_or_else(|| bad(format!("limit must be 1..={MAX_PAGE}")))?,
+        None => 100,
+    };
+    Ok((after, limit))
+}
+
+fn order_summary(order: &Hash48, rec: &OrderRecord) -> Value {
+    let p = rec.progress;
+    json!({
+        "order": order.to_string(),
+        "customer": rec.customer.0.to_string(),
+        "provider": rec.provider.0.to_string(),
+        "arbitrator": rec.arbitrator.0.to_string(),
+        "last_seq": p.last_seq,
+        "receipted": p.receipted.atoms(),
+        "open_batch": p.open_batch,
+    })
+}
+
+fn list_orders(app: &App, party: Party, who: &Address, q: &std::collections::HashMap<String, String>) -> ApiResult {
+    let (after, limit) = page(q)?;
+    let list = app.store.orders_of(party, who, after.as_ref(), limit).map_err(bad)?;
+    let next = (list.len() == limit).then(|| list.last().map(|(o, _)| o.to_string())).flatten();
+    Ok(json_resp(json!({ "orders": list.iter().map(|(o, r)| order_summary(o, r)).collect::<Vec<_>>(), "next": next })))
+}
+
+type QueryMap = Query<std::collections::HashMap<String, String>>;
+
+async fn customer_orders(State(app): State<Arc<App>>, Query(q): QueryMap, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| list_orders(app, Party::Customer, &who, &q)).await
+}
+
+async fn provider_orders(State(app): State<Arc<App>>, Query(q): QueryMap, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| list_orders(app, Party::Provider, &who, &q)).await
+}
+
+async fn arbitrator_disputes(State(app): State<Arc<App>>, Query(q): QueryMap, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let (after, limit) = page(&q)?;
+        let list = app.store.orders_of(Party::Arbitrator, &who, after.as_ref(), limit).map_err(bad)?;
+        let mut out = Vec::new();
+        for (o, _) in &list {
+            let (_, e, _) = app.chain.order(o).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+            let Some((p, d)) = e.and_then(|e| e.pending).and_then(|p| p.arb_deadline.map(|d| (p, d))) else { continue };
+            let ruled = app.store.batch(o, p.seq).map_err(bad)?.is_some_and(|b| b.ruling.is_some());
+            out.push(json!({
+                "order": o.to_string(),
+                "seq": p.seq,
+                "cumulative": p.cumulative.atoms(),
+                "price": p.price.atoms(),
+                "arb_deadline": d,
+                "ruled": ruled,
+            }));
+        }
+        let next = (list.len() == limit).then(|| list.last().map(|(o, _)| o.to_string())).flatten();
+        Ok(json_resp(json!({ "disputes": out, "next": next })))
+    })
+    .await
+}
+
+async fn post_ruling(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, body, now| {
+        let order = oid(&o)?;
+        let f = auth_text(body)?;
+        require(&known_order(app, &order)?, &who, &[Role::Arbitrator])?;
+        ensure_batch(app, &order, seq)?;
+        let (tip, e, _) = app.chain.order(&order).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+        let e = e.ok_or_else(|| not_found("order has no live escrow on chain"))?;
+        rules::admit_ruling(&app.store.gw, &e, seq, tip, &f).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        app.store.submit_ruling(&order, seq, &f, now).map_err(bad)?;
+        Ok(json_resp(json!({ "seq": seq })))
+    })
+    .await
+}
+
+async fn get_ruling(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
+        let b = ensure_batch(app, &order, seq)?;
+        Ok(text(b.ruling.ok_or_else(|| not_found(format!("batch {seq} has no ruling")))?))
+    })
+    .await
+}
+
+fn draft_text(body: &[u8]) -> Result<(&str, bombyx_wallet::open::Draft), ApiError> {
+    let t = std::str::from_utf8(body).map_err(|_| bad("draft must be utf-8"))?;
+    Ok((t, bombyx_wallet::open::Draft::decode(t).map_err(bad)?))
+}
+
+async fn post_proposal(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, body, now| {
+        let (text, d) = draft_text(body)?;
+        let coins = app.chain.coins(&who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+        let e = rules::admit_proposal(&app.store.gw, &d, &who, &coins).map_err(bad)?;
+        app.store.submit_proposal(&e.order_id, e.terms.customer, e.terms.provider, text, now).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        Ok(json_resp(json!({ "order": e.order_id.to_string() })))
+    })
+    .await
+}
+
+async fn provider_proposals(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, _, now| {
+        let mut out = Vec::new();
+        for (o, p) in app.store.inbox(&who, now).map_err(bad)? {
+            let t = bombyx_wallet::open::Draft::decode(&p.draft).and_then(|d| d.escrow()).map_err(bad)?.terms;
+            out.push(json!({
+                "order": o.to_string(),
+                "customer": p.customer.0.to_string(),
+                "budget": t.budget.atoms(),
+                "bond_required": t.bond_required.atoms(),
+                "created": p.created,
+            }));
+        }
+        Ok(json_resp(Value::Array(out)))
+    })
+    .await
+}
+
+fn proposal_for(app: &App, o: &str, who: &Address) -> Result<(Hash48, crate::store::Proposal, bool), ApiError> {
+    let order = oid(o)?;
+    let p = app.store.proposal(&order).map_err(bad)?.ok_or_else(|| not_found("no proposal for this order"))?;
+    if *who != p.customer && *who != p.provider {
+        return Err(forbidden("caller is not a party to this proposal"));
+    }
+    let is_customer = *who == p.customer;
+    Ok((order, p, is_customer))
+}
+
+async fn get_proposal(State(app): State<Arc<App>>, Path(o): Path<String>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let (_, p, _) = proposal_for(app, &o, &who)?;
+        Ok(json_resp(json!({ "draft": p.draft, "accepted": p.accepted })))
+    })
+    .await
+}
+
+async fn put_accepted(State(app): State<Arc<App>>, Path(o): Path<String>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, body, now| {
+        let (order, _, is_customer) = proposal_for(app, &o, &who)?;
+        if is_customer {
+            return Err(forbidden("only the provider accepts a proposal"));
+        }
+        let (text, d) = draft_text(body)?;
+        rules::admit_accepted(&order, &d, &who).map_err(bad)?;
+        app.store.accept_proposal(&order, text, now).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        Ok(json_resp(json!({ "order": order.to_string() })))
+    })
+    .await
+}
+
+async fn delete_proposal(State(app): State<Arc<App>>, Path(o): Path<String>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let (order, _, _) = proposal_for(app, &o, &who)?;
+        app.store.drop_proposal(&order).map_err(bad)?;
+        Ok(json_resp(json!({ "order": order.to_string() })))
+    })
+    .await
+}
+
+async fn get_input(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, _, now| {
+        let order = oid(&o)?;
+        let r = require(&known_order(app, &order)?, &who, &[Role::Provider, Role::Arbitrator])?;
+        ensure_batch(app, &order, seq)?;
+        let record = (r == Role::Provider).then_some(now);
+        Ok(octets(app.store.fetch_input(&order, seq, record).map_err(bad)?))
+    })
+    .await
+}
+
+fn ensure_batch(app: &App, order: &Hash48, seq: u64) -> Result<crate::store::BatchRecord, ApiError> {
+    app.store.batch(order, seq).map_err(bad)?.ok_or_else(|| not_found(format!("no batch {seq}")))
+}
+
+async fn put_result(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, body, now| {
+        let order = oid(&o)?;
+        require(&known_order(app, &order)?, &who, &[Role::Provider])?;
+        ensure_batch(app, &order, seq)?;
+        let r = app.store.submit_result(&order, seq, body, chain_tip(app)?, now).map_err(bad)?;
+        Ok(json_resp(json!({ "result_commitment": r.commitment.to_string(), "avail_after": r.release_at })))
+    })
+    .await
+}
+
+async fn get_result(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let app2 = app.clone();
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        let r = require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Arbitrator])?;
+        ensure_batch(app, &order, seq)?;
+        let data = app.store.fetch_result(&order, seq, None).map_err(bad)?;
+        if r != Role::Customer {
+            return Ok(octets(data));
+        }
+        use futures_util::StreamExt;
+        let head = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(data))]);
+        let tail = futures_util::stream::once(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = app2.store.note_result_fetched(&order, seq, now()) {
+                    eprintln!("[gateway] record result fetch {order}/{seq}: {e}");
+                }
+            })
+            .await;
+            Ok(Bytes::new())
+        });
+        Ok(([(header::CONTENT_TYPE, "application/octet-stream")], Body::from_stream(head.chain(tail))).into_response())
+    })
+    .await
+}
+
+async fn get_batch_auth(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
+        Ok(text(ensure_batch(app, &order, seq)?.auth))
+    })
+    .await
+}
+
+async fn get_avail(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        let r = require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
+        let b = ensure_batch(app, &order, seq)?;
+        let res = b.result.ok_or_else(|| not_found(format!("batch {seq} has no result yet")))?;
+        if r == Role::Provider {
+            rules::provider_avail(res.release_at, b.receipt.is_some(), chain_tip(app)?).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
+        }
+        Ok(text(res.avail))
+    })
+    .await
+}
+
+async fn upload_receipt(
+    State(app): State<Arc<App>>,
+    Path(o): Path<String>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, body, now| {
+        let order = oid(&o)?;
+        let f = auth_text(body)?;
+        let (_, e) = live_escrow(app, &order)?;
+        if who != e.terms.customer {
+            return Err(forbidden("only the order's customer may submit receipts"));
+        }
+        let r = app.store.submit_receipt(&e, &f, now).map_err(bad)?;
+        Ok(json_resp(json!({ "seq": r.seq, "cumulative": r.cumulative.atoms() })))
+    })
+    .await
+}
+
+async fn get_receipt(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
+        let b = ensure_batch(app, &order, seq)?;
+        Ok(text(b.receipt.ok_or_else(|| not_found(format!("batch {seq} has no receipt")))?))
+    })
+    .await
+}
+
+async fn order_view(State(app): State<Arc<App>>, Path(o): Path<String>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, move |app, who, _, _| {
+        let order = oid(&o)?;
+        let rec = known_order(app, &order)?;
+        require(&rec, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
+        let mut batches = Vec::new();
+        for (seq, b) in app.store.batches(&order).map_err(bad)? {
+            let ba = b.batch().map_err(bad)?;
+            let events = app.store.events(&order, seq).map_err(bad)?;
+            batches.push(json!({
+                "seq": seq,
+                "cumulative": ba.cumulative.atoms(),
+                "price": ba.price.atoms(),
+                "deliver_by": ba.deliver_by,
+                "manifest": b.manifest.to_string(),
+                "input_commitment": ba.input_commitment.to_string(),
+                "result_commitment": b.result.as_ref().map(|r| r.commitment.to_string()),
+                "receipted": b.receipt.is_some(),
+                "plain_shares": rules::plain_shares_str(b.forbid_plain),
+                "events": events.iter().map(|e| json!({ "time": e.time, "kind": format!("{:?}", e.kind) })).collect::<Vec<_>>(),
+            }));
+        }
+        let mut v = order_summary(&order, &rec);
+        v["batches"] = Value::Array(batches);
+        Ok(json_resp(v))
+    })
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use bombyx_crypto::{Keypair, SpendPolicy};
+    use bombyx_primitives::{Amount, Hash32};
+    use bombyx_tx::order::avail_msg;
+    use bombyx_tx::{ChainId, OrderTerms};
+    use bombyx_wallet::auth::{AuthRequest, sign};
+    use bombyx_wallet::service::{Request, input_commitment, sign_request};
+
+    use super::*;
+    use crate::client::{Client, http, info};
+    use crate::pricing::tests::{TOY_TOKENIZER, ok_line};
+    use crate::rules::tests::{M, Q, input, result, toy_model};
+    use crate::rules::{Gateway, Limits};
+
+    fn kp(i: u8) -> Keypair {
+        Keypair::from_seed(&[i; 32])
+    }
+    fn addr(k: &Keypair) -> Address {
+        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    }
+    fn amt(v: u64) -> Amount {
+        Amount::from_atoms(v).unwrap()
+    }
+
+    struct Mock(Mutex<(u64, Option<EscrowLock>, bool)>);
+    impl ChainSource for Arc<Mock> {
+        fn order(&self, order: &Hash48) -> Result<(u64, Option<EscrowLock>, bool), String> {
+            let g = self.0.lock().unwrap();
+            Ok((g.0, g.1.filter(|e| e.order_id == *order), g.2))
+        }
+        fn tip(&self) -> Result<u64, String> {
+            Ok(self.0.lock().unwrap().0)
+        }
+        fn coins(&self, a: &Address) -> Result<Vec<(bombyx_tx::OutPoint, bombyx_tx::TxOut)>, String> {
+            Ok(COINS.lock().unwrap().iter().filter(|(_, o)| o.lock.signer() == Some(*a)).cloned().collect())
+        }
+        fn mined(&self, _: &Address) -> Result<Amount, String> {
+            Ok(amt(7))
+        }
+    }
+
+    static COINS: Mutex<Vec<(bombyx_tx::OutPoint, bombyx_tx::TxOut)>> = Mutex::new(Vec::new());
+
+    struct T {
+        addr: std::net::SocketAddr,
+        chain: ChainId,
+        gw: Address,
+        m: Hash48,
+        e: EscrowLock,
+        mock: Arc<Mock>,
+        dir: std::path::PathBuf,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup(tag: &str, limits: Limits) -> T {
+        let chain = ChainId::from_network("devnet");
+        let model = toy_model();
+        let m = model.meter.hash;
+        let gk = kp(4);
+        let gw = addr(&gk);
+        let terms = OrderTerms {
+            customer: addr(&kp(1)),
+            provider: addr(&kp(2)),
+            gateway: gw,
+            arbitrator: addr(&kp(5)),
+            budget: amt(1_000),
+            bond_required: amt(200),
+            dispute_deposit: amt(100),
+            max_penalty: amt(100),
+            challenge_blocks: 5,
+            review_blocks: 5,
+            arb_blocks: 5,
+        };
+        let e = EscrowLock {
+            order_id: Hash48([0x10; 48]),
+            terms,
+            settled: Amount::ZERO,
+            seq: 0,
+            penalty: Amount::ZERO,
+            closing: None,
+            pending: None,
+        };
+        let dir = std::env::temp_dir().join(format!("bombyx-gw-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, Gateway::new(chain, gk, vec![model], limits).unwrap()).unwrap();
+        let mock = Arc::new(Mock(Mutex::new((10, Some(e), false))));
+        let app = App::new(store, Box::new(mock.clone()));
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = l.local_addr().unwrap();
+        rt.spawn(serve(l, app));
+        T { addr, chain, gw, m, e, mock, dir, _rt: rt }
+    }
+
+    impl T {
+        fn client(&self, i: u8) -> Client {
+            Client { addr: self.addr.into(), chain: self.chain, service: self.gw, signer: kp(i).into() }
+        }
+        fn batch_body(&self, seq: u64, cum: u64, price: u64) -> Vec<u8> {
+            let inp = input();
+            let ic = input_commitment(&self.m, &self.e.order_id, seq, &inp);
+            let req = AuthRequest::Batch { seq, cumulative: amt(cum), price: amt(price), deliver_by: 100, input: ic };
+            let f = sign(&self.chain, &kp(1), self.e.order_id, req).unwrap();
+            json!({ "auth": f.encode(), "manifest": self.m.to_string(), "input": String::from_utf8(inp).unwrap() }).to_string().into_bytes()
+        }
+        fn p(&self, rest: &str) -> String {
+            format!("/v1/orders/{}{rest}", self.e.order_id)
+        }
+    }
+
+    #[test]
+    fn upload_plain_shares_field() {
+        let t = setup("plain", Limits::default());
+        let cust = t.client(1);
+        let body = t.batch_body(1, Q, Q);
+        let with = |v: Value| {
+            let mut b: Value = serde_json::from_slice(&body).unwrap();
+            b["plain_shares"] = v;
+            b.to_string().into_bytes()
+        };
+        for bad in [json!("Forbid"), json!(null), json!(false)] {
+            assert_eq!(cust.call("POST", &t.p("/batches"), &with(bad)).unwrap().status, 400);
+        }
+        cust.call("POST", &t.p("/batches"), &with(json!("forbid"))).unwrap().json().unwrap();
+        cust.call("POST", &t.p("/batches"), &with(json!("forbid"))).unwrap().json().unwrap();
+        assert_eq!(cust.call("POST", &t.p("/batches"), &with(json!("allow"))).unwrap().status, 400);
+        assert_eq!(cust.call("POST", &t.p("/batches"), &body).unwrap().status, 400);
+        let v = cust.call("GET", &t.p(""), b"").unwrap().json().unwrap();
+        assert_eq!(v["batches"][0]["plain_shares"], "forbid");
+    }
+
+    #[test]
+    fn provider_stats_heartbeat_and_listing() {
+        use bombyx_tx::Pending;
+        let t = setup("stats", Limits::default());
+        let (cust, prov) = (t.client(1), t.client(2));
+        let stats = || prov.call("GET", "/v1/provider/stats", b"").unwrap().json().unwrap();
+        let buckets = |v: &Value| ["receipted", "executing", "awaiting_acceptance", "disputed"].map(|k| v[k].as_u64().unwrap());
+        let v = stats();
+        assert_eq!((v["orders"].as_u64(), buckets(&v), &v["pouw"]), (Some(0), [0; 4], &json!(7)));
+
+        assert!(http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap().as_array().unwrap().is_empty());
+        assert_eq!(prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2,"idle":3}"#).unwrap().status, 400);
+        assert_eq!(prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2}"#).unwrap().status, 400);
+        prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2,"idle":1}"#).unwrap().json().unwrap();
+        cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+        let l = http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
+        assert_eq!((l[0]["provider"].as_str(), l[0]["workers"].as_u64(), l[0]["idle"].as_u64(), l[0]["queued"].as_u64()), (Some(addr(&kp(2)).0.to_string().as_str()), Some(2), Some(1), Some(1)));
+
+        assert_eq!(buckets(&stats()), [0, Q, 0, 0]);
+        t.mock.0.lock().unwrap().0 = 100;
+        assert_eq!(buckets(&stats()), [0, 0, 0, 0]);
+        t.mock.0.lock().unwrap().0 = 10;
+
+        prov.call("PUT", &t.p("/batches/1/result"), &result()).unwrap().json().unwrap();
+        assert_eq!(buckets(&stats()), [0, 0, Q, 0]);
+        t.mock.0.lock().unwrap().0 = 100;
+        assert_eq!(buckets(&stats()), [0, 0, 0, 0]);
+        let pend = Pending {
+            seq: 1,
+            cumulative: amt(Q),
+            price: amt(Q),
+            input_commitment: Hash48([1; 48]),
+            result_commitment: Hash48([2; 48]),
+            review_deadline: 110,
+            arb_deadline: None,
+        };
+        t.mock.0.lock().unwrap().1 = Some(EscrowLock { pending: Some(pend), ..t.e });
+        assert_eq!(buckets(&stats()), [0, 0, Q, 0]);
+        t.mock.0.lock().unwrap().1 = Some(EscrowLock { pending: Some(Pending { arb_deadline: Some(120), ..pend }), ..t.e });
+        assert_eq!(buckets(&stats()), [0, 0, 0, Q]);
+        t.mock.0.lock().unwrap().1 = Some(EscrowLock { seq: 1, settled: amt(Q), ..t.e });
+        assert_eq!(buckets(&stats()), [0, 0, 0, 0]);
+
+        t.mock.0.lock().unwrap().0 = 10;
+        t.mock.0.lock().unwrap().1 = Some(t.e);
+        let rf = sign(&t.chain, &kp(1), t.e.order_id, AuthRequest::Receipt { seq: 1, cumulative: amt(M) }).unwrap();
+        cust.call("POST", &t.p("/receipt"), rf.encode().as_bytes()).unwrap().json().unwrap();
+        let v = stats();
+        assert_eq!((v["orders"].as_u64(), buckets(&v)), (Some(1), [M, 0, 0, 0]));
+        assert_eq!(cust.call("GET", "/v1/provider/stats", b"").unwrap().json().unwrap()["orders"], 0);
+    }
+
+    #[test]
+    fn provider_work_pool_dispatches_once_and_reports_heartbeat() {
+        let t = setup("pool", Limits::default());
+        t.client(1).call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+        let pd = t.dir.join("prov");
+        std::fs::create_dir_all(&pd).unwrap();
+        let key = pd.join("key");
+        std::fs::write(&key, hex::encode([2u8; 32])).unwrap();
+        let (res, log) = (pd.join("result"), pd.join("workers.log"));
+        std::fs::write(&res, result()).unwrap();
+        let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(t.addr, &key, &pd) };
+        let cmd = format!("echo \"$BOMBYX_WORKER $BOMBYX_SEQ\" >> '{}'; cat '{}'", log.display(), res.display());
+        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None };
+        crate::provider::work(&conn, opts()).unwrap();
+        crate::provider::work(&conn, opts()).unwrap();
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+        let (w, seq) = lines.trim().split_once(' ').unwrap();
+        assert!(w.parse::<u32>().unwrap() < 3);
+        assert_eq!(seq, "1");
+        assert_eq!(t.client(1).call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), result());
+        let l = http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
+        assert_eq!((l[0]["workers"].as_u64(), l[0]["queued"].as_u64()), (Some(3), Some(0)));
+        assert!(crate::provider::work(&conn, crate::provider::WorkOpts { workers: 0, ..opts() }).is_err());
+    }
+
+    #[test]
+    fn full_flow_over_http() {
+        let t = setup("flow", Limits::default());
+        let (cust, prov, arb) = (t.client(1), t.client(2), t.client(5));
+        let (inp_v, res_v) = (input(), result());
+        let (inp, res) = (inp_v.as_slice(), res_v.as_slice());
+        let i = info(t.addr).unwrap();
+        assert_eq!((i.gateway, i.chain, i.manifests.clone()), (t.gw, t.chain, vec![t.m]));
+        let v = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert_eq!((v["models"][0]["name"].as_str(), v["models"][0]["price_out_per_1k"].as_u64()), (Some("toy-1"), Some(2_000)));
+        let mb = http(t.addr, "GET", &format!("/v1/models/{}/manifest", t.m), &[], b"").unwrap().ok().unwrap();
+        assert_eq!(bombyx_wallet::service::manifest_hash(&mb), t.m);
+        assert_eq!(http(t.addr, "GET", &format!("/v1/models/{}/tokenizer", t.m), &[], b"").unwrap().ok().unwrap(), TOY_TOKENIZER.as_bytes());
+        assert_eq!(http(t.addr, "GET", &format!("/v1/models/{}/tokenizer", Hash48([9; 48])), &[], b"").unwrap().status, 404);
+        assert_eq!(http(t.addr, "GET", "/v1/models/zz/manifest", &[], b"").unwrap().status, 404);
+
+        let r = cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+        assert_eq!(r["seq"], 1);
+        let todo = prov.call("GET", "/v1/provider/batches", b"").unwrap().json().unwrap();
+        assert_eq!(todo, json!([{ "order": t.e.order_id.to_string(), "seq": 1 }]));
+        assert_eq!(prov.call("GET", &t.p("/batches/1/input"), b"").unwrap().ok().unwrap(), inp);
+
+        let put = prov.call("PUT", &t.p("/batches/1/result"), res).unwrap().json().unwrap();
+        assert_eq!(put["avail_after"], 40);
+        let avail = cust.call("GET", &t.p("/batches/1/avail"), b"").unwrap().text().unwrap();
+        let af = AuthFile::decode(&avail).unwrap();
+        let rc = af.hash("result").unwrap();
+        assert_eq!(put["result_commitment"], rc.to_string());
+        let msg = avail_msg(&t.chain, &t.e.order_id, 1, &rc);
+        assert_eq!(af.auth.policy.authorizes(&msg, &af.auth.signature), Ok(true));
+        assert_eq!(arb.call("GET", &t.p("/batches/1/avail"), b"").unwrap().text().unwrap(), avail);
+        assert_eq!(prov.call("GET", &t.p("/batches/1/avail"), b"").unwrap().status, 403);
+        t.mock.0.lock().unwrap().0 = 40;
+        assert_eq!(prov.call("GET", &t.p("/batches/1/avail"), b"").unwrap().text().unwrap(), avail);
+        t.mock.0.lock().unwrap().0 = 10;
+        let ba = AuthFile::decode(&prov.call("GET", &t.p("/batches/1/auth"), b"").unwrap().text().unwrap()).unwrap();
+        assert_eq!((ba.kind.as_str(), ba.batch().unwrap().seq), ("batch", 1));
+
+        assert_eq!(cust.call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), res);
+        assert_eq!(arb.call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), res);
+
+        let full = sign(&t.chain, &kp(1), t.e.order_id, AuthRequest::Receipt { seq: 1, cumulative: amt(Q) }).unwrap();
+        assert_eq!(cust.call("POST", &t.p("/receipt"), full.encode().as_bytes()).unwrap().status, 400);
+        let rf = sign(&t.chain, &kp(1), t.e.order_id, AuthRequest::Receipt { seq: 1, cumulative: amt(M) }).unwrap();
+        let r = cust.call("POST", &t.p("/receipt"), rf.encode().as_bytes()).unwrap().json().unwrap();
+        assert_eq!((r["seq"].as_u64(), r["cumulative"].as_u64()), (Some(1), Some(M)));
+        assert_eq!(prov.call("GET", &t.p("/batches/1/receipt"), b"").unwrap().text().unwrap(), rf.encode());
+        t.mock.0.lock().unwrap().0 = 99;
+        assert_eq!(prov.call("GET", &t.p("/batches/1/avail"), b"").unwrap().status, 403);
+
+        let v = arb.call("GET", &t.p(""), b"").unwrap().json().unwrap();
+        assert_eq!((v["receipted"].as_u64(), v["open_batch"].is_null()), (Some(M), true));
+        let l = cust.call("GET", "/v1/customer/orders", b"").unwrap().json().unwrap();
+        assert_eq!((l["orders"][0]["order"].as_str(), l["orders"][0]["receipted"].as_u64(), l["next"].is_null()), (Some(t.e.order_id.to_string().as_str()), Some(M), true));
+        assert_eq!(prov.call("GET", "/v1/provider/orders?limit=1", b"").unwrap().json().unwrap()["next"], t.e.order_id.to_string());
+        let after = format!("/v1/provider/orders?after={}", t.e.order_id);
+        assert_eq!(prov.call("GET", &after, b"").unwrap().json().unwrap()["orders"], json!([]));
+        assert_eq!(cust.call("GET", "/v1/provider/orders", b"").unwrap().json().unwrap()["orders"], json!([]));
+        assert_eq!(cust.call("GET", "/v1/customer/orders?limit=0", b"").unwrap().status, 400);
+        let kinds: Vec<&str> = v["batches"][0]["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["BatchAccepted", "InputFetched", "ResultAvailable", "ResultFetched", "ReceiptAccepted"]);
+        assert_eq!(v["batches"][0]["result_commitment"], rc.to_string());
+    }
+
+    #[test]
+    fn disputes_and_ruling_relay() {
+        use bombyx_tx::Pending;
+        let t = setup("ruling", Limits::default());
+        let (cust, prov, arb) = (t.client(1), t.client(2), t.client(5));
+        cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().ok().unwrap();
+        prov.call("PUT", &t.p("/batches/1/result"), &result()).unwrap().ok().unwrap();
+        let ruling = |fp: bool, pen: u64| {
+            let f = sign(&t.chain, &kp(5), t.e.order_id, AuthRequest::Ruling { seq: 1, for_provider: fp, penalty: amt(pen) }).unwrap();
+            f.encode().into_bytes()
+        };
+        assert_eq!(arb.call("GET", "/v1/arbitrator/disputes", b"").unwrap().json().unwrap()["disputes"], json!([]));
+        assert_eq!(arb.call("POST", &t.p("/batches/1/ruling"), &ruling(true, 0)).unwrap().status, 409);
+        let pend = Pending {
+            seq: 1,
+            cumulative: amt(Q),
+            price: amt(Q),
+            input_commitment: Hash48::ZERO,
+            result_commitment: Hash48::ZERO,
+            review_deadline: 30,
+            arb_deadline: Some(60),
+        };
+        t.mock.0.lock().unwrap().1 = Some(EscrowLock { pending: Some(pend), ..t.e });
+        let d = arb.call("GET", "/v1/arbitrator/disputes", b"").unwrap().json().unwrap();
+        assert_eq!(d["disputes"], json!([{ "order": t.e.order_id.to_string(), "seq": 1, "cumulative": Q, "price": Q, "arb_deadline": 60, "ruled": false }]));
+        assert_eq!(cust.call("GET", "/v1/arbitrator/disputes", b"").unwrap().json().unwrap()["disputes"], json!([]));
+        let rb = ruling(false, 50);
+        assert_eq!(cust.call("POST", &t.p("/batches/1/ruling"), &rb).unwrap().status, 403);
+        assert_eq!(prov.call("GET", &t.p("/batches/1/ruling"), b"").unwrap().status, 404);
+        assert_eq!(arb.call("POST", &t.p("/batches/1/ruling"), &rb).unwrap().json().unwrap()["seq"], 1);
+        assert_eq!(arb.call("POST", &t.p("/batches/1/ruling"), &rb).unwrap().status, 200);
+        assert_eq!(arb.call("POST", &t.p("/batches/1/ruling"), &ruling(true, 0)).unwrap().status, 400);
+        assert_eq!(prov.call("GET", &t.p("/batches/1/ruling"), b"").unwrap().text().unwrap().as_bytes(), rb);
+        assert_eq!(arb.call("GET", "/v1/arbitrator/disputes", b"").unwrap().json().unwrap()["disputes"][0]["ruled"], true);
+        let v = cust.call("GET", &t.p(""), b"").unwrap().json().unwrap();
+        assert_eq!(v["batches"][0]["events"].as_array().unwrap().last().unwrap()["kind"], "RulingAccepted");
+        t.mock.0.lock().unwrap().0 = 59;
+        assert_eq!(arb.call("POST", &t.p("/batches/1/ruling"), &ruling(false, 10)).unwrap().status, 409);
+    }
+
+    #[test]
+    fn proposal_relay() {
+        use bombyx_tx::{BondLock, OutPoint, Transaction, TxIn, TxOut, placeholder_witness};
+        use bombyx_wallet::open::Draft;
+        let t = setup("proposal", Limits::default());
+        let (cust, prov, outsider) = (t.client(1), t.client(2), t.client(9));
+        let (ca, pa) = (t.e.terms.customer, t.e.terms.provider);
+        let coin = |b: u8, v: u64, a: Address| (OutPoint { txid: Hash48([b; 48]), index: 0 }, TxOut::pay(amt(v), a));
+        let (c1, p1) = (coin(0x71, 5_000, ca), coin(0x72, 900, pa));
+        COINS.lock().unwrap().extend([c1.clone(), p1.clone()]);
+        let draft = |terms: OrderTerms, first: &(OutPoint, TxOut)| {
+            let order_id = bombyx_tx::order::order_id(&terms, &first.0);
+            let e = EscrowLock { order_id, terms, ..t.e };
+            let outputs = vec![TxOut { value: terms.budget, lock: Lock::escrow(e) }, TxOut::pay(amt(4_000), terms.customer)];
+            let inputs = vec![TxIn { prev: first.0, witness: placeholder_witness(&kp(1)).unwrap() }];
+            Draft { tx: Transaction::Transfer { inputs, outputs }, spent: vec![first.1.clone()] }
+        };
+        let d = draft(t.e.terms, &c1);
+        let oid = d.order_id().unwrap();
+        let body = d.encode();
+        assert_eq!(prov.call("POST", "/v1/proposals", body.as_bytes()).unwrap().status, 400);
+        let ghost = draft(t.e.terms, &coin(0x73, 5_000, ca));
+        assert_eq!(cust.call("POST", "/v1/proposals", ghost.encode().as_bytes()).unwrap().status, 400);
+        let other_gw = draft(OrderTerms { gateway: addr(&kp(9)), ..t.e.terms }, &c1);
+        assert_eq!(cust.call("POST", "/v1/proposals", other_gw.encode().as_bytes()).unwrap().status, 400);
+        assert_eq!(cust.call("POST", "/v1/proposals", b"not a draft").unwrap().status, 400);
+        let r = cust.call("POST", "/v1/proposals", body.as_bytes()).unwrap().json().unwrap();
+        assert_eq!(r["order"], oid.to_string());
+
+        let inbox = prov.call("GET", "/v1/provider/proposals", b"").unwrap().json().unwrap();
+        assert_eq!((inbox[0]["order"].as_str(), inbox[0]["budget"].as_u64(), inbox[0]["bond_required"].as_u64()), (Some(oid.to_string().as_str()), Some(1_000), Some(200)));
+        assert_eq!(outsider.call("GET", "/v1/provider/proposals", b"").unwrap().json().unwrap(), json!([]));
+        let path = format!("/v1/proposals/{oid}");
+        assert_eq!(outsider.call("GET", &path, b"").unwrap().status, 403);
+        let v = prov.call("GET", &path, b"").unwrap().json().unwrap();
+        assert_eq!((v["draft"].as_str(), v["accepted"].is_null()), (Some(body.as_str()), true));
+
+        let mut a = Draft::decode(&body).unwrap();
+        a.outputs_mut().insert(1, TxOut { value: amt(200), lock: Lock::Bond(BondLock { provider: pa, order: Some(oid) }) });
+        if let Transaction::Transfer { inputs, .. } = &mut a.tx {
+            inputs.push(TxIn { prev: p1.0, witness: placeholder_witness(&kp(2)).unwrap() });
+        }
+        a.spent.push(p1.1.clone());
+        assert_eq!(prov.call("PUT", &path, body.as_bytes()).unwrap().status, 400);
+        assert_eq!(cust.call("PUT", &path, a.encode().as_bytes()).unwrap().status, 403);
+        assert_eq!(prov.call("PUT", &path, a.encode().as_bytes()).unwrap().json().unwrap()["order"], oid.to_string());
+        assert_eq!(prov.call("GET", "/v1/provider/proposals", b"").unwrap().json().unwrap(), json!([]));
+        assert_eq!(cust.call("GET", &path, b"").unwrap().json().unwrap()["accepted"], a.encode());
+        assert_eq!(outsider.call("DELETE", &path, b"").unwrap().status, 403);
+        assert_eq!(cust.call("DELETE", &path, b"").unwrap().status, 200);
+        assert_eq!(cust.call("GET", &path, b"").unwrap().status, 404);
+    }
+
+    #[test]
+    fn authentication_and_roles() {
+        let t = setup("auth", Limits::default());
+        let (cust, prov, outsider) = (t.client(1), t.client(2), t.client(9));
+        let status = |r: crate::client::Response| r.status;
+        let res_v = result();
+        let res = res_v.as_slice();
+        let up = t.batch_body(1, Q, Q);
+        assert_eq!(status(prov.call("POST", &t.p("/batches"), &up).unwrap()), 403);
+        t.mock.0.lock().unwrap().2 = true;
+        assert_eq!(status(cust.call("POST", &t.p("/batches"), &up).unwrap()), 409);
+        t.mock.0.lock().unwrap().2 = false;
+        let other = format!("/v1/orders/{}/batches", Hash48([0x11; 48]));
+        assert_eq!(status(cust.call("POST", &other, &up).unwrap()), 404);
+        assert_eq!(status(cust.call("POST", &t.p("/batches"), &up).unwrap()), 200);
+
+        assert_eq!(status(cust.call("PUT", &t.p("/batches/1/result"), res).unwrap()), 403);
+        assert_eq!(status(cust.call("GET", &t.p("/batches/1/input"), b"").unwrap()), 403);
+        assert_eq!(status(outsider.call("GET", &t.p(""), b"").unwrap()), 403);
+        assert_eq!(status(cust.call("GET", &t.p("/batches/1/result"), b"").unwrap()), 400);
+        prov.call("PUT", &t.p("/batches/1/result"), res).unwrap().ok().unwrap();
+        assert_eq!(status(prov.call("GET", &t.p("/batches/1/result"), b"").unwrap()), 403);
+        let r2 = format!("{}\n{}\n", ok_line("1", "X"), ok_line("2", "B"));
+        assert_eq!(status(prov.call("PUT", &t.p("/batches/1/result"), r2.as_bytes()).unwrap()), 400);
+        assert_eq!(status(prov.call("GET", &t.p("/batches/7/input"), b"").unwrap()), 404);
+
+        let path = t.p("");
+        assert_eq!(http(t.addr, "GET", &path, &[], b"").unwrap().status, 401);
+        let signed = |gw: Address, time: u64, body: &[u8]| {
+            let r = Request { method: "GET", path: &path, body, time, nonce: 42 };
+            let a = sign_request(&t.chain, &gw, &kp(1), &r).unwrap();
+            vec![(HDR_TIME, time.to_string()), (HDR_NONCE, "42".to_string()), (HDR_AUTH, hex::encode(a.to_bytes()))]
+        };
+        let n = now();
+        assert_eq!(http(t.addr, "GET", &path, &signed(t.gw, n, b"x"), b"y").unwrap().status, 401);
+        assert_eq!(http(t.addr, "GET", &path, &signed(Address(Hash32([7; 32])), n, b""), b"").unwrap().status, 401);
+        assert_eq!(http(t.addr, "GET", &path, &signed(t.gw, n - 3 * MAX_CLOCK_SKEW_SECS, b""), b"").unwrap().status, 401);
+        let h = signed(t.gw, n, b"");
+        assert_eq!(http(t.addr, "GET", &path, &h, b"").unwrap().status, 200);
+        let replay = http(t.addr, "GET", &path, &h, b"").unwrap();
+        assert_eq!(replay.status, 401);
+        assert!(String::from_utf8_lossy(&replay.body).contains("replayed"));
+        let mut h2 = h.clone();
+        h2[1].1 = "43".into();
+        assert_eq!(http(t.addr, "GET", &path, &h2, b"").unwrap().status, 401);
+        for _ in 0..3 {
+            assert_eq!(cust.call("GET", &path, b"").unwrap().status, 200);
+        }
+        assert_eq!(http(t.addr, "GET", &t.p("/batches/1/avail"), &signed(t.gw, n + 1, b""), b"").unwrap().status, 401);
+    }
+
+    #[test]
+    fn body_limit_enforced_before_parsing() {
+        let small = Limits { max_input_bytes: 1024, max_result_bytes: 1024, max_lines: 16, max_line_bytes: 256 };
+        let t = setup("limit", small);
+        let cust = t.client(1);
+        let big = vec![b'a'; 1024 * 6 + (256 << 10) + 1];
+        assert_eq!(cust.call("POST", &t.p("/batches"), &big).unwrap().status, 413);
+    }
+
+    #[test]
+    fn provider_status_proxy() {
+        use crate::status;
+        let t = setup("status", Limits::default());
+        let dir = t.dir.join("status");
+        let tok = status::load_or_create_token(&dir).unwrap();
+        assert_eq!(status::load_or_create_token(&dir).unwrap(), tok);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(status::token_path(&dir)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let bad = t.dir.join("status-bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(status::token_path(&bad), "bxs-zz\n").unwrap();
+        assert!(status::load_or_create_token(&bad).is_err());
+
+        let proxy = |gateway: std::net::SocketAddr| {
+            let mut c = crate::cli::conn(gateway, std::path::Path::new("unused"), &dir);
+            c.network = "devnet".into();
+            c.unlocked = Some(Arc::new(|| kp(2)));
+            let app = status::router(c, tok.clone()).unwrap();
+            let l = t._rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            let a = l.local_addr().unwrap();
+            t._rt.spawn(async move { axum::serve(l, app).await });
+            crate::client::Endpoint::Plain(a)
+        };
+        let p = proxy(t.addr);
+        let bearer = |v: &str| [("authorization", format!("Bearer {v}"))];
+        let get = |path: &str| http(p, "GET", path, &bearer(&tok), b"").unwrap();
+
+        assert_eq!(http(p, "GET", "/v1/provider/stats", &[], b"").unwrap().status, 401);
+        let wrong = format!("{}0", &tok[..tok.len() - 1]);
+        assert_eq!(http(p, "GET", "/v1/provider/stats", &bearer(&wrong), b"").unwrap().status, 401);
+        assert_eq!(http(p, "GET", "/v1/providers", &bearer(&tok[..10]), b"").unwrap().status, 401);
+
+        let id = get("/v1/identity").json().unwrap();
+        assert_eq!(id["provider"], addr(&kp(2)).0.to_string());
+        assert_eq!(id["network"], "devnet");
+
+        let prov = t.client(2);
+        prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2,"idle":1}"#).unwrap().json().unwrap();
+        t.client(1).call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+        let direct = prov.call("GET", "/v1/provider/stats", b"").unwrap().ok().unwrap();
+        let via = get("/v1/provider/stats");
+        assert_eq!((via.status, &via.body), (200, &direct));
+        assert_eq!(serde_json::from_slice::<Value>(&direct).unwrap()["executing"], Q);
+        let list = get("/v1/providers");
+        assert_eq!((list.status, list.body), (200, http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().ok().unwrap()));
+
+        assert_eq!(http(p, "POST", "/v1/provider/heartbeat", &bearer(&tok), br#"{"workers":1,"idle":1}"#).unwrap().status, 404);
+        assert_eq!(http(p, "POST", "/v1/providers", &bearer(&tok), b"").unwrap().status, 405);
+        assert_eq!(get("/v1/provider/batches").status, 404);
+
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = sink.local_addr().unwrap();
+        std::thread::spawn(move || sink.incoming().for_each(drop));
+        let q = proxy(dead);
+        let r = http(q, "GET", "/v1/provider/stats", &bearer(&tok), b"").unwrap();
+        assert_eq!(r.status, 502);
+        assert_eq!(http(q, "GET", "/v1/providers", &bearer(&tok), b"").unwrap().status, 502);
+    }
+}

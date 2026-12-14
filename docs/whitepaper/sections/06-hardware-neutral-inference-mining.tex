@@ -1,0 +1,148 @@
+\section{Hardware-Neutral Inference Mining}\label{sec:mining}
+\epigraph{The silkworm spins until its last thread.}
+
+\Cref{sec:pouw} specifies what a block must prove. This section specifies how
+a miner meets that requirement while serving a real inference request, and
+why no device type appears in the consensus rules.
+
+\subsection{Integer inference}\label{sec:mining-int}
+
+The useful product is only defined for integer operands, so the served model
+runs its linear layers in int7. Activations are quantized per token and weights
+per output channel, both symmetrically:
+\[
+s = \max_i |x_i| / 63,\qquad q_i = \mathrm{clamp}_{[-63,63]}\bigl(\mathrm{round\_half\_even}(x_i/s)\bigr),
+\]
+and the int32 product is rescaled by the two scales. The quantizer belongs to
+the miner, not to consensus: a different quantizer changes the quality of the
+answer, never the validity of a certificate. With $|a+e|\le128$ and
+$k\le 2^{16}$, int32 accumulation cannot overflow. Upstream Pearl reserves int7
+($|v|\le 63$) rather than int8 for the same reason: it leaves room for the
+added noise. Quality is therefore evaluated for int7, not for int8 or the
+original precision (\cref{sec:limits}).
+
+\subsection{Linear layers as mining work}\label{sec:mining-layers}
+
+Every Transformer projection ($q,k,v,o$, gate, up, down) is a GEMM
+$\mC=\mA\mB$ whose $\mA$ holds the activations of the $m$ tokens in the current
+forward pass and whose $\mB^\top$ is the layer's weight matrix in its native
+$(\mathit{out}\times\mathit{in})$ layout. A GEMM is \emph{minable} when
+\[
+k \equiv 0 \pmod{64},\qquad 1024\le k\le 2^{16},\qquad m\ge 74,\qquad n\ge 74,
+\]
+and the miner then runs the procedure of \cref{sec:pouw} with $r=64$ for
+$k<2048$ and $r=128$ otherwise. A GEMM that is not minable runs as a plain
+int7 GEMM. By \cref{eq:denoise} the output is identical in both cases, so
+whether a layer was mined is invisible to the customer.
+
+On a win the worker keeps the un-noised operands, hands a plain witness to a
+background prover and continues the forward pass without waiting. When the
+chain tip changes, the next GEMM uses the new header. A win on the old header
+is still submitted, and chain selection decides whether it becomes the tip or
+a side branch.
+
+\paragraph{Commitment cost.} The Merkle key contains the header, so the
+weights must be re-hashed for every GEMM and the hash cannot be reused across
+templates. Amortizing the weight commitment would require a different
+commitment structure. That would be a protocol change, and its cost is
+counted in measurements instead.
+
+\subsection{Coverage}\label{sec:mining-coverage}
+
+Prefill computes all $m$ input tokens at once and is minable whenever the
+prompt has at least 74 tokens. Single-request decode has $m=1$ and is not
+minable. Workloads with long inputs and short outputs therefore have high
+coverage, and this is the reason the first service is a set of tool tasks
+(\cref{sec:service}) rather than chat.
+
+\paragraph{Model shapes.} The rank-64 rule extends full coverage to models with
+hidden size 1024--1536 (\cref{tab:minable}). Under the earlier rank floor of
+128 they could mine only about 30\% of their linear-layer compute. Models with
+hidden size below 1024 remain limited by the circuit's $k\ge1024$.
+
+\begin{table}[t]
+\centering
+\caption{Share of linear-layer multiply-accumulates that are minable, from
+published model configurations (per token, excluding \texttt{lm\_head}).}
+\label{tab:minable}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Model & Hidden size & $r_{\min}=128$ & $r_{\min}=64$ \\
+\midrule
+Qwen3-0.6B & 1024 & 33.3\% & 100\% \\
+Qwen2.5-1.5B & 1536 & 29.4\% & 100\% \\
+Gemma-3-1B & 1152 & 29.7\% & 100\% \\
+Qwen3-1.7B (baseline) & 2048 & 100\% & 100\% \\
+Llama-3.2-1B & 2048 & 100\% & 100\% \\
+Qwen2.5-0.5B & 896 & 29.2\% & 29.2\% \\
+SmolLM2-360M & 960 & 25.0\% & 25.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Tool tasks.} We generated 100 tasks, 25 in each of the four
+categories, from the node's RPC and explorer schemas and from source files and
+diffs at a pinned commit. We ran them through Qwen3-1.7B and counted FLOPs
+analytically. The median input-to-output token ratio is 9.1 (2.1 for
+extraction, 6--11 for the other categories). Of all FLOPs, 75.9\% are minable,
+and 85.9\% of prefill FLOPs are. Most of the remainder is prefill attention
+(12.5\%), which fused attention kernels compute outside any GEMM. If a provider
+decodes at least 74 requests together, decode projections become minable too
+and coverage rises to 83.9\%. \Cref{fig:coverage} shows the split by category.
+These are FLOP shares. On the measurement machine, wall-clock time is
+dominated by memory-bound decode, so prefill is only about 15\% of the
+time.
+
+\input{figures/fig-coverage}
+
+\subsection{Device neutrality}\label{sec:mining-neutral}
+
+\paragraph{Consensus sees only the certificate.} The certificate proves an
+int7$\times$int7$\to$int32 statement over committed integers. It encodes no
+device model, floating-point semantics, driver or framework version. This is
+the main design difference from Pearl's FP8 line, which reproduces the
+accumulation order of specific H100 and B200 tensor-core instructions inside
+the circuit. Under that design, each new device class needs a new circuit and
+verifier cache.
+
+\paragraph{The reference is the CPU.} Exactly one function must be reproduced
+bit for bit on every device: the noised tile transcript, that is, the noised
+GEMM and the XOR fold. The CPU implementation defines it, and golden vectors
+produced by an independent standard-library Python implementation pin it. A
+device kernel either matches the vectors or produces certificates that nodes
+reject. A wrong kernel therefore harms only its own miner. The list of
+supported (device, backend, kernel version) combinations is a release artifact
+of the mining software, not a consensus parameter, and adding a device never
+forks the chain.
+
+\paragraph{A non-CUDA probe.} To test the claim on hardware that is not
+NVIDIA, we wrote a Metal kernel for Apple M4 Max. It was bit-identical to the
+CPU reference in 856 of 856 comparisons. A variant using fp16 simdgroup matrices ran about
+$2.7\times$ faster than a pure integer-ALU variant. It is exact because noised
+entries are integers with $|x|\le128$ (exact in fp16), and each $r$-segment's
+partial sums stay below $128^2\cdot128 = 2^{21} < 2^{24}$, so fp32
+accumulation within a segment is exact in any order. Segments are then added
+in int32. Adding the transcript cost about 10\% over an fp16 GEMM of the same implementation level. The baseline kernel is
+unoptimized (about 4.5~TOPS), so the ratio holds only between implementations
+of the same level, and CUDA and mobile kernels are not yet measured
+(\cref{sec:limits}).
+
+\paragraph{Target devices.} The intended range covers data-centre and consumer
+GPUs (CUDA int8 tensor cores), Apple Silicon (Metal) and flagship phones (Metal
+or Vulkan compute). NPUs are excluded for now because most of them do not
+expose the custom kernels the commitment, noise and lottery require. None of
+this is promised to be profitable on any device. Device neutrality applies
+to consensus only. Outside the mined linear layers the remaining operators
+are floating point, so outputs served on different devices need not be
+bit-identical, and fixed seeds do not make heterogeneous serving
+reproducible~\cite{S8}.
+
+\subsection{Separating search from proving}\label{sec:mining-prover}
+
+Search runs on the accelerator and proving runs on the CPU, only after a win.
+The prover needs only the 392-byte template header and holds no keys, because
+the reward recipient is already fixed by the coinbase inside
+$\mathit{tx\_root}$ and the vote key by the header. Proving can therefore be outsourced to a separate process,
+a separate machine or the pool (\cref{sec:pouw-pool}). Outsourcing affects
+latency, never who is paid. A phone that cannot prove within the latency
+budget can submit plaintext-witness shares and leave proving to its pool.

@@ -1,0 +1,21 @@
+[package]
+name = "bombyx-contract-tests"
+description = "Example contract tests: build the wasm in chain/contracts and run it in the Sandbox, with the same execution code as a node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-vm = { path = "../bombyx-vm" }
+bombyx-chain = { path = "../bombyx-chain" }
+bombyx-contract-test = { path = "../bombyx-contract-test" }
+
+[dev-dependencies]
+bombyx-wallet = { path = "../bombyx-wallet" }
+
+[lints]
+workspace = true

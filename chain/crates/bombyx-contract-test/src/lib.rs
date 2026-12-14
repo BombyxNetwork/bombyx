@@ -1,0 +1,203 @@
+//! Contract test framework. Add it to a contract project's `dev-dependencies` and run `cargo test` on the host:
+//!
+//! ```ignore
+//! use bombyx_contract_test::*;
+//!
+//! #[test]
+//! fn counter() {
+//!     let mut sb = Sandbox::new();
+//!     let program = sb.deploy(&wasm!()).unwrap();
+//!     let rep = sb.call(&call(program, vec![w(id)], Ix::op(0).id(&owner.0).0, None), &[owner]);
+//!     assert!(rep.ok(), "{:?}", rep.failure);
+//! }
+//! ```
+//!
+//! [`Sandbox`] runs **the same** deploy/call code as the node (`bombyx-chain`), so account state changes are bit-for-bit identical; only the
+//! transaction envelope differs (no UTXOs, fees or signature verification; signers are supplied directly by the test).
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+pub use bombyx_chain::sandbox::{Report, Sandbox};
+pub use bombyx_crypto::{Address, Keypair, SpendPolicy};
+pub use bombyx_primitives::{Amount, Hash32};
+pub use bombyx_tx::{AccountMeta, CallBody, Deposit};
+pub use bombyx_vm::{Account, Env, Failure, min_balance};
+
+use bombyx_vm::{encode_seeds, pda};
+
+/// Builds a contract project's wasm (`cargo build --release --target wasm32v1-none`) and reads the artifact
+/// `target/wasm32v1-none/release/<package name with - replaced by _>.wasm`. Each (directory, package) is built at most once per process.
+///
+/// Passes an explicit `--target-dir <dir>/target`, so the artifact location stays fixed and stale artifacts are never read even when
+/// the contract lives in another workspace or `build.target-dir` / `CARGO_TARGET_DIR` is set; this matches `bombyxd contract build`.
+/// Also clears `RUSTFLAGS` and `CARGO_BUILD_TARGET` inherited from the outer `cargo test`.
+pub fn build_wasm(dir: impl AsRef<Path>, package: &str) -> Vec<u8> {
+    type Cache = HashMap<(PathBuf, String), Vec<u8>>;
+    static BUILT: Mutex<Option<Cache>> = Mutex::new(None);
+    let dir = dir.as_ref().to_path_buf();
+    let mut cache = BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(HashMap::new);
+    let key = (dir.clone(), package.to_string());
+    if let Some(code) = cache.get(&key) {
+        return code.clone();
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32v1-none", "--target-dir"])
+        .arg(dir.join("target"))
+        .current_dir(&dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .output()
+        .expect("run cargo");
+    assert!(
+        out.status.success(),
+        "building {} for wasm32v1-none failed (target installed? `rustup target add wasm32v1-none`):\n{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = dir.join("target/wasm32v1-none/release").join(format!("{}.wasm", package.replace('-', "_")));
+    let code = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    cache.insert(key, code.clone());
+    code
+}
+
+/// The wasm of the current contract project (the package of the call site): `build_wasm(CARGO_MANIFEST_DIR, CARGO_PKG_NAME)`.
+#[macro_export]
+macro_rules! wasm {
+    () => {
+        $crate::build_wasm(env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_NAME"))
+    };
+}
+
+/// A test keypair derived deterministically from a seed byte.
+pub fn keypair(i: u8) -> Keypair {
+    Keypair::from_seed(&[i; 32])
+}
+
+pub fn addr(k: &Keypair) -> Address {
+    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+}
+
+/// A test address (when no keypair is needed). Its 32 bytes are the signer ID seen by the contract.
+pub fn user(i: u8) -> Address {
+    addr(&keypair(i))
+}
+
+/// The PDA of `program` under the given seeds.
+pub fn pda_of(program: &Hash32, seeds: &[&[u8]]) -> Hash32 {
+    pda(program, &encode_seeds(seeds).unwrap()).unwrap()
+}
+
+/// A writable account.
+pub fn w(id: Hash32) -> AccountMeta {
+    AccountMeta { id, writable: true }
+}
+
+/// A read-only account.
+pub fn r(id: Hash32) -> AccountMeta {
+    AccountMeta { id, writable: false }
+}
+
+/// A call body; `deposit = Some((account index, atoms))`. Fuel limit 10 million, price 1.
+pub fn call(program: Hash32, accounts: Vec<AccountMeta>, data: Vec<u8>, deposit: Option<(u8, u64)>) -> CallBody {
+    CallBody {
+        program,
+        accounts,
+        data,
+        deposit: deposit.map(|(account, a)| Deposit { account, amount: Amount::from_atoms(a).unwrap() }),
+        fuel_limit: 10_000_000,
+        fuel_price: 1,
+    }
+}
+
+/// Instruction encoder (little-endian integers; the counterpart of the SDK's `Reader`).
+#[derive(Default)]
+pub struct Ix(pub Vec<u8>);
+
+impl Ix {
+    pub fn op(op: u8) -> Self {
+        Self(vec![op])
+    }
+    pub fn u8(mut self, v: u8) -> Self {
+        self.0.push(v);
+        self
+    }
+    pub fn u16(mut self, v: u16) -> Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn u32(mut self, v: u32) -> Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn u64(mut self, v: u64) -> Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn bool(mut self, v: bool) -> Self {
+        self.0.push(u8::from(v));
+        self
+    }
+    pub fn id(mut self, v: &Hash32) -> Self {
+        self.0.extend_from_slice(v.as_bytes());
+        self
+    }
+    /// Appends raw bytes (fixed-size `array(N)`).
+    pub fn raw(mut self, b: &[u8]) -> Self {
+        self.0.extend_from_slice(b);
+        self
+    }
+    /// `u8 length ‖ bytes` (IDL `bytes(N)`).
+    pub fn short(mut self, b: &[u8]) -> Self {
+        self.0.push(u8::try_from(b.len()).unwrap());
+        self.0.extend_from_slice(b);
+        self
+    }
+}
+
+/// The data parts of event logs `EVT ‖ topic:8 ‖ data` whose topic equals `name` (zero-padded to 8 bytes).
+pub fn events<'a>(rep: &'a Report, name: &str) -> Vec<&'a [u8]> {
+    let mut topic = [0u8; 8];
+    if name.len() > topic.len() {
+        return vec![];
+    }
+    topic[..name.len()].copy_from_slice(name.as_bytes());
+    rep.logs.iter().filter_map(|l| l.data.strip_prefix(b"EVT".as_slice())?.strip_prefix(topic.as_slice())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn airdrop_creates_then_adds_and_events_filter() {
+        let mut sb = Sandbox::new();
+        let id = Hash32([7; 32]);
+        sb.airdrop(id, 5);
+        sb.airdrop(id, 6);
+        assert_eq!(sb.account(&id), Some(&Account::unowned(11)));
+
+        let mut log = b"EVTmint\0\0\0\0".to_vec();
+        log.push(9);
+        let logs = [log, b"EVTburn\0\0\0\0x".to_vec(), b"plain".to_vec()].map(|data| bombyx_vm::Log { program: id, data }).to_vec();
+        let rep = Report { failure: None, fuel_used: 0, logs, return_data: vec![], appended: vec![] };
+        assert_eq!(events(&rep, "mint"), vec![[9u8].as_slice()]);
+        assert!(events(&rep, "transfer").is_empty());
+    }
+
+    #[test]
+    fn ix_encoding() {
+        let h = Hash32([1; 32]);
+        let v = Ix::op(3).u8(1).u16(2).u32(3).u64(4).bool(true).id(&h).raw(&[9, 9]).short(b"ab").0;
+        let mut want = vec![3, 1, 2, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1];
+        want.extend_from_slice(&[1; 32]);
+        want.extend_from_slice(&[9, 9, 2, b'a', b'b']);
+        assert_eq!(v, want);
+    }
+}

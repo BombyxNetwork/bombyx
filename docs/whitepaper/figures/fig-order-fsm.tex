@@ -1,0 +1,53 @@
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,align=center,text width=31mm,
+              minimum height=10mm,font=\small},
+  term/.style={box,fill=black!6},
+  flow/.style={-{Stealth},semithick},
+  back/.style={-{Stealth},semithick,dashed},
+  edge/.style={font=\scriptsize,align=center,inner sep=1.5pt}
+]
+  % row 0
+  \node[box] (open)       at (0,0)    {Open: escrow +\\bound bond};
+  \node[box] (batches)    at (5,0)    {Off-chain batches,\\cumulative receipts};
+  \node[box] (checkpoint) at (10,0)   {Checkpoint\\(optional, on chain)};
+  % row 1
+  \node[box] (coop)       at (0,-2.2) {Cooperative close};
+  \node[box] (uni)        at (5,-2.2) {Unilateral close,\\challenge period};
+  \node[box] (claim)      at (10,-2.2){Delivery claim\\(signature refused)};
+  % row 2
+  \node[term] (closed)    at (2.5,-4.0) {Closed: settled,\\bond released};
+  \node[box] (review)     at (10,-4.7){Review window};
+  % row 3
+  \node[term] (resolved)  at (3.8,-6.8) {Batch resolved;\\order continues};
+  \node[box] (dispute)    at (10,-6.8){Dispute\\(deposit locked)};
+
+  \draw[flow] (open) -- (batches);
+  \draw[flow] (batches.8) -- (checkpoint.172);
+  \draw[back] (checkpoint.188) -- (batches.352);
+
+  \coordinate (fork) at (5,-1.1);
+  \draw[semithick] (batches.south) -- (fork);
+  \draw[flow] (fork) -| (coop.north);
+  \draw[flow] (fork) -- (uni.north);
+  \draw[flow] (fork) -| (claim.north);
+
+  \draw[flow] (coop.south) |- (closed.west);
+  \draw[flow] (uni.south) |- (closed.east)
+    node[edge,pos=.25,right] {settle at highest\\valid receipt};
+
+  \draw[flow] (claim) -- (review);
+  \draw[flow] (review) -- node[edge,right] {disputed} (dispute);
+  \draw[flow] (review.west) -| ([xshift=9mm]resolved.north)
+    node[edge,pos=.25,above] {no dispute: pay};
+  \draw[flow] (dispute) -- (resolved)
+    node[edge,midway,below=2pt,text width=20mm] {ruling, or refund\\on timeout};
+\end{tikzpicture}
+\caption{Order settlement paths. The normal path is open, off-chain batches,
+cooperative close: two on-chain transactions. Checkpoints (dashed return)
+settle signed receipts while the order stays open. In a unilateral close the
+counterparty may submit a higher-sequence receipt during the challenge period.
+A refused signature resolves one pending batch without closing the order.}
+\label{fig:order-fsm}
+\end{figure}

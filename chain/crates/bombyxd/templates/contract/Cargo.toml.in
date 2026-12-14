@@ -1,0 +1,29 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The on-chain output is a cdylib (wasm32v1-none). `cargo test` on the host also builds it, linked with std.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bombyx-contract = { path = "{{sdk}}" }
+
+[dev-dependencies]
+bombyx-contract-test = { path = "{{test}}" }
+
+# Standalone project, not part of an outer workspace.
+[workspace]
+
+# Optimized for size: code length counts toward load fuel and the storage deposit.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,27 @@
+[package]
+name = "bombyx-chain"
+description = "Bombyx UTXO set, contextual block validation, chain selection, and reorgs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-consensus = { path = "../bombyx-consensus" }
+bombyx-orders = { path = "../bombyx-orders" }
+bombyx-vm = { path = "../bombyx-vm" }
+redb = "=5.0.1"
+thiserror.workspace = true
+
+[features]
+testkit = ["bombyx-consensus/dev-work"]
+
+[dev-dependencies]
+bombyx-consensus = { path = "../bombyx-consensus", features = ["dev-work"] }
+wat = "=1.228.0"
+
+[lints]
+workspace = true

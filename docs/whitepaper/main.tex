@@ -1,0 +1,63 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{siunitx}
+\usepackage[style=numeric,backend=bibtex,sorting=none]{biblatex}
+\addbibresource{refs.bib}
+\usepackage{microtype}
+\setlength{\emergencystretch}{1.5em}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\epigraph}[1]{\begin{flushright}\small\textit{#1}\end{flushright}}
+\input{macros}
+
+\title{\textbf{Bombyx}\\[4pt]\large Hardware-Neutral Proof of Useful Work from Integer Inference,\\with Native Post-Quantum Authorization}
+\author{Bombyx Contributors}
+\date{December 2026}
+\hypersetup{pdftitle={Bombyx: Hardware-Neutral Proof of Useful Work from Integer Inference},pdfauthor={Bombyx Contributors}}
+
+\begin{document}
+\maketitle
+\begin{center}\small\textit{From the cocoon, wings.}\end{center}
+\input{sections/00-abstract}
+\input{sections/01-introduction}
+\input{sections/02-background-and-related-work}
+\input{sections/03-system-model}
+\input{sections/04-post-quantum-foundations}
+\input{sections/05-proof-of-useful-work}
+\input{sections/06-hardware-neutral-inference-mining}
+\input{sections/07-service-layer}
+\input{sections/07b-ledger}
+\input{sections/07c-finality}
+\input{sections/08-security-analysis}
+\input{sections/09-implementation-and-evaluation}
+\input{sections/10-limitations-and-open-problems}
+\input{sections/11-conclusion}
+
+\printbibliography
+
+\appendix
+\input{sections/appendix-a}
+\input{sections/appendix-b}
+\input{sections/appendix-c}
+\input{sections/appendix-d}
+\end{document}

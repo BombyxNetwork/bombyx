@@ -1,0 +1,65 @@
+\section{Assumptions and Open Problems}\label{sec:limits}
+
+Items 1--3 are preconditions for a mainnet.
+
+\begin{enumerate}
+  \item \textbf{FRI soundness.} The general conjectures behind the nominal FRI
+        figure have been refuted~\cite{crites2025,diamond2025}. In the Johnson
+        regime the same parameters give about 110 classical bits. The remedy,
+        if a higher proven level is required, is more queries and a larger
+        certificate.
+  \item \textbf{Poseidon under quantum attack.} The Poseidon instance was sized
+        for 128 classical bits against algebraic attacks. Whether quantum
+        algorithms speed up those attacks has not been assessed.
+  \item \textbf{Proving latency.} Warm proving takes about 5.4--7.5~s on eight
+        Apple M4 Max cores, against a target of 6~s, or 5\% of the block
+        interval. x86 servers have not been measured. If the target cannot be
+        met, the block interval will be lengthened rather than accept more
+        orphans.
+  \item \textbf{Noise distribution.} The reduction of~\cite{S3} assumes uniformly
+        random rank-$r$ noise. Ours is structured, and \cref{lem:fullrank}
+        establishes full rank, not uniformity. The security argument rests on
+        the specific attacks analysed in \cref{sec:sec-shortcuts}, not on a
+        reduction.
+  \item \textbf{Usefulness is not proved.} A miner may choose matrices that serve
+        no one, and earns the same credit. The design removes the known cost
+        advantages of doing so, and a paying customer adds income that empty
+        mining forgoes. Whether that suffices is an empirical question, to be
+        answered by publishing the paid share of block-producing computation.
+  \item \textbf{Quantum mining and difficulty.} The effects of Grover search on a
+        matrix-multiplication lottery, and of quantum difficulty manipulation
+        on ASERT, are unanalysed (\cref{sec:sec-quantum}). The mainnet half-life
+        will be chosen by simulation that includes rapid movement of rented
+        hardware.
+  \item \textbf{Answer quality.} In the 100-task sample of
+        \cref{sec:mining-coverage}, the baseline model reached its output limit
+        in 54 tasks and answered ``unknown'' in 10 whose answer was in the
+        input. The effect of int7 quantization on quality has yet to be
+        evaluated.
+  \item \textbf{Device coverage.} Bit-exactness has been shown on CPUs and on
+        Apple GPUs. CUDA and mobile kernels remain to be measured.
+  \item \textbf{Trusted arbitration.} A dispute depends on the arbitrator both
+        parties chose. The protocol bounds that party's power but does not
+        remove the trust.
+  \item \textbf{Finality rule.} The checkpoint rule extends Casper
+        FFG~\cite{casperffg} with a threshold that relaxes with depth, finality
+        by depth, and epochs chained through final blocks. Its safety and
+        liveness rest on the arguments of \cref{sec:fin-safety}, simulation and
+        tests, not on a machine-checked proof. After two hours without
+        finality the tolerated share of offenders falls from one third to about
+        one fifth.
+  \item \textbf{Early committee.} While few parties mine, most seats may belong
+        to a few pools, and fast finality then amounts to trusting them.
+        Finality by depth and the mining chain do not depend on them. Pools
+        hold the seats of their miners until miners can bring their own vote
+        keys.
+  \item \textbf{Long partitions.} The side of a partition whose ledger is
+        abandoned loses the participation votes its honest seats cast during
+        the split. Splits of up to three hours burned no honest seats in
+        simulation; longer splits burn a growing share of the seats that the
+        losing side won in the 13 hours before the split.
+  \item \textbf{Economic security.} Nothing here shows that block rewards buy
+        enough security. Service revenue does not count towards it, because an
+        attacker on a private branch may keep serving customers. Pass~\cite{S10}
+        gives an equilibrium model of this question.
+\end{enumerate}

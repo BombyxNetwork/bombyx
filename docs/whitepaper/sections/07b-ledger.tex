@@ -1,0 +1,100 @@
+\section{Ledger, Contracts and Network}\label{sec:ledger}
+
+\subsection{Two kinds of state}
+
+Payments, escrows and bonds are unspent transaction outputs. Contracts use
+accounts. Value crosses between the two only by an explicit deposit in a
+contract call or a withdrawal made by a contract, and a withdrawal becomes an
+ordinary output. The two forms serve different needs: outputs let independent
+payments and orders proceed without sharing state, while accounts suit programs
+that many users update. Contracts cannot spend escrow or bound-bond outputs, so
+no program can interfere with an order.
+
+\subsection{State commitment}
+
+Every ledger-block header commits to the set of contract accounts after the
+block is executed (\cref{sec:finality}). An account is encoded as $\mathit{owner}_{32}\parallel
+\mathit{balance}_{\mathrm{u64}}\parallel\mathit{flags}_{\mathrm{u8}}\parallel
+\mathit{len}_{\mathrm{u32}}\parallel\mathit{data}$, and the commitment is a sparse
+Merkle tree keyed by the 256-bit account identifier.
+
+\begin{definition}[State root]
+For a set $S$ of accounts and depth $d$, let $S_b$ hold the accounts whose
+identifier has bit $d$ equal to $b$, most significant bit first. Then
+\[
+\mathrm{root}(S,d)=\begin{cases}
+\Hdom{state-empty}{\varepsilon} & S=\emptyset,\\
+\Hdom{state-leaf}{\mathit{id}\parallel\Hdom{state-account}{a}} & S=\{(\mathit{id},a)\},\\
+\Hdom{state-node}{\mathrm{root}(S_0,d{+}1)\parallel\mathrm{root}(S_1,d{+}1)} & \text{otherwise,}
+\end{cases}
+\]
+and $\mathit{state\_root}=\mathrm{root}(S,0)$.
+\end{definition}
+
+A subtree with one account collapses to its leaf, so the expected depth is
+logarithmic in the number of accounts. The leaf contains the whole identifier
+because its position alone does not determine it. The root depends only on the
+set, not on the order of updates, so a reorganization restores it exactly.
+The leader signs the state root together with the block, the committee
+finalizes it by vote, and mining blocks endorse it through their
+$\mathit{anchor}$.
+
+\subsection{Contracts}
+
+Contracts are written in Rust and compiled to WebAssembly. An interpreter
+executes them, and modules that contain floating-point or SIMD instructions are
+rejected at deployment, so every node computes the same result. A program is
+identified by the transaction that deployed it, and its code cannot be changed
+afterwards.
+
+\paragraph{Accounts and authority.} Only the program that owns an account may
+change its data or reduce its balance. A program can also own \emph{derived
+accounts}, whose identifiers are hashes of the program identifier and chosen
+seeds; they have no private key, and only that program can act for them. Calls
+between programs may pass on the caller's permissions but never widen them.
+They nest at most four deep, and a program cannot appear twice on the call
+stack, which rules out re-entrancy. Consensus verifies ML-DSA signatures before
+execution and gives a contract the list of addresses that signed.
+
+\paragraph{Fuel.} Each instruction and host function has a fixed price, and a
+call states its limit and pays for all of it. A call that fails leaves no state
+change except the fee. One call, and any 60 consecutive ledger blocks
+together, may use at most $10^9$ units of fuel, calibrated so that this load
+takes no more than one second on a machine half as fast as the one in
+\cref{sec:eval}. In a three-node test
+under sustained worst-case calls, the slowest block took 225~ms to connect.
+
+\paragraph{Storage deposits.} An account holding $\ell$ bytes of data must keep a
+balance of at least $(400+\ell)\cdot1{,}000$ atomic units, where 400 approximates
+the fixed cost of an account to a node. The deposit is returned when the account
+is closed. State can therefore grow only as fast as holders are willing to lock
+coins, whatever the fee level.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Contract execution limits.}
+\label{tab:vm}
+\begin{tabular}{@{}lr@{\qquad}lr@{}}
+\toprule
+Limit & Value & Limit & Value \\
+\midrule
+Program code & 512 KiB & Accounts per call & 32 \\
+Account data & 64 KiB & Cross-program depth & 4 \\
+Call input & 16 KiB & Logs per call & 256, 16 KiB \\
+Linear memory & 4 MiB & Fuel per 60 blocks & $10^9$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Network transport}
+
+Nodes encrypt every connection. The initiator sends an ephemeral ML-KEM-768
+encapsulation key~\cite{fips203}, the responder returns a ciphertext, and both
+derive ChaCha20-Poly1305 keys from the shared secret and the chain identifier.
+Recorded traffic is thus protected against a later quantum computer, and nodes
+of different networks fail at the first frame. Like BIP324~\cite{bip324}, the
+handshake is unauthenticated: it defeats passive listeners, not an active
+intermediary. Nodes keep at most one automatic outbound connection per network
+group and limit how much of the address book one group can fill, which raises
+the cost of isolating a node.

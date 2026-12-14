@@ -1,0 +1,35 @@
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    mb/.style={draw,rounded corners,minimum width=13mm,minimum height=7mm,font=\small},
+    tb/.style={draw,minimum width=7mm,minimum height=6mm,font=\scriptsize},
+    chain/.style={-{Stealth},semithick},
+    incl/.style={-{Stealth},densely dashed},
+    anch/.style={-{Stealth},dotted,thick}
+  ]
+    \node[mb] (m1) at (0.6,1.9) {$M_{h}$};
+    \node[mb] (m2) at (5.4,1.9) {$M_{h+1}$};
+    \node[mb] (m3) at (10.2,1.9) {$M_{h+2}$};
+    \draw[chain] (m2) -- (m1);
+    \draw[chain] (m3) -- (m2);
+    \foreach \i in {0,...,12} {
+      \node[tb] (t\i) at (\i*0.95,0) {$T$};
+    }
+    \foreach \i [evaluate=\i as \j using int(\i+1)] in {0,...,11} {
+      \draw[chain] (t\j) -- (t\i);
+    }
+    \draw[incl] (m1) -- (t1);
+    \draw[incl] (m2) -- (t6);
+    \draw[incl] (m3) -- (t11);
+    \draw[anch] (m2.south west) to[bend right=12] (t3.north);
+    \draw[anch] (m3.south west) to[bend right=12] (t8.north);
+    \node[font=\small,anchor=west] at (-0.4,-0.75)
+      {ledger: one block per 2\,s slot, signed by a leader, finalized by votes};
+    \node[font=\small,anchor=west] at (-0.4,2.65)
+      {mining chain: about one block per 120\,s, carries the work and the reward};
+  \end{tikzpicture}
+  \caption{The two chains. A mining block names the ledger tip its miner saw
+  (\emph{anchor}, dotted) and can be included only by a descendant of that tip
+  (dashed). Included mining blocks become committee seats.}
+  \label{fig:two-chains}
+\end{figure}

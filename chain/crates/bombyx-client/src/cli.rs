@@ -1,0 +1,235 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bombyx_consensus::ConsensusParams;
+use bombyx_gateway::cli::Conn;
+use bombyx_gateway::client::Endpoint;
+use bombyx_wallet::account::key_source;
+use bombyx_wallet::rpc::{RpcArgs, node_net};
+use bombyx_wallet::signer::{WalletLink, read_token};
+use bombyx_wallet::{Result, parse_bomx, parse_user_address};
+use clap::{Parser, Subcommand};
+
+use crate::bridge::{Bridge, Config, OrderPolicy};
+use crate::keys;
+
+#[derive(Parser)]
+#[command(name = "bombyx-client", about = "Bombyx client bridge: a local OpenAI Batch compatible API")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Run the bridge (loopback addresses only)
+    Serve(Box<ServeArgs>),
+    #[command(subcommand)]
+    Keys(KeysCmd),
+}
+
+#[derive(clap::Args)]
+pub struct ServeArgs {
+    /// Data directory (database, evidence files, API keys)
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Customer key (a keystore is unlocked once, at startup)
+    #[arg(long, required_unless_present = "wallet", conflicts_with = "wallet")]
+    pub key: Option<PathBuf>,
+    /// Use signatures from `bombyxd wallet serve` (loopback `host:port`) instead of `--key`: the private key never enters this process,
+    /// and signatures beyond the pairing limit wait for the wallet user's approval
+    #[arg(long, requires = "wallet_token_file")]
+    pub wallet: Option<SocketAddr>,
+    /// File holding the bridge token given when pairing with the wallet
+    #[arg(long)]
+    pub wallet_token_file: Option<PathBuf>,
+    /// Gateway endpoint: `host:port` (encrypted channel) or `plain://host:port`
+    #[arg(long)]
+    pub gateway: Endpoint,
+    #[arg(long, default_value = "bombyx-devnet")]
+    pub network: String,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
+    #[arg(long, default_value = "127.0.0.1:8090")]
+    pub listen: SocketAddr,
+    /// Provider address for new orders
+    #[arg(long)]
+    pub provider: String,
+    /// Arbitrator address for new orders
+    #[arg(long)]
+    pub arbitrator: String,
+    /// Provider bond required for new orders (BOMX)
+    #[arg(long)]
+    pub bond: String,
+    /// Dispute deposit for new orders (BOMX)
+    #[arg(long)]
+    pub deposit: String,
+    /// Maximum slash for new orders (BOMX, at most the bond)
+    #[arg(long)]
+    pub max_penalty: String,
+    #[arg(long, default_value_t = 720)]
+    pub challenge_blocks: u32,
+    #[arg(long, default_value_t = 360)]
+    pub review_blocks: u32,
+    #[arg(long, default_value_t = 720)]
+    pub arb_blocks: u32,
+    /// Minimum budget for new orders (BOMX); budget = max(batch quote, this), and the rest stays for later batches
+    #[arg(long)]
+    pub min_budget: String,
+    /// Spending limit per batch (BOMX, required); `metadata.max_price` can only lower it
+    #[arg(long)]
+    pub max_batch_price: String,
+    /// Delivery deadline of each micro-batch = chain tip + this many blocks (must exceed 2K + 30 = 90 for the anti-front-running grace period to bind the provider)
+    #[arg(long, default_value_t = 120)]
+    pub deliver_in: u64,
+    /// Do not accept automatically: after results are checked, stop in review until `POST /v1/batches/{id}/accept|dispute`
+    #[arg(long)]
+    pub manual_accept: bool,
+    /// Time limit for the provider to accept an order (seconds)
+    #[arg(long, default_value_t = 3600)]
+    pub accept_timeout: u64,
+    #[arg(long, default_value_t = 1000)]
+    pub poll_ms: u64,
+    #[arg(long, value_name = "IP:PORT")]
+    pub explorer: Option<SocketAddr>,
+}
+
+#[derive(Subcommand)]
+pub enum KeysCmd {
+    /// Create an API key (printed only once)
+    Create {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        label: String,
+    },
+    List {
+        #[arg(long)]
+        data: PathBuf,
+    },
+    Revoke {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        label: String,
+    },
+}
+
+pub fn params_for(network: &str) -> Result<ConsensusParams> {
+    [ConsensusParams::devnet(), ConsensusParams::devnet_pouw(), ConsensusParams::testnet()]
+        .into_iter()
+        .find(|p| p.network == network)
+        .ok_or_else(|| format!("unknown network {network:?}"))
+}
+
+pub fn config(a: &ServeArgs) -> Result<Config> {
+    let rpc = a.rpc.require()?;
+    let node = bombyx_wallet::rpc::info(&rpc)?.network;
+    if node != a.network {
+        return Err(format!("node is on network {node:?}, but --network is {:?}", a.network));
+    }
+    let net = node_net(&rpc)?;
+    let (key, unlocked, wallet) = match (&a.key, a.wallet, &a.wallet_token_file) {
+        (Some(k), None, _) => (k.clone(), Some(key_source(k)?), None),
+        (None, Some(w), Some(t)) => {
+            let link = WalletLink::connect(w, &read_token(t)?)?;
+            if link.network != a.network {
+                return Err(format!("wallet is on network {:?}, but --network is {:?}", link.network, a.network));
+            }
+            (PathBuf::new(), None, Some(link))
+        }
+        _ => return Err("give either --key or --wallet with --wallet-token-file".into()),
+    };
+    let conn = Conn { gateway: a.gateway, key, network: a.network.clone(), dir: a.data.join("evidence"), unlocked, wallet };
+    let policy = OrderPolicy {
+        provider: parse_user_address(&a.provider, net)?,
+        arbitrator: parse_user_address(&a.arbitrator, net)?,
+        bond: parse_bomx(&a.bond)?,
+        deposit: parse_bomx(&a.deposit)?,
+        max_penalty: parse_bomx(&a.max_penalty)?,
+        challenge_blocks: a.challenge_blocks,
+        review_blocks: a.review_blocks,
+        arb_blocks: a.arb_blocks,
+        min_budget: parse_bomx(&a.min_budget)?,
+    };
+    if a.deliver_in <= 90 {
+        eprintln!("[client] warning: --deliver-in {} leaves the provider no grace period; it can deliver at the full quote before you receipt", a.deliver_in);
+    }
+    if let Some(x) = a.explorer
+        && !bombyx_channel::server::is_private(x.ip())
+    {
+        return Err(format!("--explorer {x}: plain HTTP is only allowed to a loopback or private address"));
+    }
+    Ok(Config {
+        data: a.data.clone(),
+        conn,
+        rpc,
+        params: params_for(&a.network)?,
+        policy,
+        max_batch_price: parse_bomx(&a.max_batch_price)?,
+        deliver_in: a.deliver_in,
+        manual_accept: a.manual_accept,
+        accept_timeout: a.accept_timeout,
+        open_timeout: 3600,
+        submit_timeout: 600,
+        explorer: a.explorer,
+    })
+}
+
+pub fn spawn_driver(b: Arc<Bridge>, poll_ms: u64) {
+    std::thread::spawn(move || {
+        loop {
+            b.tick();
+            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        }
+    });
+}
+
+fn serve(a: &ServeArgs) -> Result<()> {
+    if !a.listen.ip().is_loopback() {
+        return Err(format!("{}: the client bridge only binds a loopback address", a.listen));
+    }
+    let b = Arc::new(Bridge::new(config(a)?)?);
+    if keys::load(&a.data)?.is_empty() {
+        eprintln!("[client] no API keys yet: run `bombyx-client keys create --data {} --label <name>`", a.data.display());
+    }
+    eprintln!("[client] gateway {} models {:?}", b.gw.address.0, b.gw.models.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    spawn_driver(b.clone(), a.poll_ms);
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let l = tokio::net::TcpListener::bind(a.listen).await.map_err(|e| format!("bind {}: {e}", a.listen))?;
+        eprintln!("[client] listening on http://{}/v1", a.listen);
+        crate::api::serve(l, b).await;
+        Ok(())
+    })
+}
+
+fn keys_cmd(cmd: &KeysCmd, data: &Path) -> Result<()> {
+    match cmd {
+        KeysCmd::Create { label, .. } => println!("{}", keys::create(data, label, bombyx_wallet::http::now())?),
+        KeysCmd::List { .. } => {
+            for k in keys::load(data)? {
+                println!("{} created {} sha256 {}…", k.label, k.created, &hex::encode(k.hash)[..12]);
+            }
+        }
+        KeysCmd::Revoke { label, .. } => {
+            if !keys::revoke(data, label)? {
+                return Err(format!("no key labelled {label:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Serve(a) => serve(&a),
+        Cmd::Keys(k) => {
+            let data = match &k {
+                KeysCmd::Create { data, .. } | KeysCmd::List { data } | KeysCmd::Revoke { data, .. } => data.clone(),
+            };
+            keys_cmd(&k, &data)
+        }
+    }
+}

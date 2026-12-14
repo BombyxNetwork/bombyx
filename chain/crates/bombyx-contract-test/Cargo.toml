@@ -1,0 +1,17 @@
+[package]
+name = "bombyx-contract-test"
+description = "Contract test framework: Sandbox (the same deploy/call code as a node) plus helpers for building wasm, encoding instructions, and PDAs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-vm = { path = "../bombyx-vm" }
+bombyx-chain = { path = "../bombyx-chain" }
+
+[lints]
+workspace = true

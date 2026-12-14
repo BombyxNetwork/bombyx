@@ -1,0 +1,754 @@
+use std::sync::Arc;
+
+use bombyx_crypto::{Address, PublicKey, Signature, mldsa};
+use bombyx_primitives::{Hash32, ID_LEN, MAX_AMOUNT, TaggedHasher, domain};
+use wasmi::{
+    Caller, CompilationMode, Config, Engine, EnforcedLimits, Error, Extern, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TrapCode,
+};
+
+use crate::account::{min_balance, pda};
+use crate::fuel::{self, per_bytes};
+use crate::{
+    Slot, MAX_ACCOUNTS, MAX_ACCOUNT_DATA, MAX_CODE_BYTES, MAX_CPI_DEPTH, MAX_HASH_DOMAIN, MAX_INPUT, MAX_LOG_BYTES,
+    MAX_MEMORY_BYTES, MAX_PDA_SIGNERS, MAX_RECURSION_DEPTH, MAX_RETURN, MAX_SIGNERS, MAX_WITHDRAWALS,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Env {
+    pub height: u64,
+    pub mining_height: u64,
+    pub time: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub slots: Vec<Slot>,
+    pub program: usize,
+    pub input: Vec<u8>,
+    pub signers: Vec<Hash32>,
+    pub deposit: Option<(usize, u64)>,
+    pub fuel_limit: u64,
+    pub env: Env,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    OutOfFuel,
+    BadCall(&'static str),
+    BadModule(String),
+    Trap(String),
+    Abort(i32),
+    Exit(i32),
+    Access(&'static str),
+    Limit(&'static str),
+    BelowMinBalance(usize),
+    Reentrancy,
+    Internal(&'static str),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl wasmi::errors::HostError for Failure {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub result: Result<(), Failure>,
+    pub fuel_used: u64,
+    pub slots: Vec<Slot>,
+    pub withdrawals: Vec<(Address, u64)>,
+    pub logs: Vec<Log>,
+    pub return_data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Log {
+    pub program: Hash32,
+    pub data: Vec<u8>,
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.consume_fuel(true)
+        .floats(false)
+        .wasm_saturating_float_to_int(false)
+        .wasm_reference_types(false)
+        .wasm_tail_call(false)
+        .wasm_multi_memory(false)
+        .wasm_bulk_memory(false)
+        .wasm_extended_const(false)
+        .wasm_wide_arithmetic(false)
+        .wasm_custom_page_sizes(false)
+        .allow_start_fn(false)
+        .ignore_custom_sections(true)
+        .compilation_mode(CompilationMode::Eager)
+        .enforced_limits(EnforcedLimits::strict())
+        .set_max_recursion_depth(MAX_RECURSION_DEPTH)
+        .operator_cost(fuel::operator_costs())
+        .fuel_cost(fuel::dynamic_costs());
+    c
+}
+
+struct Runtime {
+    engine: Engine,
+    linker: Linker<Frame>,
+}
+
+struct Shared {
+    rt: Arc<Runtime>,
+    slots: Vec<Slot>,
+    modules: Vec<Option<Module>>,
+    withdrawals: Vec<(Address, u64)>,
+    logs: Vec<Log>,
+    log_bytes: usize,
+    ret: Vec<u8>,
+    stack: Vec<Hash32>,
+    env: Env,
+}
+
+struct Frame {
+    sh: Option<Box<Shared>>,
+    program: Hash32,
+    map: Vec<usize>,
+    writable: Vec<bool>,
+    signers: Vec<Hash32>,
+    input: Vec<u8>,
+    depth: usize,
+    limits: StoreLimits,
+}
+
+fn fail(f: Failure) -> Error {
+    Error::host(f)
+}
+
+fn classify(e: &Error) -> Failure {
+    if let Some(f) = e.downcast_ref::<Failure>() {
+        return f.clone();
+    }
+    if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+        return Failure::OutOfFuel;
+    }
+    Failure::Trap(e.to_string())
+}
+
+pub fn validate_code(code: &[u8]) -> Result<(), Failure> {
+    if code.len() > MAX_CODE_BYTES {
+        return Err(Failure::Limit("code too large"));
+    }
+    let rt = runtime();
+    let module = Module::new(&rt.engine, code).map_err(|e| Failure::BadModule(e.to_string()))?;
+    let mut store = Store::new(&rt.engine, Frame::scratch());
+    store.limiter(|f| &mut f.limits);
+    let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| Failure::BadModule(e.to_string()))?;
+    inst.get_memory(&store, "memory").ok_or_else(|| Failure::BadModule("missing memory export".into()))?;
+    inst.get_typed_func::<(), i32>(&store, "entrypoint").map_err(|_| Failure::BadModule("missing entrypoint: () -> i32".into()))?;
+    Ok(())
+}
+
+impl Frame {
+    fn scratch() -> Self {
+        Frame {
+            sh: None,
+            program: Hash32::ZERO,
+            map: Vec::new(),
+            writable: Vec::new(),
+            signers: Vec::new(),
+            input: Vec::new(),
+            depth: 0,
+            limits: store_limits(),
+        }
+    }
+}
+
+fn store_limits() -> StoreLimits {
+    StoreLimitsBuilder::new().memory_size(MAX_MEMORY_BYTES).table_elements(10_000).instances(1).tables(1).memories(1).build()
+}
+
+pub fn execute(call: Call) -> Outcome {
+    if call.slots.get(call.program).is_some_and(|s| s.id == crate::loader_id()) {
+        return crate::loader::run(call);
+    }
+    let fail_with = |slots: Vec<Slot>, f: Failure, fuel_used: u64| Outcome {
+        result: Err(f),
+        fuel_used,
+        slots,
+        withdrawals: Vec::new(),
+        logs: Vec::new(),
+        return_data: Vec::new(),
+    };
+    if let Err(f) = check_call(&call) {
+        return fail_with(call.slots, f, 0);
+    }
+    let intrinsic = call.slots.iter().fold(fuel::CALL_BASE, |acc, s| {
+        acc.saturating_add(fuel::ACCOUNT_LOAD).saturating_add(per_bytes(s.account.as_ref().map_or(0, |a| a.data.len())))
+    });
+    if call.fuel_limit < intrinsic {
+        return fail_with(call.slots, Failure::OutOfFuel, call.fuel_limit);
+    }
+    let before = call.slots;
+    let mut slots = before.clone();
+    let deposited = match call.deposit {
+        None => 0,
+        Some((i, amt)) => match apply_deposit(&mut slots[i], amt) {
+            Ok(()) => amt,
+            Err(f) => return fail_with(before, f, intrinsic),
+        },
+    };
+    let n = slots.len();
+    let sh = Box::new(Shared {
+        rt: Arc::new(runtime()),
+        slots,
+        modules: vec![None; n],
+        withdrawals: Vec::new(),
+        logs: Vec::new(),
+        log_bytes: 0,
+        ret: Vec::new(),
+        stack: Vec::new(),
+        env: call.env,
+    });
+    let map: Vec<usize> = (0..n).filter(|i| *i != call.program).collect();
+    let writable = map.iter().map(|i| sh.slots[*i].writable).collect();
+    let mut signers = call.signers;
+    signers.sort_unstable();
+    signers.dedup();
+    let budget = call.fuel_limit - intrinsic;
+    let (sh, left, r) = run_frame(sh, call.program, map, writable, signers, call.input, budget, 0);
+    let Some(mut sh) = sh else {
+        return fail_with(before, Failure::Internal("state lost"), call.fuel_limit.saturating_sub(left));
+    };
+    let r = r.map_err(|f| (f, left)).and_then(|()| finalize(&before, deposited, &mut sh, left));
+    match r {
+        Ok(left) => Outcome {
+            result: Ok(()),
+            fuel_used: call.fuel_limit - left,
+            slots: sh.slots,
+            withdrawals: sh.withdrawals,
+            logs: sh.logs,
+            return_data: sh.ret,
+        },
+        Err((f, left)) => Outcome { logs: sh.logs, ..fail_with(before, f, call.fuel_limit - left) },
+    }
+}
+
+fn check_call(call: &Call) -> Result<(), Failure> {
+    if call.slots.len() > MAX_ACCOUNTS {
+        return Err(Failure::BadCall("too many accounts"));
+    }
+    if call.input.len() > MAX_INPUT {
+        return Err(Failure::BadCall("input too large"));
+    }
+    if call.signers.len() > MAX_SIGNERS {
+        return Err(Failure::BadCall("too many signers"));
+    }
+    let mut ids: Vec<Hash32> = call.slots.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Failure::BadCall("duplicate account"));
+    }
+    if call.slots.get(call.program).and_then(|s| s.account.as_ref()).is_none_or(|a| !a.executable) {
+        return Err(Failure::BadCall("program is not an executable account"));
+    }
+    if let Some((i, amt)) = call.deposit {
+        if i == call.program || !call.slots.get(i).is_some_and(|s| s.writable) {
+            return Err(Failure::BadCall("deposit target is not a writable declared account"));
+        }
+        if amt == 0 || amt > MAX_AMOUNT {
+            return Err(Failure::BadCall("deposit amount out of range"));
+        }
+    }
+    Ok(())
+}
+
+fn apply_deposit(slot: &mut Slot, amt: u64) -> Result<(), Failure> {
+    match &mut slot.account {
+        None => slot.account = Some(crate::Account::unowned(amt)),
+        Some(a) if a.executable => return Err(Failure::Access("cannot deposit into a program account")),
+        Some(a) => a.balance = a.balance.checked_add(amt).filter(|b| *b <= MAX_AMOUNT).ok_or(Failure::Limit("balance overflow"))?,
+    }
+    Ok(())
+}
+
+fn finalize(before: &[Slot], deposited: u64, sh: &mut Shared, mut left: u64) -> Result<u64, (Failure, u64)> {
+    let mut sum_before = u128::from(deposited);
+    let mut sum_after: u128 = 0;
+    for (i, (b, a)) in before.iter().zip(sh.slots.iter_mut()).enumerate() {
+        sum_before += b.account.as_ref().map_or(0, |x| u128::from(x.balance));
+        if b == a {
+            sum_after += a.account.as_ref().map_or(0, |x| u128::from(x.balance));
+            continue;
+        }
+        if !b.writable {
+            return Err((Failure::Internal("read-only account changed"), left));
+        }
+        if let Some(acc) = &a.account {
+            if acc.data.is_empty() && acc.balance == 0 && !acc.executable {
+                a.account = None;
+            } else if acc.balance < min_balance(acc.data.len()) {
+                return Err((Failure::BelowMinBalance(i), left));
+            }
+        }
+        sum_after += a.account.as_ref().map_or(0, |x| u128::from(x.balance));
+        if *b != *a {
+            let cost = fuel::account_write(a.account.as_ref().map_or(0, |x| crate::ACCOUNT_FIXED_LEN + x.data.len()));
+            left = left.checked_sub(cost).ok_or((Failure::OutOfFuel, 0))?;
+        }
+    }
+    let out: u128 = sh.withdrawals.iter().map(|(_, x)| u128::from(*x)).sum();
+    if sum_before != sum_after + out {
+        return Err((Failure::Internal("balance not conserved"), left));
+    }
+    Ok(left)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_frame(
+    mut sh: Box<Shared>,
+    program: usize,
+    map: Vec<usize>,
+    writable: Vec<bool>,
+    signers: Vec<Hash32>,
+    input: Vec<u8>,
+    fuel: u64,
+    depth: usize,
+) -> (Option<Box<Shared>>, u64, Result<(), Failure>) {
+    let Some(slot) = sh.slots.get(program) else { return (Some(sh), fuel, Err(Failure::Internal("program index"))) };
+    let id = slot.id;
+    let code_len = match &slot.account {
+        Some(a) if a.executable => a.data.len(),
+        _ => return (Some(sh), fuel, Err(Failure::Access("program is not an executable account"))),
+    };
+    if sh.stack.contains(&id) {
+        return (Some(sh), fuel, Err(Failure::Reentrancy));
+    }
+    let take = |fuel: u64, n: u64| fuel.checked_sub(n).ok_or(Failure::OutOfFuel);
+    let Ok(mut fuel) = take(fuel, fuel::FRAME_BASE.saturating_add(per_bytes(code_len))) else {
+        return (Some(sh), 0, Err(Failure::OutOfFuel));
+    };
+    let rt = sh.rt.clone();
+    let module = match sh.modules.get(program).cloned().flatten() {
+        Some(m) => m,
+        None => {
+            let Ok(f) = take(fuel, fuel::LOAD_PER_BYTE.saturating_mul(code_len as u64)) else {
+                return (Some(sh), 0, Err(Failure::OutOfFuel));
+            };
+            fuel = f;
+            let code = sh.slots[program].account.as_ref().map(|a| a.data.as_slice()).unwrap_or_default();
+            let m = match Module::new(&rt.engine, code) {
+                Ok(m) => m,
+                Err(e) => return (Some(sh), fuel, Err(Failure::BadModule(e.to_string()))),
+            };
+            sh.modules[program] = Some(m.clone());
+            m
+        }
+    };
+    let Some(pages) = module.get_export("memory").and_then(|t| t.memory().map(|m| m.minimum())) else {
+        return (Some(sh), fuel, Err(Failure::BadModule("missing memory export".into())));
+    };
+    let Ok(f) = take(fuel, fuel::MEM_PAGE.saturating_mul(pages)) else { return (Some(sh), 0, Err(Failure::OutOfFuel)) };
+    fuel = f;
+    sh.stack.push(id);
+    let frame = Frame { sh: Some(sh), program: id, map, writable, signers, input, depth, limits: store_limits() };
+    let mut store = Store::new(&rt.engine, frame);
+    store.limiter(|f| &mut f.limits);
+    let r = (|| -> Result<(), Failure> {
+        store.set_fuel(fuel).map_err(|e| Failure::Trap(e.to_string()))?;
+        let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| match classify(&e) {
+            Failure::Trap(m) => Failure::BadModule(m),
+            f => f,
+        })?;
+        inst.get_memory(&store, "memory").ok_or_else(|| Failure::BadModule("missing memory export".into()))?;
+        let entry =
+            inst.get_typed_func::<(), i32>(&store, "entrypoint").map_err(|_| Failure::BadModule("missing entrypoint: () -> i32".into()))?;
+        match entry.call(&mut store, ()) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(Failure::Exit(code)),
+            Err(e) => Err(classify(&e)),
+        }
+    })();
+    let left = store.get_fuel().unwrap_or(0);
+    let mut sh = store.into_data().sh;
+    if let Some(s) = sh.as_mut() {
+        s.stack.pop();
+    }
+    (sh, left, r)
+}
+
+type C<'a> = Caller<'a, Frame>;
+
+fn charge(c: &mut C<'_>, n: u64) -> Result<(), Error> {
+    let f = c.get_fuel()?;
+    if f < n {
+        c.set_fuel(0)?;
+        return Err(fail(Failure::OutOfFuel));
+    }
+    c.set_fuel(f - n)
+}
+
+fn memory(c: &C<'_>) -> Result<Memory, Error> {
+    c.get_export("memory").and_then(Extern::into_memory).ok_or_else(|| fail(Failure::BadModule("missing memory export".into())))
+}
+
+fn uz(x: i32) -> usize {
+    x as u32 as usize
+}
+
+fn read(c: &C<'_>, ptr: i32, len: usize) -> Result<Vec<u8>, Error> {
+    let mut buf = vec![0u8; len];
+    memory(c)?.read(c, uz(ptr), &mut buf).map_err(|_| fail(Failure::Trap("memory read out of bounds".into())))?;
+    Ok(buf)
+}
+
+fn write(c: &mut C<'_>, ptr: i32, bytes: &[u8]) -> Result<(), Error> {
+    let m = memory(c)?;
+    m.write(c, uz(ptr), bytes).map_err(|_| fail(Failure::Trap("memory write out of bounds".into())))
+}
+
+fn sh<'a>(c: &'a C<'_>) -> Result<&'a Shared, Error> {
+    c.data().sh.as_deref().ok_or_else(|| fail(Failure::Internal("state lost")))
+}
+
+fn sh_mut<'a>(c: &'a mut C<'_>) -> Result<&'a mut Shared, Error> {
+    c.data_mut().sh.as_deref_mut().ok_or_else(|| fail(Failure::Internal("state lost")))
+}
+
+fn global(c: &C<'_>, i: i32) -> Result<usize, Error> {
+    c.data().map.get(uz(i)).copied().ok_or_else(|| fail(Failure::Access("account index out of range")))
+}
+
+fn slot<'a>(c: &'a C<'_>, i: i32) -> Result<&'a Slot, Error> {
+    let g = global(c, i)?;
+    sh(c)?.slots.get(g).ok_or_else(|| fail(Failure::Internal("slot")))
+}
+
+fn existing<'a>(c: &'a C<'_>, i: i32) -> Result<&'a crate::Account, Error> {
+    slot(c, i)?.account.as_ref().ok_or_else(|| fail(Failure::Access("account does not exist")))
+}
+
+fn mutable(c: &C<'_>, i: i32) -> Result<usize, Error> {
+    if !c.data().writable.get(uz(i)).copied().unwrap_or(false) {
+        return Err(fail(Failure::Access("account is not writable")));
+    }
+    let a = existing(c, i)?;
+    if a.executable || a.owner != c.data().program {
+        return Err(fail(Failure::Access("account is not owned by this program")));
+    }
+    global(c, i)
+}
+
+fn account_mut<'a>(c: &'a mut C<'_>, g: usize) -> Result<&'a mut crate::Account, Error> {
+    sh_mut(c)?.slots.get_mut(g).and_then(|s| s.account.as_mut()).ok_or_else(|| fail(Failure::Internal("slot")))
+}
+
+fn amount(x: i64) -> Result<u64, Error> {
+    match u64::try_from(x) {
+        Ok(v) if v > 0 && v <= MAX_AMOUNT => Ok(v),
+        _ => Err(fail(Failure::Access("amount must be in 1..=MAX_AMOUNT"))),
+    }
+}
+
+fn len_ok(n: i32, max: usize, what: &'static str) -> Result<usize, Error> {
+    let n = uz(n);
+    if n > max {
+        return Err(fail(Failure::Limit(what)));
+    }
+    Ok(n)
+}
+
+fn id_from(b: &[u8]) -> Hash32 {
+    let mut a = [0u8; ID_LEN];
+    a.copy_from_slice(b);
+    Hash32(a)
+}
+
+#[allow(clippy::too_many_lines)]
+fn runtime() -> Runtime {
+    let engine = Engine::new(&config());
+    let mut l: Linker<Frame> = Linker::new(&engine);
+    let m = "bombyx";
+    let r = (|| -> Result<(), wasmi::errors::LinkerError> {
+        l.func_wrap(m, "input_len", |c: C<'_>| -> Result<i32, Error> {
+            i32::try_from(c.data().input.len()).map_err(|_| fail(Failure::Internal("input len")))
+        })?;
+        l.func_wrap(m, "input_read", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
+            let input = c.data().input.clone();
+            charge(&mut c, fuel::HOST_BASE + per_bytes(input.len()))?;
+            write(&mut c, dst, &input)
+        })?;
+        l.func_wrap(m, "program_id", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let id = c.data().program;
+            write(&mut c, dst, id.as_bytes())
+        })?;
+        l.func_wrap(m, "account_count", |c: C<'_>| -> Result<i32, Error> {
+            i32::try_from(c.data().map.len()).map_err(|_| fail(Failure::Internal("count")))
+        })?;
+        l.func_wrap(m, "account_id", |mut c: C<'_>, i: i32, dst: i32| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let id = slot(&c, i)?.id;
+            write(&mut c, dst, id.as_bytes())
+        })?;
+        l.func_wrap(m, "account_owner", |mut c: C<'_>, i: i32, dst: i32| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let o = existing(&c, i)?.owner;
+            write(&mut c, dst, o.as_bytes())
+        })?;
+        l.func_wrap(m, "account_flags", |mut c: C<'_>, i: i32| -> Result<i32, Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let s = slot(&c, i)?;
+            let w = c.data().writable.get(uz(i)).copied().unwrap_or(false);
+            let signer = c.data().signers.binary_search(&s.id).is_ok();
+            Ok(i32::from(s.account.is_some())
+                | (i32::from(w) << 1)
+                | (i32::from(s.account.as_ref().is_some_and(|a| a.executable)) << 2)
+                | (i32::from(signer) << 3))
+        })?;
+        l.func_wrap(m, "account_balance", |mut c: C<'_>, i: i32| -> Result<i64, Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let b = slot(&c, i)?.account.as_ref().map_or(0, |a| a.balance);
+            i64::try_from(b).map_err(|_| fail(Failure::Internal("balance")))
+        })?;
+        l.func_wrap(m, "account_len", |mut c: C<'_>, i: i32| -> Result<i32, Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let n = slot(&c, i)?.account.as_ref().map_or(0, |a| a.data.len());
+            i32::try_from(n).map_err(|_| fail(Failure::Internal("len")))
+        })?;
+        l.func_wrap(m, "account_read", |mut c: C<'_>, i: i32, off: i32, dst: i32, len: i32| -> Result<(), Error> {
+            let len = len_ok(len, MAX_ACCOUNT_DATA, "read too large")?;
+            charge(&mut c, fuel::HOST_BASE + per_bytes(len))?;
+            let a = existing(&c, i)?;
+            let off = uz(off);
+            let bytes = a.data.get(off..off.saturating_add(len)).ok_or_else(|| fail(Failure::Access("read past end of account data")))?.to_vec();
+            write(&mut c, dst, &bytes)
+        })?;
+        l.func_wrap(m, "account_write", |mut c: C<'_>, i: i32, off: i32, src: i32, len: i32| -> Result<(), Error> {
+            let len = len_ok(len, MAX_ACCOUNT_DATA, "write too large")?;
+            charge(&mut c, fuel::HOST_BASE + per_bytes(len))?;
+            let g = mutable(&c, i)?;
+            let bytes = read(&c, src, len)?;
+            let off = uz(off);
+            let a = account_mut(&mut c, g)?;
+            let dst = a.data.get_mut(off..off.saturating_add(len)).ok_or_else(|| fail(Failure::Access("write past end of account data")))?;
+            dst.copy_from_slice(&bytes);
+            Ok(())
+        })?;
+        l.func_wrap(m, "account_resize", |mut c: C<'_>, i: i32, new_len: i32| -> Result<(), Error> {
+            let n = len_ok(new_len, MAX_ACCOUNT_DATA, "account data too large")?;
+            let g = mutable(&c, i)?;
+            let grow = n.saturating_sub(existing(&c, i)?.data.len());
+            charge(&mut c, fuel::HOST_BASE + per_bytes(grow))?;
+            account_mut(&mut c, g)?.data.resize(n, 0);
+            Ok(())
+        })?;
+        l.func_wrap(m, "transfer", |mut c: C<'_>, from: i32, to: i32, x: i64| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let x = amount(x)?;
+            let gf = mutable(&c, from)?;
+            if !c.data().writable.get(uz(to)).copied().unwrap_or(false) {
+                return Err(fail(Failure::Access("destination is not writable")));
+            }
+            if existing(&c, to)?.executable {
+                return Err(fail(Failure::Access("cannot fund a program account")));
+            }
+            let gt = global(&c, to)?;
+            if gf == gt {
+                return Ok(());
+            }
+            let fb = account_mut(&mut c, gf)?.balance.checked_sub(x).ok_or_else(|| fail(Failure::Access("insufficient balance")))?;
+            let tb = existing(&c, to)?.balance.checked_add(x).filter(|v| *v <= MAX_AMOUNT).ok_or_else(|| fail(Failure::Limit("balance overflow")))?;
+            account_mut(&mut c, gf)?.balance = fb;
+            account_mut(&mut c, gt)?.balance = tb;
+            Ok(())
+        })?;
+        l.func_wrap(m, "withdraw", |mut c: C<'_>, from: i32, addr: i32, x: i64| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let x = amount(x)?;
+            let g = mutable(&c, from)?;
+            let to = Address(id_from(&read(&c, addr, ID_LEN)?));
+            if sh(&c)?.withdrawals.len() >= MAX_WITHDRAWALS {
+                return Err(fail(Failure::Limit("too many withdrawals")));
+            }
+            let a = account_mut(&mut c, g)?;
+            a.balance = a.balance.checked_sub(x).ok_or_else(|| fail(Failure::Access("insufficient balance")))?;
+            sh_mut(&mut c)?.withdrawals.push((to, x));
+            Ok(())
+        })?;
+        l.func_wrap(m, "pda_create", |mut c: C<'_>, i: i32, seeds: i32, seeds_len: i32, space: i32| -> Result<(), Error> {
+            let sl = len_ok(seeds_len, 1 + crate::MAX_SEEDS * (1 + crate::MAX_SEED_LEN), "seeds too long")?;
+            let space = len_ok(space, MAX_ACCOUNT_DATA, "account data too large")?;
+            charge(&mut c, fuel::PDA_CREATE + per_bytes(space) + fuel::hash_bytes(sl))?;
+            if !c.data().writable.get(uz(i)).copied().unwrap_or(false) {
+                return Err(fail(Failure::Access("account is not writable")));
+            }
+            let s = slot(&c, i)?;
+            let claimed = match &s.account {
+                None => 0,
+                Some(a) if a.is_unowned() => a.balance,
+                Some(_) => return Err(fail(Failure::Access("account already exists"))),
+            };
+            let id = s.id;
+            let program = c.data().program;
+            let enc = read(&c, seeds, sl)?;
+            if pda(&program, &enc).map_err(|e| fail(Failure::Access(e)))? != id {
+                return Err(fail(Failure::Access("account is not this program's PDA for these seeds")));
+            }
+            let g = global(&c, i)?;
+            let sh = sh_mut(&mut c)?;
+            sh.slots[g].account = Some(crate::Account { owner: program, balance: claimed, data: vec![0; space], executable: false });
+            Ok(())
+        })?;
+        l.func_wrap(m, "pda_derive", |mut c: C<'_>, prog: i32, seeds: i32, seeds_len: i32, dst: i32| -> Result<(), Error> {
+            let sl = len_ok(seeds_len, 1 + crate::MAX_SEEDS * (1 + crate::MAX_SEED_LEN), "seeds too long")?;
+            charge(&mut c, fuel::HASH_BASE + fuel::hash_bytes(sl))?;
+            let p = id_from(&read(&c, prog, ID_LEN)?);
+            let id = pda(&p, &read(&c, seeds, sl)?).map_err(|e| fail(Failure::Access(e)))?;
+            write(&mut c, dst, id.as_bytes())
+        })?;
+        l.func_wrap(m, "signer_count", |c: C<'_>| -> Result<i32, Error> {
+            i32::try_from(c.data().signers.len()).map_err(|_| fail(Failure::Internal("signers")))
+        })?;
+        l.func_wrap(m, "signer", |mut c: C<'_>, k: i32, dst: i32| -> Result<(), Error> {
+            charge(&mut c, fuel::HOST_BASE)?;
+            let s = *c.data().signers.get(uz(k)).ok_or_else(|| fail(Failure::Access("signer index out of range")))?;
+            write(&mut c, dst, s.as_bytes())
+        })?;
+        l.func_wrap(m, "block_height", |c: C<'_>| -> Result<i64, Error> {
+            i64::try_from(sh(&c)?.env.height).map_err(|_| fail(Failure::Internal("height")))
+        })?;
+        l.func_wrap(m, "mining_height", |c: C<'_>| -> Result<i64, Error> {
+            i64::try_from(sh(&c)?.env.mining_height).map_err(|_| fail(Failure::Internal("mining height")))
+        })?;
+        l.func_wrap(m, "block_time", |c: C<'_>| -> Result<i64, Error> {
+            i64::try_from(sh(&c)?.env.time).map_err(|_| fail(Failure::Internal("time")))
+        })?;
+        l.func_wrap(m, "sha384", |mut c: C<'_>, dom: i32, dom_len: i32, src: i32, len: i32, dst: i32| -> Result<(), Error> {
+            let dl = len_ok(dom_len, MAX_HASH_DOMAIN, "hash domain too long")?;
+            let n = len_ok(len, MAX_MEMORY_BYTES, "hash input too large")?;
+            charge(&mut c, fuel::HASH_BASE + fuel::hash_bytes(dl + n))?;
+            let d = read(&c, dom, dl)?;
+            let data = read(&c, src, n)?;
+            let mut h = TaggedHasher::new(domain::CONTRACT_HASH);
+            h.update(&[u8::try_from(dl).map_err(|_| fail(Failure::Internal("dl")))?]).update(&d).update(&data);
+            write(&mut c, dst, h.finalize().as_bytes())
+        })?;
+        l.func_wrap(m, "verify_mldsa", |mut c: C<'_>, pk: i32, msg: i32, sig: i32| -> Result<i32, Error> {
+            charge(&mut c, fuel::MLDSA_VERIFY)?;
+            let pk = read(&c, pk, bombyx_crypto::PUBLIC_KEY_LEN)?;
+            let msg = read(&c, msg, 48)?;
+            let sig = read(&c, sig, bombyx_crypto::SIGNATURE_LEN)?;
+            let (Ok(pk), Ok(sig)) = (PublicKey::from_bytes(&pk), Signature::from_bytes(&sig)) else { return Ok(0) };
+            let mut h = TaggedHasher::new(domain::CONTRACT_SIG);
+            h.update(c.data().program.as_bytes()).update(&msg);
+            Ok(i32::from(mldsa::verify(&pk, &h.finalize(), &sig) == Ok(true)))
+        })?;
+        l.func_wrap(m, "log", |mut c: C<'_>, src: i32, len: i32| -> Result<(), Error> {
+            let n = len_ok(len, MAX_LOG_BYTES, "log too large")?;
+            charge(&mut c, fuel::HOST_BASE + per_bytes(n))?;
+            if sh(&c)?.log_bytes + n > MAX_LOG_BYTES {
+                return Err(fail(Failure::Limit("log bytes exceeded")));
+            }
+            if sh(&c)?.logs.len() >= crate::MAX_LOGS {
+                return Err(fail(Failure::Limit("too many logs")));
+            }
+            let data = read(&c, src, n)?;
+            let program = c.data().program;
+            let s = sh_mut(&mut c)?;
+            s.log_bytes += n;
+            s.logs.push(Log { program, data });
+            Ok(())
+        })?;
+        l.func_wrap(m, "set_return", |mut c: C<'_>, src: i32, len: i32| -> Result<(), Error> {
+            let n = len_ok(len, MAX_RETURN, "return data too large")?;
+            charge(&mut c, fuel::HOST_BASE + per_bytes(n))?;
+            let b = read(&c, src, n)?;
+            sh_mut(&mut c)?.ret = b;
+            Ok(())
+        })?;
+        l.func_wrap(m, "return_len", |c: C<'_>| -> Result<i32, Error> {
+            i32::try_from(sh(&c)?.ret.len()).map_err(|_| fail(Failure::Internal("ret")))
+        })?;
+        l.func_wrap(m, "return_read", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
+            let b = sh(&c)?.ret.clone();
+            charge(&mut c, fuel::HOST_BASE + per_bytes(b.len()))?;
+            write(&mut c, dst, &b)
+        })?;
+        l.func_wrap(m, "abort", |_c: C<'_>, code: i32| -> Result<(), Error> { Err(fail(Failure::Abort(code))) })?;
+        l.func_wrap(m, "invoke", invoke)?;
+        Ok(())
+    })();
+    if let Err(e) = r {
+        unreachable!("host function table: {e}");
+    }
+    Runtime { engine, linker: l }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32, seeds: i32, seeds_len: i32) -> Result<(), Error> {
+    let depth = c.data().depth + 1;
+    if depth > MAX_CPI_DEPTH {
+        return Err(fail(Failure::Limit("CPI depth exceeded")));
+    }
+    let gp = global(&c, prog)?;
+    let n = len_ok(n, MAX_ACCOUNTS, "too many accounts")?;
+    let dl = len_ok(data_len, MAX_INPUT, "input too large")?;
+    let sl = len_ok(seeds_len, 1 + MAX_PDA_SIGNERS * (1 + crate::MAX_SEEDS * (1 + crate::MAX_SEED_LEN)), "seeds too long")?;
+    let metas = read(&c, metas, 2 * n)?;
+    let input = read(&c, data, dl)?;
+    let seeds = read(&c, seeds, sl)?;
+    charge(&mut c, per_bytes(dl) + fuel::hash_bytes(sl))?;
+    let mut map = Vec::with_capacity(n);
+    let mut writable = Vec::with_capacity(n);
+    for p in metas.chunks_exact(2) {
+        let local = usize::from(p[0]);
+        let g = *c.data().map.get(local).ok_or_else(|| fail(Failure::Access("account index out of range")))?;
+        if map.contains(&g) {
+            return Err(fail(Failure::Access("duplicate account in CPI")));
+        }
+        let w = match p[1] {
+            0 => false,
+            1 => true,
+            _ => return Err(fail(Failure::Access("bad writable flag"))),
+        };
+        if w && !c.data().writable.get(local).copied().unwrap_or(false) {
+            return Err(fail(Failure::Access("CPI cannot make an account writable")));
+        }
+        map.push(g);
+        writable.push(w);
+    }
+    let mut signers = c.data().signers.clone();
+    if sl > 0 {
+        let m = usize::from(seeds[0]);
+        if m > MAX_PDA_SIGNERS {
+            return Err(fail(Failure::Limit("too many PDA signers")));
+        }
+        let mut at = 1;
+        for _ in 0..m {
+            let rest = seeds.get(at..).unwrap_or(&[]);
+            let l = crate::account::seeds_len(rest).map_err(|e| fail(Failure::Access(e)))?;
+            charge(&mut c, fuel::HASH_BASE)?;
+            signers.push(pda(&c.data().program, &rest[..l]).map_err(|e| fail(Failure::Access(e)))?);
+            at += l;
+        }
+        if at != seeds.len() {
+            return Err(fail(Failure::Access("trailing bytes after PDA seeds")));
+        }
+    }
+    signers.sort_unstable();
+    signers.dedup();
+    if signers.len() > MAX_SIGNERS {
+        return Err(fail(Failure::Limit("too many signers")));
+    }
+    let fuel = c.get_fuel()?;
+    let mut shared = c.data_mut().sh.take().ok_or_else(|| fail(Failure::Internal("state lost")))?;
+    shared.ret.clear();
+    let (back, left, r) = run_frame(shared, gp, map, writable, signers, input, fuel, depth);
+    c.data_mut().sh = back;
+    c.set_fuel(left)?;
+    if c.data().sh.is_none() {
+        return Err(fail(Failure::Internal("state lost")));
+    }
+    r.map_err(fail)
+}

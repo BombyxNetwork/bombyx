@@ -1,0 +1,35 @@
+[package]
+name = "bombyx-wallet"
+description = "Bombyx wallet library: keys, node RPC client, order drafts, off-chain authorizations, and order actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-vm = { path = "../bombyx-vm" }
+bombyx-orders = { path = "../bombyx-orders" }
+bombyx-channel = { path = "../bombyx-channel" }
+hex.workspace = true
+serde_json = "1"
+base64 = "0.22"
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+clap = { version = "4", features = ["derive"], optional = true }
+getrandom = "0.4"
+bip39 = { version = "=2.2.2", default-features = false, features = ["std", "zeroize"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "=0.11.0"
+zeroize = "1"
+rpassword = "=7.4.0"
+
+[features]
+clap = ["dep:clap"]
+
+[dev-dependencies]
+hex.workspace = true
+
+[lints]
+workspace = true

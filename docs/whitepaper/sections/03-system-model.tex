@@ -1,0 +1,100 @@
+\section{System Model}\label{sec:model}
+
+\subsection{Participants}\label{sec:model-roles}
+
+\begin{description}
+  \item[Customers] buy inference results and lock payment in an order.
+  \item[Providers] run the model, serve customers and may mine with the same
+        computation. A provider may bring its own customers and settle with
+        them off chain, or take native orders.
+  \item[Miners] produce mining blocks. A miner may be a provider, or may run
+        the same workload with no customer attached. Both receive identical
+        credit for identical work. Each mining block earns a temporary seat
+        on the committee that leads and finalizes ledger blocks
+        (\cref{sec:finality}).
+  \item[Provers] turn a winning witness into a certificate. They hold no keys
+        (\cref{sec:mining-prover}).
+  \item[Pools] aggregate shares and pay miners. They are not part of
+        consensus.
+  \item[Gateways and arbitrators] confirm that delivered results can be
+        retrieved and resolve disputes. Their authority is limited to orders that name them.
+  \item[Full nodes] verify every block, certificate, vote and finality proof,
+        and hold no special authority.
+\end{description}
+
+\subsection{Adversaries}\label{sec:model-adv}
+
+We consider adversaries that are classical or quantum and either rational or
+Byzantine.
+\begin{itemize}
+  \item \emph{Quantum adversaries} have generic speed-ups: Grover search
+        against preimages and brute-force secrets~\cite{grover1996}, and
+        collision search costing about $2^{n/3}$ for an $n$-bit hash in the
+        BHT model~\cite{bht1998}, or $2^{2n/5}$ without large quantum
+        memory~\cite{cns2017}. We budget for the BHT model wherever a hash
+        protects funds or identities.
+  \item \emph{Mining adversaries} may choose any matrices, reuse work across
+        templates, precompute, withhold, and re-randomize proofs. They may
+        also run kernels that differ from the reference.
+  \item \emph{Network adversaries} relay malformed or malleated data to
+        exhaust bandwidth, memory and verification time.
+  \item \emph{Committee adversaries} hold seats and sign conflicting votes
+        or blocks, withhold votes, vote for useless targets, or lead
+        selectively.
+  \item \emph{Service adversaries} are customers who take results and refuse
+        to pay or dispute in bad faith, and providers who withhold results or
+        over-commit their bonds.
+\end{itemize}
+
+\subsection{Goals}\label{sec:model-goals}
+
+\begin{enumerate}
+  \item[G1] \emph{Work binding.} Work is valid for exactly one template, that
+        is, one parent, ledger anchor, reward recipient, vote key, network and
+        kernel profile.
+  \item[G2] \emph{No free lottery.} No path to an additional winning chance
+        costs less than the credited work, whether by re-randomization,
+        replay or choice of special matrices.
+  \item[G3] \emph{Faithful credit.} The work credited to a certificate does not
+        exceed the multiply-accumulates an honest miner performs for it.
+  \item[G4] \emph{Unforgeable authorization.} Without the key, an output cannot
+        be spent, even by a quantum adversary.
+  \item[G5] \emph{Bounded service risk.} Each party's loss in an order is
+        bounded by terms it signed, and no service-layer party can touch funds
+        outside the order.
+  \item[G6] \emph{Accountable finality without halting.} Two conflicting
+        finalized blocks require a stated share of seats to commit provable
+        offences, and transactions continue to be included as long as anyone
+        mines.
+\end{enumerate}
+Correctness of AI answers is not a goal of consensus. Executing a specified
+computation and producing a correct answer are different properties, and the
+chain verifies only the first.
+
+\subsection{Design rules}\label{sec:model-rules}
+
+Five rules from the protocol design shape the rest of the paper.
+\begin{enumerate}
+  \item \emph{Equal work, equal weight.} A customer order, a provider's own
+        job and order-less mining of the same shape earn the same credit.
+  \item \emph{Issuance belongs to consensus, service revenue to service.}
+        Customer payments never increase issuance, and a customer who rejects
+        a result cannot invalidate a valid block.
+  \item \emph{No self-reported compute.} Device model, TFLOPS, GPU-hours, API
+        counts and model names carry no consensus weight.
+  \item \emph{No elliptic-curve bypass.} No spending path falls back to a
+        classical signature.
+  \item \emph{Arbitration cannot govern the chain.} An arbitrator acts only on
+        the order and bond that chose it.
+\end{enumerate}
+
+\subsection{Notation}\label{sec:model-notation}
+
+$\Hdom{tag}{x}$ is the domain-separated SHA-384 of \cref{eq:taggedhash}, with
+48-byte outputs, and $\Hshort{tag}{x}$ is its SHA-256 counterpart, with 32-byte
+outputs. $\parallel$ is concatenation. Integers are
+little-endian unless marked otherwise; the header target is big-endian.
+Amounts are integers in atomic units, $1~\bomx = 10^8$. Consensus code uses no
+floating point and checks every amount operation for overflow. Matrices are
+$\mA\in\mathbb{Z}^{m\times k}$ and $\mB\in\mathbb{Z}^{k\times n}$, with rank
+parameter $r$ and an $h\times w$ output tile ($8\times8$).

@@ -1,0 +1,18 @@
+[package]
+name = "bombyx-primitives"
+description = "Bombyx consensus primitives: domain-separated hashes, amounts, emission schedule, difficulty, and work"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2.workspace = true
+primitive-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+
+[lints]
+workspace = true

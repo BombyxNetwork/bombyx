@@ -1,0 +1,75 @@
+\section{The Service Layer}\label{sec:service}
+
+\subsection{Workloads}
+
+The initial service consists of four tool-oriented workloads: chain queries,
+historical summaries, code summaries and structured extraction. The baseline
+model is Qwen3-1.7B in non-thinking mode, from the Qwen3 family~\cite{S7}.
+These tasks supply material in the input and request a bounded response.
+These input-heavy tasks suit inference mining: about 76\% of their FLOPs are minable (\cref{sec:mining-coverage}).
+
+\subsection{Reviewable inputs}
+
+A model manifest uses canonical JSON and records the weights and tokenizer
+hashes, runtime, quantization, kernel profile, decoding configuration, limits,
+evaluation-set hash and prices. These fields specify the model configuration
+and metering context offered to the customer.
+
+The customer bridge fetches tool data at upload time. It pins the chain-tip
+height, block identifier and source commit, renders the data into messages
+using canonical JSON, and only then requests a quote and signs. The rendered
+tool data is therefore bound by the input commitment. The gateway and
+provider receive the resulting standard rows.
+Pinning identifies the material supplied to inference; it does not establish
+that the generated answer is correct. The certificate's scope remains the
+winning computation tile described in \cref{sec:pouw-cert}.
+
+\subsection{Pricing}
+
+The preauthorization equals the quote, with output charged at the requested
+output limit. A receipt instead meters actual output and cannot exceed that
+quote. The tokenizer is bound, so either party can recompute the token count.
+This separates the amount authorized before execution from the amount
+recorded after execution.
+
+\subsection{Channelized escrow}
+
+Opening an order creates an \texttt{OrderEscrow} and a bound
+\texttt{BondSlice}. The parties then exchange off-chain
+\texttt{MicrobatchAuth} messages and monotonically increasing cumulative
+\texttt{Receipt} records. An optional checkpoint settles the receipted amount to the provider on chain
+while the order stays open; cooperative close settles the remainder and
+refunds the unused budget. Without a checkpoint, the normal path
+uses only two on-chain transactions: opening and closing.
+The order identifier is
+\[
+\mathit{order\_id} = \Hdom{order-id}{\mathit{terms}
+  \parallel \mathit{first\_input\_position}},
+\]
+and order-transaction outputs must begin with the prefix prescribed by
+consensus.
+
+Unilateral close enters a challenge period. If a customer refuses to sign,
+the provider can instead post an on-chain delivery claim, followed by a
+review window and, if disputed, arbitration. A dispute locks the deposit set in the order's terms, which goes to the provider
+if the ruling favours the provider and back to the customer otherwise. If
+arbitration times out, the pending batch is refunded to the customer. All
+deadlines are mining heights (\cref{tab:heights}).
+\Cref{fig:order-fsm} separates these paths from cooperative close.
+
+\input{figures/fig-order-fsm}
+
+Consensus enforces the settlement split: 97\% to the provider, 2\% as a
+mandatory fee paid to coinbase, and 1\% to the development fund. For a cumulative settled amount $c$ in atomic units, the miner's cumulative
+share is $\lceil 2c/100\rceil$, the fund's is $\lfloor c/100\rfloor$, and the
+provider receives the rest; each settlement pays the difference from the
+previous totals. Splitting work into small batches therefore neither avoids nor
+adds fees. Refunds, deposits and released bonds pay no order fee.
+
+\subsection{Trust boundaries}
+
+The arbitrator rules only on a disputed batch, and may award the customer a
+penalty from the bond up to a limit fixed when the order opened. It has no
+authority over any other funds, over block rewards or over consensus.
+Consensus checks the order's settlement rules and the PoUW certificate;
+it does not verify the correctness of an AI answer. Service disputes and block validity are independent: neither can change the other.

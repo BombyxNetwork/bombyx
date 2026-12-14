@@ -1,0 +1,86 @@
+\section{Background and Related Work}\label{sec:related}
+
+\paragraph{Proof of work.} Hashcash~\cite{hashcash} and Bitcoin~\cite{nakamoto2008}
+price block production in hash evaluations. The work is easy to verify, and its result has no use outside consensus.
+
+\paragraph{Useful work.} Primecoin~\cite{primecoin2013} makes the search
+output a mathematical object (chains of primes) without changing the
+lottery's structure. Ofelimos~\cite{ofelimos2022} gives a provably secure
+proof of useful work for a class of local-search problems. Komargodski and
+Weinstein~\cite{S3} build proof of useful work from \emph{arbitrary} matrix
+multiplication. The miner adds low-rank noise derived from a challenge,
+computes the noised product, and wins according to a hash of the full
+transcript of intermediate blocks. The noise can be removed at low cost, so
+the product of the miner's own matrices is recovered. Security rests on an
+asymptotic assumption about computing the transcript of random rank-$r$
+products, with uniformly random noise in the reduction. Pearl~\cite{S4,S5,S6}
+implements a variant of this construction with a STARK-based certificate and
+inference integration, and is the code base we fork (\cref{app:pearl}).
+
+\paragraph{Comparison with Pearl.} \Cref{tab:pearl} lists where Bombyx
+departs from the pinned Pearl implementation and why.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Bombyx relative to the pinned Pearl implementation.}
+\label{tab:pearl}
+\begin{tabular}{@{}p{.2\linewidth}p{.35\linewidth}p{.37\linewidth}@{}}
+\toprule
+Aspect & Pearl & Bombyx \\
+\midrule
+Arithmetic & v2: int7 (deployed); v4: FP8 that reproduces H100 and B200
+tensor-core accumulation in the circuit & int7 only; new devices need a new
+miner kernel, not a new circuit \\
+Denoising & GPU path in fp16, not bit-exact & Integer, bit-identical to plain
+int7 GEMM \\
+Noise and credit & Sparse $\pm1$ factors; rank $\ge128$; credit charges
+128 per checkpoint & Segment permutations (full rank); rank $\ge 64$; credit
+$\min(r,128)$ per checkpoint \\
+Certificate field & Quadratic extension (quantum ceiling $\approx$52 bits);
+outer hash BLAKE3 truncated to 27 bytes & Quartic extension; 384-bit inner
+and outer digests (\cref{tab:ledger}) \\
+Block identifier & SHA256d of a 108-byte header & 48-byte SHA-384 over a
+392-byte header \\
+Authorization & Taproot (Schnorr), with optional XMSS path (stateful, 32
+signatures per key) & ML-DSA-87 only; no elliptic-curve path \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Verifiable machine learning.} Two other lines of work make
+machine-learning computation checkable. Refereed-delegation systems such as Verde~\cite{S9} use reproducible operators so that a referee can settle
+a dispute by re-executing only the disputed step. Zero-knowledge machine
+learning proves an entire inference in a succinct proof, at a proving cost
+far above that of the inference itself. Bombyx does neither. Consensus
+certifies one tile of work per block, and execution of the service is
+settled by the order's dispute process. The two guarantees are kept separate
+on purpose (\cref{sec:model-goals}).
+
+\paragraph{Finality on top of proof of work.} ByzCoin~\cite{byzcoin2016}
+forms a consensus group from the miners of recent blocks, which then agrees
+on transactions by collective signing. Casper FFG~\cite{casperffg} finalizes
+checkpoints of a block chain when two thirds of a validator set vote for
+consecutive links, and punishes double and surround votes. Bombyx combines the
+two ideas: the committee consists of the miners of the last 401 blocks, and
+finality follows the FFG checkpoint rule with checkpoints that are (block,
+slot) pairs. Unlike a consensus group that must agree before a block is
+produced, the committee never blocks the ledger, and a branch that lacks
+votes for long enough is finalized at a lower threshold or by depth
+(\cref{sec:finality}).
+
+\paragraph{Post-quantum signatures and attacks.} ML-DSA~\cite{S1} and
+SLH-DSA~\cite{S2} are the NIST standards for lattice-based and stateless
+hash-based signatures. On the consensus side, Grover search gives a quadratic
+speed-up for hash-based proof of work, which current quantum gate speeds
+offset~\cite{aggarwal2018}. Bailey and Sattath~\cite{S11} show that a small
+quantum miner can exploit difficulty adjustment. Both concern the lottery,
+not the signatures, and we treat them in \cref{sec:sec-quantum}.
+
+\paragraph{Economics and usefulness.} Pass~\cite{S10} models a competitive
+equilibrium for proof of useful work. Basu~\cite{S12} measures the deployed Pearl network and
+reports that its dominant mining software performs no inference, because the
+protocol accepts arbitrary matrices. Bombyx accepts arbitrary matrices too.
+Our response is to remove the cost advantage of degenerate ones
+(\cref{sec:sec-shortcuts}) and to treat the paid share of block-producing
+computation as a quantity to measure and publish (\cref{sec:limits}).

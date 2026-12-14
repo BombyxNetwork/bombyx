@@ -1,0 +1,548 @@
+use std::collections::HashMap;
+
+use bombyx_chain::{Chain, ChainError, SigMemo};
+use bombyx_primitives::{Amount, Hash48};
+use bombyx_tx::{OutPoint, Transaction, TxError};
+
+pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MIN_FEE_PER_BYTE: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MempoolError {
+    #[error("coinbase cannot be relayed")]
+    Coinbase,
+    #[error("already in mempool")]
+    Known,
+    #[error("malformed: {0}")]
+    Sanity(#[from] TxError),
+    #[error("input {0:?} already spent by a mempool transaction")]
+    Conflict(OutPoint),
+    #[error("input {0:?} not found in confirmed UTXO set")]
+    Missing(OutPoint),
+    #[error("rejected by chain rules: {0}")]
+    Chain(#[from] ChainError),
+    #[error("fee {fee} below minimum {min} for {size} bytes")]
+    FeeTooLow { fee: u64, min: u64, size: usize },
+    #[error("mempool full and fee rate not high enough")]
+    Full,
+}
+
+impl MempoolError {
+    pub fn is_benign(&self) -> bool {
+        !matches!(self, Self::Sanity(_) | Self::Coinbase)
+    }
+}
+
+struct Entry {
+    tx: Transaction,
+    size: usize,
+    fee: Amount,
+    seq: u64,
+    sigs: SigMemo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub txid: Hash48,
+    pub fee: Amount,
+    pub size: usize,
+    evict: Vec<Hash48>,
+    sigs: SigMemo,
+}
+
+fn rate_lt(a: (Amount, usize), b: (Amount, usize)) -> bool {
+    u128::from(a.0.atoms()) * (b.1 as u128) < u128::from(b.0.atoms()) * (a.1 as u128)
+}
+
+pub struct Mempool {
+    txs: HashMap<Hash48, Entry>,
+    wtx: HashMap<Hash48, Hash48>,
+    spends: HashMap<OutPoint, Hash48>,
+    bytes: usize,
+    max_bytes: usize,
+    seq: u64,
+}
+
+impl Default for Mempool {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_BYTES)
+    }
+}
+
+impl Mempool {
+    pub fn new(max_bytes: usize) -> Self {
+        Self { txs: HashMap::new(), wtx: HashMap::new(), spends: HashMap::new(), bytes: 0, max_bytes, seq: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.txs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.txs.is_empty()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn contains(&self, txid: &Hash48) -> bool {
+        self.txs.contains_key(txid)
+    }
+
+    pub fn spends(&self, op: &OutPoint) -> bool {
+        self.spends.contains_key(op)
+    }
+
+    pub fn get(&self, txid: &Hash48) -> Option<&Transaction> {
+        self.txs.get(txid).map(|e| &e.tx)
+    }
+
+    pub fn get_wtx(&self, wtxid: &Hash48) -> Option<&Transaction> {
+        self.wtx.get(wtxid).and_then(|id| self.get(id))
+    }
+
+    pub fn accept(&mut self, chain: &Chain, tx: Transaction) -> Result<Hash48, MempoolError> {
+        self.accept_memo(chain, tx, None)
+    }
+
+    fn accept_memo(&mut self, chain: &Chain, tx: Transaction, memo: Option<&SigMemo>) -> Result<Hash48, MempoolError> {
+        let c = self.check_memo(chain, &tx, memo)?;
+        for id in &c.evict {
+            self.remove(id);
+        }
+        for op in tx.spent_outpoints() {
+            self.spends.insert(op, c.txid);
+        }
+        self.bytes += c.size;
+        self.seq += 1;
+        self.wtx.insert(tx.wtxid(), c.txid);
+        self.txs.insert(c.txid, Entry { tx, size: c.size, fee: c.fee, seq: self.seq, sigs: c.sigs });
+        Ok(c.txid)
+    }
+
+    pub fn check(&self, chain: &Chain, tx: &Transaction) -> Result<Checked, MempoolError> {
+        self.check_memo(chain, tx, None)
+    }
+
+    fn check_memo(&self, chain: &Chain, tx: &Transaction, memo: Option<&SigMemo>) -> Result<Checked, MempoolError> {
+        if tx.is_coinbase() {
+            return Err(MempoolError::Coinbase);
+        }
+        let txid = tx.txid();
+        if self.txs.contains_key(&txid) {
+            return Err(MempoolError::Known);
+        }
+        tx.check_sanity()?;
+        let size = tx.encode().len();
+        let ops = tx.spent_outpoints();
+        if let Some(op) = ops.iter().find(|op| self.spends.contains_key(op)) {
+            return Err(MempoolError::Conflict(*op));
+        }
+        let height = chain.tip()?.1.mining_height;
+        let mut spent = Vec::with_capacity(ops.len());
+        for op in &ops {
+            spent.push(chain.utxo(op)?.ok_or(MempoolError::Missing(*op))?);
+        }
+        let (fee, sigs) = chain.check_tx_memo(0, tx, &spent, height, memo)?;
+        let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
+        if let Some(byte_fee) = bombyx_chain::byte_fee(tx, fee)
+            && byte_fee < min
+        {
+            return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
+        }
+        let evict = self.plan_eviction(fee, size)?;
+        Ok(Checked { txid, fee, size, evict, sigs })
+    }
+
+    fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {
+        if size > self.max_bytes {
+            return Err(MempoolError::Full);
+        }
+        let mut need = (self.bytes + size).saturating_sub(self.max_bytes);
+        if need == 0 {
+            return Ok(vec![]);
+        }
+        let mut cands: Vec<(&Hash48, &Entry)> =
+            self.txs.iter().filter(|(_, e)| rate_lt((e.fee, e.size), (fee, size))).collect();
+        cands.sort_by(|(_, a), (_, b)| {
+            if rate_lt((a.fee, a.size), (b.fee, b.size)) {
+                std::cmp::Ordering::Less
+            } else if rate_lt((b.fee, b.size), (a.fee, a.size)) {
+                std::cmp::Ordering::Greater
+            } else {
+                b.seq.cmp(&a.seq)
+            }
+        });
+        let mut out = Vec::new();
+        for (id, e) in cands {
+            out.push(*id);
+            need = need.saturating_sub(e.size);
+            if need == 0 {
+                return Ok(out);
+            }
+        }
+        Err(MempoolError::Full)
+    }
+
+    fn remove(&mut self, txid: &Hash48) -> Option<Transaction> {
+        let e = self.txs.remove(txid)?;
+        self.wtx.remove(&e.tx.wtxid());
+        for op in e.tx.spent_outpoints() {
+            self.spends.remove(&op);
+        }
+        self.bytes -= e.size;
+        Some(e.tx)
+    }
+
+    pub fn resync(&mut self, chain: &Chain, reconnect: Vec<Transaction>) -> (usize, Vec<Hash48>) {
+        let mut old: Vec<Entry> = self.txs.drain().map(|(_, e)| e).collect();
+        old.sort_by_key(|e| e.seq);
+        self.wtx.clear();
+        self.spends.clear();
+        self.bytes = 0;
+        let readded: Vec<Hash48> = reconnect.into_iter().filter_map(|tx| self.accept(chain, tx).ok()).collect();
+        let mut dropped = 0;
+        for e in old {
+            match self.accept_memo(chain, e.tx, Some(&e.sigs)) {
+                Ok(_) | Err(MempoolError::Known) => {}
+                Err(_) => dropped += 1,
+            }
+        }
+        (dropped, readded)
+    }
+
+    pub fn select(&self, max_bytes: usize, max_fuel: u64) -> Vec<Transaction> {
+        let mut all: Vec<&Entry> = self.txs.values().collect();
+        all.sort_by(|a, b| {
+            if rate_lt((b.fee, b.size), (a.fee, a.size)) {
+                std::cmp::Ordering::Less
+            } else if rate_lt((a.fee, a.size), (b.fee, b.size)) {
+                std::cmp::Ordering::Greater
+            } else {
+                a.seq.cmp(&b.seq)
+            }
+        });
+        let mut used = 0usize;
+        let mut fuel = 0u64;
+        let mut out = Vec::new();
+        for e in all {
+            let f = fuel.saturating_add(e.tx.block_fuel());
+            if used + e.size <= max_bytes && f <= max_fuel {
+                used += e.size;
+                fuel = f;
+                out.push(e.tx.clone());
+            }
+        }
+        out
+    }
+
+    pub fn txids(&self) -> Vec<Hash48> {
+        self.txs.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bombyx_chain::testkit;
+    use bombyx_consensus::SignedTBlock;
+    use bombyx_crypto::{Address, Keypair, SpendPolicy};
+    use bombyx_primitives::ATOMS_PER_BOMX;
+    use bombyx_tx::order::{avail_msg, batch_msg, order_id};
+    use bombyx_tx::{
+        BatchAuth, BondLock, EscrowLock, Lock, OrderAction, OrderTerms, Pending, TxOut, authorize, build_signed_transfer,
+    };
+
+    fn kp(i: u8) -> Keypair {
+        Keypair::from_seed(&[i; 32])
+    }
+    fn addr(k: &Keypair) -> Address {
+        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    }
+    fn amt(a: u64) -> Amount {
+        Amount::from_atoms(a).unwrap()
+    }
+    fn height(c: &Chain) -> u64 {
+        c.tip().unwrap().1.mining_height
+    }
+    fn mine(c: &Chain, txs: Vec<Transaction>) -> SignedTBlock {
+        testkit::extend(c, &addr(&kp(9)), txs)
+    }
+    fn funded(n: u8) -> Chain {
+        let c = testkit::chain();
+        for i in 1..=n {
+            testkit::extend(&c, &addr(&kp(i)), vec![]);
+        }
+        for _ in 0..c.params().coinbase_maturity {
+            mine(&c, vec![]);
+        }
+        c
+    }
+    fn coin(c: &Chain, k: &Keypair) -> (OutPoint, TxOut) {
+        let (op, e) = c.spendable(&addr(k), height(c)).unwrap().into_iter().max_by_key(|(_, e)| e.out.value).unwrap();
+        (op, e.out)
+    }
+    fn pay(c: &Chain, from: &Keypair, to: &Address, fee: u64) -> Transaction {
+        let (op, out) = coin(c, from);
+        let change = out.value.atoms() - ATOMS_PER_BOMX - fee;
+        build_signed_transfer(
+            &c.params().chain_id,
+            &[(op, out, from)],
+            vec![TxOut::pay(amt(ATOMS_PER_BOMX), *to), TxOut::pay(amt(change), addr(from))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn contract_calls_fee_policy_and_fuel_budget() {
+        use bombyx_tx::{CallBody, TxIn, placeholder_witness, sign_inputs};
+        let c = funded(2);
+        let mut mp = Mempool::default();
+        let call = |k: &Keypair, fee: u64| {
+            let (op, out) = coin(&c, k);
+            let body = CallBody { program: bombyx_primitives::Hash32([9; 32]), accounts: vec![], data: vec![], deposit: None, fuel_limit: 100_000, fuel_price: 1 };
+            let change = out.value.atoms() - fee;
+            let mut tx = Transaction::Call {
+                funding: vec![TxIn { prev: op, witness: placeholder_witness(k).unwrap() }],
+                call: body,
+                outputs: vec![TxOut::pay(amt(change), addr(k))],
+            };
+            sign_inputs(&c.params().chain_id, &mut tx, &[out], &[k]).unwrap();
+            tx
+        };
+        let size = call(&kp(1), 0).encode().len() as u64;
+        assert!(matches!(mp.accept(&c, call(&kp(1), 100_000 + size - 1)), Err(MempoolError::FeeTooLow { .. })));
+        mp.accept(&c, call(&kp(1), 100_000 + size)).unwrap();
+        mp.accept(&c, call(&kp(2), 100_000 + size)).unwrap();
+        assert_eq!(mp.select(1 << 20, 150_000).len(), 1);
+        let both = mp.select(1 << 20, 200_000);
+        assert_eq!(both.len(), 2);
+        let b = mine(&c, both);
+        let r = c.receipts(&b.id()).unwrap().unwrap();
+        assert!(r.len() == 2 && r.iter().all(|r| !r.ok), "missing program: execution fails but the tx is valid");
+        mp.resync(&c, vec![]);
+        assert!(mp.is_empty());
+    }
+
+    #[test]
+    fn accept_rules() {
+        let c = funded(2);
+        let mut mp = Mempool::default();
+        let (a, b) = (kp(1), kp(2));
+        let tx = pay(&c, &a, &addr(&b), 20_000);
+        let id = mp.accept(&c, tx.clone()).unwrap();
+        assert!(mp.contains(&id) && mp.len() == 1 && mp.bytes() == tx.encode().len());
+        assert_eq!(mp.accept(&c, tx.clone()), Err(MempoolError::Known));
+        let dbl = pay(&c, &a, &addr(&kp(7)), 30_000);
+        assert!(matches!(mp.accept(&c, dbl), Err(MempoolError::Conflict(_))));
+        let low = pay(&c, &b, &addr(&a), 100);
+        assert!(matches!(mp.accept(&c, low), Err(MempoolError::FeeTooLow { .. })));
+        let tip = c.block_at(c.tip().unwrap().1.ledger_height).unwrap().unwrap();
+        let cb = &tip.mined[0].coinbase;
+        let op = OutPoint { txid: cb.txid(), index: 0 };
+        let out = cb.outputs()[0].clone();
+        let change = out.value.atoms() - ATOMS_PER_BOMX - 20_000;
+        let unsettled = build_signed_transfer(&c.params().chain_id, &[(op, out, &kp(9))], vec![
+            TxOut::pay(amt(ATOMS_PER_BOMX), addr(&a)),
+            TxOut::pay(amt(change), addr(&kp(9))),
+        ])
+        .unwrap();
+        assert!(matches!(mp.accept(&c, unsettled), Err(MempoolError::Missing(_))));
+        let mut bad = pay(&c, &b, &addr(&a), 20_000);
+        bad.signed_inputs_mut()[0].prev.index = 7;
+        assert!(matches!(mp.accept(&c, bad), Err(MempoolError::Missing(_))));
+        let mut bad = pay(&c, &b, &addr(&a), 20_000);
+        let sig = &mut bad.signed_inputs_mut()[0].witness.sigs[0].1;
+        let mut raw = *sig.as_bytes();
+        raw[10] ^= 1;
+        *sig = bombyx_crypto::Signature::from_bytes(&raw).unwrap();
+        assert!(matches!(mp.accept(&c, bad), Err(MempoolError::Chain(ChainError::BadSignature { .. }))));
+        let cb = c.block_at(1).unwrap().unwrap().mined[0].coinbase.clone();
+        assert_eq!(mp.accept(&c, cb), Err(MempoolError::Coinbase));
+        assert_eq!(mp.len(), 1);
+    }
+
+    #[test]
+    fn inclusion_and_reorg_refill() {
+        let c = funded(2);
+        let mut mp = Mempool::default();
+        let (a, b) = (kp(1), kp(2));
+        let t1 = pay(&c, &a, &addr(&b), 20_000);
+        let t2 = pay(&c, &b, &addr(&a), 20_000);
+        mp.accept(&c, t1.clone()).unwrap();
+        mp.accept(&c, t2.clone()).unwrap();
+        let fork = c.tip().unwrap().0;
+        let blk = mine(&c, mp.select(1 << 20, u64::MAX).into_iter().filter(|t| t.txid() == t1.txid()).collect());
+        assert_eq!(mp.resync(&c, vec![]).0, 1);
+        assert!(!mp.contains(&t1.txid()) && mp.contains(&t2.txid()));
+        let side = testkit::side_branch(&c, &fork, 2, &addr(&kp(8)));
+        assert!(matches!(c.accept_tblock(&side[0], testkit::NOW).unwrap(), bombyx_chain::AcceptOutcome::SideChain));
+        assert!(matches!(c.accept_tblock(&side[1], testkit::NOW).unwrap(), bombyx_chain::AcceptOutcome::NewTip { disconnected: 1 }));
+        assert_eq!(mp.resync(&c, blk.txs.clone()), (0, vec![t1.txid()]));
+        assert!(mp.contains(&t1.txid()) && mp.contains(&t2.txid()));
+        let txs = mp.select(1 << 20, u64::MAX);
+        assert_eq!(txs.len(), 2);
+        mine(&c, txs);
+        assert_eq!(mp.resync(&c, vec![]).0, 2);
+        assert!(mp.is_empty() && mp.bytes() == 0);
+    }
+
+    #[test]
+    fn eviction_by_fee_rate() {
+        let c = funded(4);
+        let ks: Vec<Keypair> = (1..=4).map(kp).collect();
+        let txs: Vec<Transaction> = [20_000u64, 40_000, 30_000, 50_000]
+            .iter()
+            .zip(&ks)
+            .map(|(f, k)| pay(&c, k, &addr(&kp(9)), *f))
+            .collect();
+        let size = txs[0].encode().len();
+        assert!(txs.iter().all(|t| t.encode().len() == size));
+        let mut mp = Mempool::new(3 * size);
+        for t in &txs[..3] {
+            mp.accept(&c, t.clone()).unwrap();
+        }
+        mp.accept(&c, txs[3].clone()).unwrap();
+        assert!(!mp.contains(&txs[0].txid()) && mp.len() == 3);
+        let mut mp2 = Mempool::new(3 * size);
+        for t in &txs[1..] {
+            mp2.accept(&c, t.clone()).unwrap();
+        }
+        let before = mp2.txids().len();
+        assert_eq!(mp2.accept(&c, txs[0].clone()), Err(MempoolError::Full));
+        assert_eq!(mp2.len(), before);
+        let sel: Vec<Hash48> = mp.select(2 * size, u64::MAX).iter().map(Transaction::txid).collect();
+        assert_eq!(sel, vec![txs[3].txid(), txs[1].txid()]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn resync_10k_uses_sig_memo() {
+        use std::time::Instant;
+        const N: usize = 10_000;
+        const PER_SPLIT: usize = 3_500;
+        const VALUE: u64 = 20_000;
+        let c = funded(3);
+        let owner = kp(7);
+        let mut coins = Vec::new();
+        let mut splits = Vec::new();
+        for i in 1..=3u8 {
+            let k = kp(i);
+            let (op, out) = coin(&c, &k);
+            let n = PER_SPLIT.min(N - coins.len());
+            let mut outs = vec![TxOut::pay(amt(VALUE), addr(&owner)); n];
+            outs.push(TxOut::pay(amt(out.value.atoms() - VALUE * n as u64 - 1_000_000), addr(&k)));
+            let tx = build_signed_transfer(&c.params().chain_id, &[(op, out, &k)], outs).unwrap();
+            let id = tx.txid();
+            coins.extend((0..n).map(|j| (OutPoint { txid: id, index: j as u16 }, TxOut::pay(amt(VALUE), addr(&owner)))));
+            splits.push(tx);
+        }
+        assert_eq!(coins.len(), N);
+        mine(&c, splits);
+        let txs: Vec<Transaction> = coins
+            .into_iter()
+            .map(|(op, out)| {
+                let outs = vec![TxOut::pay(amt(VALUE - 10_000), addr(&kp(8)))];
+                build_signed_transfer(&c.params().chain_id, &[(op, out, &owner)], outs).unwrap()
+            })
+            .collect();
+        let mut mp = Mempool::new(usize::MAX / 2);
+        let t = Instant::now();
+        for tx in txs {
+            mp.accept(&c, tx).unwrap();
+        }
+        let full = t.elapsed();
+        mine(&c, vec![]);
+        let t = Instant::now();
+        assert_eq!(mp.resync(&c, vec![]), (0, vec![]));
+        let cached = t.elapsed();
+        assert_eq!(mp.len(), N);
+        let ratio = full.as_secs_f64() / cached.as_secs_f64();
+        eprintln!("resync {N} txs: full {full:?}, memo {cached:?}, speedup {ratio:.1}x");
+        assert!(ratio >= 10.0, "speedup {ratio:.1}x < 10x");
+    }
+
+    #[test]
+    fn order_action_expires_by_height() {
+        let c = funded(2);
+        let (cust, prov, gw, arb) = (kp(1), kp(2), kp(4), kp(5));
+        let bomx = |v: u64| amt(v * ATOMS_PER_BOMX);
+        let terms = OrderTerms {
+            customer: addr(&cust),
+            provider: addr(&prov),
+            gateway: addr(&gw),
+            arbitrator: addr(&arb),
+            budget: bomx(5),
+            bond_required: bomx(2),
+            dispute_deposit: bomx(1),
+            max_penalty: bomx(1),
+            challenge_blocks: 5,
+            review_blocks: 3,
+            arb_blocks: 4,
+        };
+        let (cop, cout) = coin(&c, &cust);
+        let (pop, pout) = coin(&c, &prov);
+        let oid = order_id(&terms, &cop);
+        let esc = EscrowLock {
+            order_id: oid,
+            terms,
+            settled: Amount::ZERO,
+            seq: 0,
+            penalty: Amount::ZERO,
+            closing: None,
+            pending: None,
+        };
+        let chain_id = c.params().chain_id;
+        let open = build_signed_transfer(
+            &chain_id,
+            &[(cop, cout.clone(), &cust), (pop, pout.clone(), &prov)],
+            vec![
+                TxOut { value: terms.budget, lock: Lock::escrow(esc) },
+                TxOut { value: bomx(2), lock: Lock::Bond(BondLock { provider: terms.provider, order: Some(oid) }) },
+                TxOut::pay(cout.value.checked_sub(bomx(5)).unwrap(), addr(&cust)),
+                TxOut::pay(pout.value.checked_sub(bomx(2)).unwrap(), addr(&prov)),
+            ],
+        )
+        .unwrap();
+        let escrow_in = OutPoint { txid: open.txid(), index: 0 };
+        mine(&c, vec![open]);
+
+        let deliver_by = height(&c);
+        let (seq, price, input, result) = (1, bomx(1), Hash48([1; 48]), Hash48([0xEE; 48]));
+        let batch = BatchAuth {
+            seq,
+            cumulative: price,
+            price,
+            deliver_by,
+            input_commitment: input,
+            auth: authorize(&cust, &batch_msg(&chain_id, &oid, seq, price, price, deliver_by, &input)).unwrap(),
+        };
+        let gateway = authorize(&gw, &avail_msg(&chain_id, &oid, seq, &result)).unwrap();
+        let pending = Pending {
+            seq,
+            cumulative: price,
+            price,
+            input_commitment: input,
+            result_commitment: result,
+            review_deadline: height(&c) + bombyx_orders::ANCHOR_WINDOW_BLOCKS + 3,
+            arb_deadline: None,
+        };
+        let deliver = Transaction::Order {
+            escrow_in,
+            bond_in: None,
+            action: OrderAction::Deliver { batch, result_commitment: result, gateway, receipt: None, anchor: height(&c) },
+            funding: vec![],
+            outputs: vec![TxOut { value: terms.budget, lock: Lock::escrow(EscrowLock { pending: Some(pending), ..esc }) }],
+        };
+        let mut mp = Mempool::default();
+        mp.accept(&c, deliver.clone()).unwrap();
+        mine(&c, vec![]);
+        assert_eq!(mp.resync(&c, vec![]).0, 1);
+        assert!(mp.is_empty());
+        assert!(matches!(
+            mp.accept(&c, deliver),
+            Err(MempoolError::Chain(ChainError::Order { err: bombyx_orders::OrderError::DeliveryLate, .. }))
+        ));
+    }
+}

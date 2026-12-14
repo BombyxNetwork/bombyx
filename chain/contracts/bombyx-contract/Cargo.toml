@@ -1,0 +1,10 @@
+[package]
+name = "bombyx-contract"
+description = "Bombyx contract SDK: host functions, account handles, PDA, CPI, codecs, and entry macros (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+alloc = []

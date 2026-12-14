@@ -1,0 +1,18 @@
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[name=r,width=.49\linewidth,height=50mm,xmin=0,xmax=15,ymin=0,ymax=11,
+      xlabel={Era (about one year)},ylabel={Block reward (\bomx)},axis lines*=left,
+      label style={font=\small},tick label style={font=\small}]
+      \addplot[const plot,thick,black!75] coordinates {(0,10.0000) (1,8.0000) (2,6.4000) (3,5.1200) (4,4.0960) (5,3.2768) (6,2.6214) (7,2.0972) (8,1.6777) (9,1.3422) (10,1.0737) (11,1.0000) (12,1.0000) (13,1.0000) (14,1.0000) (15,1)};
+    \end{axis}
+    \begin{axis}[at={(r.outer east)},anchor=outer west,xshift=3mm,width=.49\linewidth,height=50mm,xmin=0,xmax=15,ymin=0,ymax=14,
+      xlabel={Eras elapsed},ylabel={Issued (million)},axis lines*=left,
+      label style={font=\small},tick label style={font=\small}]
+      \addplot[thick,black!75] coordinates {(0,0) (1,2.6280) (2,4.7304) (3,6.4123) (4,7.7579) (5,8.8343) (6,9.6954) (7,10.3843) (8,10.9355) (9,11.3764) (10,11.7291) (11,12.0113) (12,12.2741) (13,12.5369) (14,12.7997) (15,13.0625)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Candidate issuance: block reward (left) and total \bomx{} issued (right). The reward falls by 20\% per era to a perpetual
+  1~\bomx{} per block.}
+  \label{fig:issuance}
+\end{figure}

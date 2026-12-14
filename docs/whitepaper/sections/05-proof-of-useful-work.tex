@@ -1,0 +1,368 @@
+\section{Proof of Useful Work}\label{sec:pouw}
+\epigraph{Unreel the silk, open the cocoon.}
+
+Bombyx instantiates the matrix-multiplication proof of useful work of
+Komargodski and Weinstein~\cite{S3} through a fork of the Pearl
+\texttt{zk-pow} v2 integer circuit~\cite{S4,S5}. This section
+specifies the construction as enforced at kernel profile~4 with certificate
+version \texttt{0x0005}. It covers how work is bound to a block (\cref{sec:pouw-binding}),
+how noise is generated (\cref{sec:pouw-noise}), how a certificate is credited
+(\cref{sec:pouw-credit}), how the useful product is recovered
+(\cref{sec:pouw-denoise}), what the certificate proves and at what security
+level (\cref{sec:pouw-cert}), and how difficulty, issuance and pooled mining
+are layered on top (\cref{sec:pouw-daa,sec:pouw-issuance,sec:pouw-pool}).
+
+\subsection{Overview}\label{sec:pouw-overview}
+
+A mining attempt takes an integer matrix product
+$\mC = \mA\mB$ with $\mA\in\mathbb{Z}^{m\times k}$ (activations) and
+$\mB^\top\in\mathbb{Z}^{n\times k}$ (weights), all entries in the int7 range
+$[-64,64]$. The miner
+\begin{enumerate}
+  \item commits to the rows of $\mA$ and $\mB^\top$ with keyed-BLAKE3 Merkle
+        trees whose key is derived from the block challenge;
+  \item derives low-rank noise $\mE_A,\mE_B$ from those commitments;
+  \item computes the noised product $(\mA+\mE_A)(\mB+\mE_B)$ and, along the
+        inner dimension, records a \emph{transcript} of every $8\times 8$ output
+        tile at each of the $k/r$ checkpoints;
+  \item hashes each tile transcript into a lottery value $J$ and checks it
+        against a target scaled by the work credited to that tile;
+  \item on a win, produces a transparent certificate that the transcript was
+        computed correctly from the committed matrices; and
+  \item in every case, removes the noise exactly to obtain $\mC$, which is the
+        output of the inference layer being served.
+\end{enumerate}
+Only step~5 touches the chain. Steps~1--4 and~6 run on the miner's device, and
+the consensus rules do not depend on the device that ran them
+(\cref{sec:mining}). \Cref{fig:mining-flow} shows the data flow.
+
+\input{figures/fig-mining-flow}
+
+\subsection{Binding work to a block}\label{sec:pouw-binding}
+
+\begin{definition}[Base header, header, challenge, block identifier]
+The \emph{base header} of a mining block is the 344-byte string
+\begin{align*}
+\mathsf{BH} = {}& \mathit{version}_{\mathrm{u32}} \parallel \mathit{chain\_id}_{48}
+\parallel \mathit{height}_{\mathrm{u64}} \parallel \mathit{parent}_{48}
+\parallel \mathit{anchor}_{48} \parallel \mathit{tx\_root}_{48} \\
+&\parallel \mathit{state\_root}_{48} \parallel \mathit{vote\_key}_{48}
+\parallel \mathit{timestamp}_{\mathrm{u64}} \parallel \mathit{target}_{32}
+\parallel \mathit{kernel\_profile}_{\mathrm{u32}},
+\end{align*}
+with $\mathit{version}=3$ and the target as a 256-bit big-endian integer. The
+\emph{header} is $\mathsf{Hdr} = \mathsf{BH}\parallel \sigma$ (392 bytes), where
+$\sigma$ is the statement commitment defined below. Then
+\[
+\challenge = \Hdom{pouw-challenge}{\mathsf{BH}}, \qquad
+\mathit{block\_id} = \Hdom{block-id}{\mathsf{Hdr}}.
+\]
+\end{definition}
+
+A mining block carries only its coinbase, so $\mathit{tx\_root}$ commits to the
+reward recipient, and its $\mathit{state\_root}$ is zero. $\mathit{anchor}$ is
+the tip of the transaction ledger the miner saw, and $\mathit{vote\_key}$
+identifies the key that will vote for the seat the block earns
+(\cref{sec:finality}). Changing the parent, the anchor, the recipient, the vote
+key, the timestamp, the target, the network or the kernel profile therefore
+changes $\challenge$. Every quantity the miner derives later (Merkle keys, noise
+seeds, the lottery key) depends on $\challenge$, so work done for one template
+has no value for any other.
+
+\paragraph{Mapping into the Pearl circuit.}
+The circuit expects a Bitcoin-style 76-byte header, from which it derives
+$\mathit{job\_key} = \mathrm{BLAKE3}(\text{header}\parallel\text{mining
+configuration})$ and from that all keys and seeds. We feed it
+\begin{gather*}
+\mathit{prev} = \challenge[0..32),\qquad
+\mathit{merkle} = \challenge[32..48)\parallel 0^{16},\\
+\mathit{version}=\mathit{time}=0,\qquad
+\mathit{nbits} = \mathrm{compact}(\mathit{target}),
+\end{gather*}
+so the whole 384-bit challenge enters the circuit without modifying the
+circuit's header handling.
+
+\begin{definition}[Certificate and statement commitment]
+A certificate is $\mathsf{Cert} = (v, \pi)$ with
+$v$ a 16-bit version and $\pi = \mathit{pd}\parallel\mathit{zk}$, where
+$\mathit{pd}$ is the 164-byte public data of the Pearl statement and
+$\mathit{zk}$ the proof. The header carries
+$\sigma = \Hdom{pouw-statement}{v_{\mathrm{le16}}\parallel\mathit{pd}}$.
+\end{definition}
+
+The proof bytes are outside $\mathit{block\_id}$ by design. A prover can
+re-randomise $\mathit{zk}$ for the same witness, but every such proof shares
+$\mathit{pd}$, hence $\sigma$ and $\mathit{block\_id}$, so re-randomisation
+creates neither a new block identity nor a new lottery ticket. Because $v$ is
+inside $\sigma$, public data cannot be replayed under a different version.
+
+\paragraph{Malleated blocks.}
+Excluding the proof from the identifier means an adversary can relay a block
+with a valid header and a corrupted proof under the same identifier, the
+analogue of CVE-2012-2459. Nodes therefore relay, deduplicate and cache by
+$(\mathit{block\_id}, \mathit{cert\_hash})$ with
+$\mathit{cert\_hash} = \Hdom{certificate}{v\parallel\pi}$. A failed proof
+invalidates only that pair, never $\mathit{block\_id}$, and the sending peer is
+scored by bandwidth and verification time. Errors in the header or in
+$\mathit{pd}$ itself, such as a malformed configuration or a value above
+target, are properties of the block and are rejected as such. In neither case
+is the identifier written to a permanent invalid set.
+
+\subsection{Full-rank segment noise}\label{sec:pouw-noise}
+
+The noise has the factored form $\mE_A = \mE_{AL}\mE_{AR}$ and
+$\mE_B = \mE_{BL}\mE_{BR}$ with inner rank $r$. Profile~4 fixes the factors as
+follows.
+
+\begin{itemize}
+  \item $\mE_{AL}\in\mathbb{Z}^{m\times r}$ and
+        $\mE_{BR}\in\mathbb{Z}^{r\times n}$ have entries uniform in $[-64,63]$,
+        sampled as $(\mathit{byte}\mathbin{\&}127)-64$.
+  \item The inner dimension is cut into segments of $r$ consecutive indices.
+        In segment $c$, row $l$ of $\mE_{AR}^\top$ has a single $+1$ in column
+        $\pi_c(l-cr)$, and row $l$ of $\mE_{BL}$ a single $+1$ in column
+        $\rho_c(l-cr)$, where $\pi_c,\rho_c$ are independent permutations of
+        $[0,r)$. A trailing partial segment uses a prefix of its permutation.
+\end{itemize}
+
+\begin{algorithm}[t]
+\caption{Segment permutation $\pi_c$ (profile~4)}\label{alg:perm}
+\begin{algorithmic}[1]
+\Require segment index $c$, rank $r$, seed, label
+\State $\mathit{perm} \gets [0,1,\dots,r-1]$
+\For{$i = r-1$ \textbf{down to} $1$}
+  \State $t \gets c\cdot r + i$
+  \State $x \gets$ little-endian word $t \bmod 8$ of
+         $\mathsf{RandomHash}(\lfloor t/8\rfloor, \mathit{label}, \mathit{seed})$
+         \Comment{32-bit word}
+  \State $j \gets \lfloor (i+1)\cdot x / 2^{32}\rfloor$
+         \Comment{\texttt{mul\_hi\_u32}}
+  \State swap $\mathit{perm}[i]$ and $\mathit{perm}[j]$
+\EndFor
+\State \Return $\mathit{perm}$
+\end{algorithmic}
+\end{algorithm}
+
+\Cref{alg:perm} is a Fisher--Yates shuffle driven by the circuit's existing
+random-word generator. Its slight bias from multiply-high reduction plays no
+role in the argument below, which needs only that each segment is a
+permutation.
+
+\begin{lemma}[Full-rank increments]\label{lem:fullrank}
+For every segment $c$, the contribution of segment $c$ to
+$\mE_{AR}\cdot\mE_{BL}$ is a permutation matrix of size $r\times r$ and hence
+has rank $r$.
+\end{lemma}
+
+\begin{proof}
+Restricted to segment $c$, $\mE_{AR}$ is $P_{\pi_c}^\top$ and $\mE_{BL}$ is
+$P_{\rho_c}$ for permutation matrices $P$. Their product is again a
+permutation matrix.
+\end{proof}
+
+\Cref{lem:fullrank} is what removes the zero-matrix shortcut of
+\cref{sec:sec-shortcuts}. Under the earlier $\pm1$ noise, the per-segment
+increment had rank $r$ minus the number of connected components of a random
+graph, about $0.82r$ on average.
+
+\paragraph{Ranges.} With $\mA,\mB\in[-64,64]$ and noise in $[-64,63]$, every
+noised entry lies in $[-128,127]$. These are exactly the range tables the
+circuit already enforces, so the change from profile~3 to profile~4 modifies
+native noise generation only: the circuit, the verifier cache and the proof
+size are unchanged (\cref{sec:eval}).
+
+\subsection{Transcript, rank and work credit}\label{sec:pouw-credit}
+
+\paragraph{Transcript.} For each complete $8\times 8$ output tile, with row and
+column offsets drawn from the fixed pattern $\{0,1,8,9,64,65,72,73\}$, the miner
+records the running partial sum of the noised product after every $r$ inner
+indices. Each of the $k/r$ checkpoints is XOR-folded and rotated into a 64-byte
+jackpot message, and $J$ is its keyed hash. The lottery therefore depends on
+every prefix, not only on the final product, which is the transcript
+requirement of~\cite[Def.~6.1]{S3}. The pattern's maximal offset of~73
+requires $m,n\ge 74$.
+
+\paragraph{Shape constraints.} The rank $r$ is a power of two in $[32,1024]$
+with $r\ge \textsf{MIN\_RANK}=64$, and
+\[
+\max(1024, 16r) \;\le\; k \;\le\; \min(4r^2, 2^{16}).
+\]
+Miners choose $r$ per GEMM. The reference worker uses $r=64$ when $k<2048$ and
+$r=128$ otherwise.
+
+\begin{definition}[Work credit]
+For a tile of $h\cdot w$ cells with inner dimension $k$ and rank $r$,
+\[
+\credit(h,w,k,r) \;=\; h\,w\cdot\frac{k}{r}\cdot\min(r,128),
+\]
+and a certificate wins at target $T$ iff $J \le \min(2^{256}-1,\; T\cdot\credit)$.
+\end{definition}
+
+The credit counts $k/r$ intermediate values per cell and charges each one
+$\min(r,128)$ multiply-accumulates. For $r=64$ this equals the $hwk$
+multiply-accumulates actually performed. For $r\ge128$ it coincides bit for bit
+with Pearl's rank penalty, which caps the trusted cost of one intermediate
+value at~128. Keeping Pearl's fixed base rank of~128 while allowing $r=64$
+would have credited twice the work performed. Full nodes, pools and miners
+evaluate the same function.
+
+\subsection{Exact denoising}\label{sec:pouw-denoise}
+
+The useful output is recovered with integer arithmetic only:
+\begin{equation}\label{eq:denoise}
+\mC \;=\; (\mA+\mE_A)(\mB+\mE_B)
+\;-\; (\mA\,\mE_{BL})\,\mE_{BR}
+\;-\; \mE_{AL}\bigl(\mE_{AR}\,(\mB+\mE_B)\bigr).
+\end{equation}
+Every term is an exact int32 product: noised entries are bounded by~128 and
+$k\le 2^{16}$, so accumulation cannot overflow. $\mC$ is therefore bit-identical
+to a plain int7 GEMM of the same operands.
+
+Because $\mE_{BL}$ has one non-zero per row and $\mE_{AR}$ one per column,
+$\mA\mE_{BL}$ and $\mE_{AR}(\mB+\mE_B)$ need only additions, $O((m+n)k)$ of them.
+The two remaining products have inner dimension $r$ and cost $2mnr$
+multiply-accumulates, a fraction $2r/k$ of the main GEMM: 12.5\% at $k=2048$,
+$r=128$. Pearl's GPU path denoises in fp16 and is not
+bit-exact. Bombyx requires bit-exactness, because otherwise the answer a
+customer receives would depend on the mining randomness.
+
+\subsection{Certificate system and security ledger}\label{sec:pouw-cert}
+
+\paragraph{What is proved.} The certificate proves, for the winning tile only,
+that: the opened rows of $\mA$ and $\mB^\top$ hash to the committed Merkle roots;
+the noise was derived from those roots and the header; the noised tile
+transcript was computed correctly along the full inner dimension; and the
+folded lottery value meets the credited bound. It proves nothing about the
+remaining tiles. \Cref{sec:limits} discusses what this implies for
+usefulness.
+
+\paragraph{Proof system.} The proof lives over the Goldilocks field. A starky
+STARK with Poseidon hashing~\cite{poseidon2021} (level~0) is wrapped by two
+levels of Plonky2 recursion~\cite{plonky2} (levels~1--2). The system is transparent and hash-based: no
+pairings, no elliptic curves, no trusted setup. Pairing-based and discrete-log
+SNARKs are excluded by protocol rule. Relative to upstream Pearl we changed:
+\begin{itemize}
+  \item all three levels to the degree-4 extension ($\approx 2^{256}$);
+  \item challenge repetition: LogUp lookup challenges ${\times}6$ at level~0,
+        permutation challenges ${\times}5$ at levels~1--2, with 80 routed wires;
+  \item FRI parameters $(\text{rate bits}, \text{pow bits}, \text{queries})$ to
+        $(2,20,90)$, $(3,20,60)$ and $(5,25,35)$;
+  \item Poseidon digest and sponge capacity to six field elements (384 bits),
+        with rate reduced from~8 to~6;
+  \item the outer Merkle and Fiat--Shamir hash to 48-byte BLAKE3~\cite{blake3} in XOF mode,
+        and the public-data commitment to $6\times16$-byte XOF outputs reduced
+        modulo~$p$.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Certificate security ledger (minimum over levels). Quantum bits halve
+classical bits for generic search; hash collisions are given under BHT and CNS
+cost models.}
+\label{tab:ledger}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Term & Classical bits & Quantum bits \\
+\midrule
+FRI queries + grinding (nominal) & 200.0 & 100.0 \\
+FRI queries + grinding (Johnson bound) & $\approx110$ & $\approx55$ \\
+Level-0 LogUp challenge $\gamma$ & 239.9 & 119.9 \\
+Level-1 permutation challenges $\beta,\gamma$ & 208.4 & 104.2 \\
+Level-2 permutation challenges $\beta,\gamma$ & 218.4 & 109.2 \\
+Composition $\alpha$, DEEP $\zeta$, FRI folding & $\ge 235$ & $\ge 117$ \\
+384-bit digests, capacity, public-data commitment & -- & 128 (BHT) / 153.6 (CNS) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two rows need care. The nominal FRI row applies the ethSTARK
+formula~\cite{ethstark}, $\text{pow} + \text{queries}\cdot\text{rate bits}$, which
+assumes soundness up to code capacity. Crites and Stewart~\cite{crites2025} and
+Diamond and Gruen~\cite{diamond2025} have since refuted the general
+proximity-gap conjectures behind it. These results do not give an attack on
+our parameters, but the nominal figure should be read as an upper estimate. The
+second row, for the query term in the Johnson regime, is the conservative one.
+Separately, the algebraic security of Poseidon ($R_F=8$, $R_P=22$, $x^7$) was
+designed for 128 classical bits, and quantum speed-ups of algebraic attacks on
+it have not been assessed. \Cref{sec:limits} lists both as open. The in-circuit 32-byte
+BLAKE3 values $\mathit{hash}_a$, $\mathit{hash}_b$ and
+$\mathit{hash}_{\mathrm{jackpot}}$ bind only matrices the miner chose itself, so we do not count their length in the ledger.
+
+\paragraph{Size and cost.} The proof is a constant 230{,}712~bytes, regardless
+of $k$ and $r$. The consensus limit on the proof field is 237{,}568~bytes
+(232~KiB). On eight cores of an Apple M4 Max (\cref{sec:eval}), median warm proving
+time is 5.4--7.5~s, verification about 8~ms, and peak memory 3.7~GB. Proving
+runs on the CPU only after a win, so it does not slow the search.
+
+\subsection{Difficulty and accumulated work}\label{sec:pouw-daa}
+
+Difficulty uses an absolutely scheduled exponential rule (ASERT) in the
+integer fixed-point form of BCH \texttt{aserti3-2d}~\cite{S13}, anchored at
+genesis. For a parent at height distance $\Delta h$ and time distance
+$\Delta t$ from the anchor,
+\begin{equation}\label{eq:asert}
+e = \Bigl\lfloor \frac{(\Delta t - S\cdot\Delta h)\cdot 2^{16}}{\lambda}
+\Bigr\rceil_0,\qquad
+T' = \mathrm{round\_down\_compact}\Bigl(\mathrm{clamp}_{[1,T_{\max}]}
+\bigl(T_0\cdot 2^{e/2^{16}}\bigr)\Bigr),
+\end{equation}
+where $S$ is the target spacing, $\lambda$ the half-life,
+$\lfloor\cdot\rceil_0$ truncation toward zero, and $2^{x}$ on $[0,1)$ is the
+specification's cubic approximation in 16-bit fixed point. No floating point
+is used anywhere. Targets are stored in the header as full 256-bit integers,
+but every target the rule produces is rounded down to a value exactly
+representable in compact form. This makes the target the circuit compares
+against ($\mathit{nbits}$) and the target used for accumulated work the same
+number. Each block contributes $\mathit{work}(T) = \lfloor 2^{256}/(T+1)\rfloor$,
+accumulated along the tree of mining blocks. Mining blocks do not order
+transactions; the ledger of \cref{sec:finality} does, and its fork choice uses
+this accumulated work after finality. Development and
+test networks use $S=120$\,s and $\lambda=1$\,h. The mainnet half-life will be set by simulation (\cref{sec:limits}).
+
+\subsection{Issuance}\label{sec:pouw-issuance}
+
+All new coins come from proof of useful work, with no pre-mine. The candidate
+schedule pays nothing at genesis and, for $h\ge1$,
+\[
+\mathit{era}(h) = \Bigl\lfloor\frac{h-1}{262\,800}\Bigr\rfloor,\qquad
+\mathit{reward}(h) = \begin{cases}
+\lfloor 10^9\cdot 4^{e}/5^{e}\rfloor & e=\mathit{era}(h)\le 10,\\
+10^8 & \text{otherwise},
+\end{cases}
+\]
+in atomic units ($1~\bomx = 10^8$). Implementations use the 11-entry table
+directly. An era lasts about one year at 120~s per block. The reward falls by
+20\% per era from 10~\bomx{} to a perpetual tail of 1~\bomx{}. A block's reward
+is settled 500 mining blocks after it, and paid only if the block's committee
+seat took part in voting and committed no offence; otherwise it is burned
+(\cref{sec:fin-settle}). The figures below are therefore upper bounds. Paid
+inference volume never changes issuance. Cumulative issuance is about
+2.63 million \bomx{} after era~0 and 12.01 million after era~10, and grows by
+262{,}800 \bomx{} per era from then on (\cref{fig:issuance}). The schedule is
+the candidate for mainnet.
+
+\input{figures/fig-issuance}
+
+\subsection{Pooled mining}\label{sec:pouw-pool}
+
+A pool share is a certificate checked against an easier target
+$T_s = \mathrm{round\_compact}(T\cdot 2^{s})$, so shares are bound to the pool's
+template exactly as blocks are. Requiring a 6~s, 3.7~GB proof per share would
+exclude small devices, so pools also accept \emph{plaintext-witness shares}
+(version \texttt{0x8005}). Such a share carries the winning tile's 8 rows of
+$\mA$ and 8 rows of $\mB^\top$, their multi-leaf Merkle openings, and the shape.
+Its size is about 25~KiB at $k=1536$ and 66~KiB at $k=4096$, and decoding is
+length-bounded. The pool rebuilds the roots, checks the int7 ranges, re-derives
+the noise, recomputes the transcript and $J$, and reassembles the 164-byte
+public data. This takes 2.5--3~ms. When a share meets the block target, the
+pool proves the block itself after checking that its public data matches the
+recomputation byte for byte. Since the coinbase already pays the pool, proving
+on the miner's behalf does not change who is rewarded.
+
+Both share forms deduplicate on $(\challenge,\sigma)$, so one witness counts
+once regardless of form, and shares are signed with ML-DSA to stop share
+theft. Rewards are split by PPLNS over a window of twice the expected block
+work, with integer arithmetic. Plaintext shares are a pool protocol only: the
+chain sees ZK certificates exclusively. They reveal 8 rows of one layer's
+activations to a pool the miner chose, and an order may forbid them
+(\cref{sec:sec-privacy}).

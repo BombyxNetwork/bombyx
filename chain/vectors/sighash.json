@@ -1,0 +1,178 @@
+{
+  "about": "Signature digests on bombyx-devnet: H(SIGHASH, chain_id ‖ stripped ‖ count ‖ spent outputs ‖ input_index:u16)",
+  "cases": [
+    {
+      "input_index": 0,
+      "sighash": "b2dd5227bccb0d0e33fc5690ae089529cd449aebbcaaeb300c700d78888004bf91e1d2cd0ea4b4279c9a59d1df1b942f",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        },
+        {
+          "lock": {
+            "order": null,
+            "provider": "7be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9",
+            "type": "bond"
+          },
+          "value": "300000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+        "00a3e11100000000017be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac900"
+      ],
+      "tx": "transfer"
+    },
+    {
+      "input_index": 1,
+      "sighash": "1b7259ae200f8379badc9c64c813867f0ede479939fbc9b93c4edba1053d8d566aca8c9114301b0737c0678dc23d2f33",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        },
+        {
+          "lock": {
+            "order": null,
+            "provider": "7be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9",
+            "type": "bond"
+          },
+          "value": "300000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+        "00a3e11100000000017be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac900"
+      ],
+      "tx": "transfer"
+    },
+    {
+      "input_index": 0,
+      "sighash": "98dcb89cd6a35c3c75ad1b3e6fea575114a4b7f6866e994c41275ca04e52266cead70cc90547e6603113fe76df3448b1",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        },
+        {
+          "lock": {
+            "address": "7be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9",
+            "type": "pay"
+          },
+          "value": "700000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+        "0027b92900000000007be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9"
+      ],
+      "tx": "open_order"
+    },
+    {
+      "input_index": 1,
+      "sighash": "ae99adbb17b2a5c040a3f9a716ee30d5c075c91817d7670a06a6e86e02ff9c49d325724e9ea7aa14a8d182b6f1f96447",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        },
+        {
+          "lock": {
+            "address": "7be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9",
+            "type": "pay"
+          },
+          "value": "700000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+        "0027b92900000000007be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9"
+      ],
+      "tx": "open_order"
+    },
+    {
+      "input_index": 0,
+      "sighash": "f6d5ceb3799e2cf261b0bf5a5ac5277949fd63634ffbb0390cdc0c66af9216a3e50eda28fd08835052b01d2ff17bed1b",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa"
+      ],
+      "tx": "order_checkpoint"
+    },
+    {
+      "input_index": 0,
+      "sighash": "c154acd509f15ad2d50cdef48638756f165eb89d621bc52536cd68c45945270eb70791f02afcb60cf8bf0d56c072f33d",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa"
+      ],
+      "tx": "deploy"
+    },
+    {
+      "input_index": 0,
+      "sighash": "9ad474a93ed31e4744581f850c09cbfa2e3f21677e3f30b8d53ead00dc034e1cc5c8bce95f59aba21c2c5b7720eae092",
+      "spent": [
+        {
+          "lock": {
+            "address": "855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa",
+            "type": "pay"
+          },
+          "value": "5000000000"
+        }
+      ],
+      "spent_hex": [
+        "00f2052a0100000000855966a98dc5f10d7b7d6952ed54b9b4c13639be9766e4b419b42e213d8f2daa"
+      ],
+      "tx": "call"
+    },
+    {
+      "input_index": 0,
+      "sighash": "f0c951ff6bb54d66771e7ae4c46937734b9ffb5bd66ee1a459d9a534686f9d6513231afd7b3eed375ab73f7753a1b930",
+      "spent": [
+        {
+          "lock": {
+            "address": "7be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9",
+            "type": "pay"
+          },
+          "value": "700000000"
+        }
+      ],
+      "spent_hex": [
+        "0027b92900000000007be27737afd2f7818a42453b5d3158915511ff90ada1bd58b36fedd5e8503ac9"
+      ],
+      "tx": "call_minimal"
+    }
+  ],
+  "chain_id": "e578fc623f6e6bcdcf187c84d62d257ba0ab77fd948ac0702815915daa8cc426725314437b8829684aa0ef072aa82078",
+  "format": "bombyx-vectors/1",
+  "network": "bombyx-devnet"
+}

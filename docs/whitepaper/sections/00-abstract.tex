@@ -1,0 +1,25 @@
+\begin{abstract}
+\noindent
+Proof of work secures a ledger by spending computation that has no other use.
+Bombyx spends it on neural-network inference. A miner runs an integer matrix
+product that a model needs, adds noise derived from the block being mined,
+draws a lottery from the intermediate values, and then removes the noise
+exactly, so the product it returns is bit-identical to ordinary int7 inference.
+A transparent, hash-based certificate proves the winning piece of that
+computation. Consensus verifies only an integer statement and never learns
+which device produced it, so supporting new hardware requires no fork.
+
+Three changes to earlier matrix-multiplication proofs of work make this
+practical. Segment-permutation noise has full rank, which removes an advantage
+of about $1.22\times$ that miners of all-zero matrices held over miners of real
+ones. Rank-aware credit lets models with hidden sizes from 1024 mine all of
+their linear layers. The certificate uses quartic extensions and 384-bit
+digests. Around this core, Bombyx authorizes every spend with ML-DSA-87 and
+identifies transactions and blocks with 384-bit hashes. Transactions are
+ordered in two-second ledger blocks that the miners of the latest 401 blocks
+finalize by vote, in about three seconds in our measurements, and the ledger
+keeps advancing when votes are missing. Inference is sold through
+channelized escrow that normally needs two transactions per order, and
+contracts run as deterministic WebAssembly. We specify each mechanism, analyse known
+attacks, report measurements, and state the assumptions that remain unproved.
+\end{abstract}

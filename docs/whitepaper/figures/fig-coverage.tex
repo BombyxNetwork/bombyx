@@ -1,0 +1,29 @@
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      width=\linewidth,
+      height=55mm,
+      ymin=0,ymax=100,
+      ylabel={minable share of FLOPs (\%)},
+      symbolic x coords={Chain query,History,Code summary,Extraction},
+      xtick=data,
+      x tick label style={font=\small},
+      enlarge x limits=0.18,
+      bar width=12pt,
+      nodes near coords,
+      nodes near coords style={font=\scriptsize,/pgf/number format/.cd,fixed,fixed zerofill,precision=1},
+      legend style={at={(0.5,1.02)},anchor=south,legend columns=2,font=\small,draw=none},
+      axis lines*=left
+    ]
+      \addplot[fill=black!25,draw=black!70] coordinates {(Chain query,80.7) (History,71.8) (Code summary,77.9) (Extraction,75.7)};
+      \addplot[fill=black!60,draw=black!80] coordinates {(Chain query,88.0) (History,79.0) (Code summary,85.6) (Extraction,87.4)};
+      \legend{single request (decode not minable), decode batched $\ge 74$}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Minable share of all FLOPs for Qwen3-1.7B on 25 tool tasks per
+  category (100 in total). The batched column is analytical: it assumes a
+  provider decodes at least 74 requests together.}
+  \label{fig:coverage}
+\end{figure}

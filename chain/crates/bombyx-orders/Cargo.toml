@@ -1,0 +1,16 @@
+[package]
+name = "bombyx-orders"
+description = "Bombyx native order consensus rules: OrderEscrow / BondSlice state transitions and fee splits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,50 @@
+\section{Pearl Acknowledgments, ISC Notice, and Patches}\label{app:pearl}
+
+We acknowledge the Pearl authors and contributors for the implementation
+on which the Bombyx fork is based~\cite{S4,S5}. The upstream revision is
+pinned to commit
+\begin{center}\texttt{c205b5e5737f4ba5a82b37464a9b46d1860519a9}.\end{center} The fork is built in an
+isolated container without network access.
+
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Patch & Scope \\
+\midrule
+\texttt{0001} & Degree-four extensions, challenge repetition and FRI parameters \\
+\texttt{0002} & Pool shares with an easier target \\
+\texttt{0003} & Mining with supplied inference matrices \\
+\texttt{0004} & 384-bit digests and sponge capacity \\
+\texttt{0005} & Segment-permutation noise \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Licenses.} The upstream repository is a monorepo. The
+\texttt{zk-pow} code we patch is distributed under the ISC license reproduced
+below, from the \texttt{LICENSE} file at the pinned commit. Patches 0001 and
+0004 also modify the repository's \texttt{plonky2} fork, which is distributed
+under MIT OR Apache-2.0 (The Plonky2 Authors, Pearl Research Labs); those
+license terms apply to that sub-project.
+
+\begin{quote}\footnotesize
+\begin{verbatim}
+ISC License
+
+Copyright (c) 2025-2026 Pearl Research Labs
+Copyright (c) 2015-2016 The Decred developers
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+\end{verbatim}
+\end{quote}

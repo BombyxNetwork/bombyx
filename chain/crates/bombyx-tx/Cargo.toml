@@ -1,0 +1,15 @@
+[package]
+name = "bombyx-tx"
+description = "Bombyx transactions: canonical serialization, structure, signature digests, and stateless checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

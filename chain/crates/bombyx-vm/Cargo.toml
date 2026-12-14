@@ -1,0 +1,21 @@
+[package]
+name = "bombyx-vm"
+description = "Bombyx contract executor: wasmi interpretation, metering, account permissions, and host functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+wasmi = { version = "=2.0.5", default-features = false, features = ["std", "validate", "deterministic", "auto-dispatch"] }
+wasmi_collections = { version = "=2.0.5", default-features = false }
+wasmi_core = { version = "=2.0.5", default-features = false }
+wasmi_ir = { version = "=2.0.5", default-features = false }
+
+[dev-dependencies]
+wat = "=1.228.0"
+
+[lints]
+workspace = true

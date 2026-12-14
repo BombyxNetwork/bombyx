@@ -1,0 +1,38 @@
+[package]
+name = "bombyx-client"
+description = "Bombyx client bridge: a local OpenAI Batch compatible API that opens orders, pre-authorizes, fetches results, and accepts them at the metered amount"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-crypto = { path = "../bombyx-crypto" }
+bombyx-tx = { path = "../bombyx-tx" }
+bombyx-consensus = { path = "../bombyx-consensus" }
+bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
+bombyx-gateway = { path = "../bombyx-gateway" }
+bombyx-channel = { path = "../bombyx-channel" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+redb = "=5.0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "multipart"] }
+tokio = { version = "1.54", features = ["net", "rt-multi-thread", "macros"] }
+hex.workspace = true
+sha2.workspace = true
+getrandom = "0.4"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+bombyxd = { path = "../bombyxd", features = ["testnode"] }
+bombyx-chain = { path = "../bombyx-chain" }
+bombyx-net = { path = "../bombyx-net" }
+bombyx-consensus = { path = "../bombyx-consensus", features = ["dev-work"] }
+
+[[bin]]
+name = "bombyx-client"
+path = "src/main.rs"
+
+[lints]
+workspace = true

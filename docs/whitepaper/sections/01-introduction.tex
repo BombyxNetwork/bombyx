@@ -1,0 +1,53 @@
+\section{Introduction}\label{sec:intro}
+
+Most proof-of-work computation is discarded once it has priced a block.
+Inference, meanwhile, consists largely of matrix products, which are regular
+enough to be proved. Bombyx makes one computation serve both purposes.
+
+Two obstacles stand in the way. The first is \emph{exactness}. A mining lottery
+needs unpredictable inputs, so the miner must add noise to its matrices. If the
+noise cannot be removed exactly, a customer's answer depends on the block that
+happened to be mined. Floating-point designs compound the problem: to verify
+the arithmetic, consensus must reproduce the rounding of particular
+accelerators, and the chain becomes tied to them. Bombyx uses int7 operands and
+int32 accumulation throughout, so denoising is exact and the statement being
+proved has the same meaning on every device.
+
+The second obstacle is \emph{lifetime}. A ledger's signatures and identifiers
+must outlast the machines that attack them. Under the BHT quantum collision
+model, a 256-bit hash offers about 85 bits of collision security and a 384-bit
+hash about 128. Bombyx therefore uses 384-bit transaction, block and order
+identifiers and ML-DSA-87 from genesis, with no elliptic-curve spending path to migrate away from later.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+  \item A hardware-neutral inference-mining path built on
+        int7$\times$int7$\to$int32 products with bit-exact denoising
+        (\cref{sec:mining}).
+  \item Segment-permutation noise and rank-aware work credit
+        (\cref{sec:pouw-noise,sec:pouw-credit}). They remove the zero-matrix
+        shortcut and extend full linear-layer coverage to models with hidden
+        sizes 1024--1536.
+  \item A certificate over degree-four extensions with 384-bit proof-system
+        digests, and a ledger that gives the security of each component
+        (\cref{sec:pouw-cert}).
+  \item Post-quantum single-key and threshold authorization, 48-byte
+        transaction and block identifiers, 32-byte addresses, and deterministic wallets that do not rely on BIP32
+        (\cref{sec:pq}).
+  \item A tool-oriented inference service with pinned inputs, reproducible
+        token metering and escrow settlement (\cref{sec:service}).
+  \item An account-based contract layer that coexists with the payment ledger
+        and commits its state in every block (\cref{sec:ledger}).
+  \item Fast confirmation without halting: two-second ledger blocks led and
+        finalized by the miners of recent blocks under an adapted Casper FFG
+        rule, with slashing and a participation requirement on rewards
+        (\cref{sec:finality}).
+\end{enumerate}
+
+\paragraph{What ``useful'' means here.}
+The useful output is the matrix product that inference consumes. The
+certificate proves that the winning tile was computed as claimed. It does not
+prove that anyone wanted the result, that the other tiles were useful, or that
+the model's answer is right. Those questions belong to the service layer, where
+a customer pays for results and can dispute them, and neither layer can
+override the other.

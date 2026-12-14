@@ -1,0 +1,16 @@
+\section{Conclusion}
+
+Bombyx rests on one exact identity: the noise that turns an inference product
+into a lottery ticket can be subtracted to the last bit. From it follow the
+properties that matter in practice. A customer's answer does not depend on
+mining. Consensus checks integers, so it need not know what hardware produced
+them. And because the noise has full rank and credit follows rank, empty
+matrices are no cheaper than real ones under any attack we know, and small models can mine.
+
+The rest of the system keeps its claims separate. The certificate speaks for one
+tile of work, the order for the terms two parties signed, and the state root for
+the contracts that ran, and the committee's votes for the ledger's order of
+transactions, which never waits for them. Post-quantum signatures protect each
+of them from the first block. What remains is stated in \cref{sec:limits}: tighter bounds for the
+proof system, an analysis of quantum mining, and evidence from use that the
+work secured by the network is work that someone wanted done.
