@@ -2,6 +2,12 @@
 
 The pool service (`bombyx-pool`), prover (`bombyx-prover --pool`), inference mining worker (`bombyx-worker` / `bombyx_native.Miner`), and read-only explorer pages use this interface.
 
+Read public statistics over HTTPS at `https://pool.devnet.bombyx.network`. Use `GET /v1/info`, `/v1/stats`, `/v1/blocks`, `/v1/payouts` or `/v1/miner/{address}`. [Miners](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/mining.md) submit shares over the encrypted connection to `pool.devnet.bombyx.network:18460`.
+
+```bash
+curl -fsS https://pool.devnet.bombyx.network/v1/info
+```
+
 ## 1. General conventions
 
 ### 1.1 Transport

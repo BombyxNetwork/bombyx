@@ -101,8 +101,8 @@ enum Cmd {
         /// Listen address, such as 0.0.0.0:18444
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
-        /// Static peer, reconnected whenever it drops (repeatable)
-        #[arg(long)]
+        /// Static peer `host:port`, domain names allowed and resolved at startup; reconnected whenever it drops (repeatable)
+        #[arg(long, value_parser = bombyx_wallet::http::resolve)]
         connect: Vec<std::net::SocketAddr>,
         /// Seed node host:port, domain names allowed (repeatable); added to the address book to discover other nodes through GetAddr
         #[arg(long)]

@@ -54,6 +54,9 @@ pub enum Cmd {
         /// Plain HTTP (loopback or private addresses only, for development)
         #[arg(long)]
         plaintext: bool,
+        /// Read-only plain HTTP endpoint for browsers (info/providers/model manifest and tokenizer, GET only); loopback or private addresses only
+        #[arg(long)]
+        public_listen: Option<SocketAddr>,
         /// Days to keep results: input and result bytes of settled batches are deleted this long after their last event (commitments, authorizations, and events stay). Never deleted by default
         #[arg(long)]
         retain_days: Option<u64>,
@@ -349,8 +352,8 @@ pub enum ProviderCmd {
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Serve { data, key, rpc, listen, network, manifest, tokenizer, plaintext, retain_days } => {
-            serve_cmd(&data, &key, rpc.require()?, listen, &network, &manifest, &tokenizer, plaintext, retain_days)
+        Cmd::Serve { data, key, rpc, listen, network, manifest, tokenizer, plaintext, public_listen, retain_days } => {
+            serve_cmd(&data, &key, rpc.require()?, listen, &network, &manifest, &tokenizer, plaintext, public_listen, retain_days)
         }
         Cmd::View { conn, order } => {
             let v = connect(&conn)?.call("GET", &opath(&parse_hash(&order)?, ""), b"")?.json()?;
@@ -553,10 +556,16 @@ fn serve_cmd(
     manifests: &[PathBuf],
     tokenizers: &[PathBuf],
     plaintext: bool,
+    public_listen: Option<SocketAddr>,
     retain_days: Option<u64>,
 ) -> Result<()> {
     if plaintext && !bombyx_channel::server::is_private(listen.ip()) {
         return Err(format!("{listen}: plaintext gateway must bind a loopback or private address"));
+    }
+    if let Some(p) = public_listen
+        && !bombyx_channel::server::is_private(p.ip())
+    {
+        return Err(format!("--public-listen {p}: only loopback or private addresses are allowed; put a reverse proxy in front"));
     }
     if manifests.len() != tokenizers.len() {
         return Err("give one --tokenizer per --manifest, in the same order".into());
@@ -591,7 +600,16 @@ fn serve_cmd(
         std::thread::sleep(std::time::Duration::from_secs(3600));
     });
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    rt.block_on(bombyx_channel::server::bind_and_serve("gateway", listen, router(app), identity))
+    rt.block_on(async {
+        let main = bombyx_channel::server::bind_and_serve("gateway", listen, router(app.clone()), identity);
+        match public_listen {
+            None => main.await,
+            Some(p) => {
+                let public = bombyx_channel::server::bind_and_serve("gateway-public", p, crate::api::public_router(app), None);
+                tokio::try_join!(main, public).map(|_| ())
+            }
+        }
+    })
 }
 
 pub fn connect(conn: &Conn) -> Result<Client> {

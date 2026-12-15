@@ -169,6 +169,7 @@ impl World {
             open_timeout: 3600,
             submit_timeout: 600,
             explorer: None,
+            origins: vec!["https://console.example".into()],
         };
         let b = Arc::new(Bridge::new(cfg).unwrap());
         bombyx_client::cli::spawn_driver(b.clone(), 100);
@@ -242,11 +243,79 @@ fn atoms(v: &Value) -> u64 {
     v.as_str().unwrap().parse().unwrap()
 }
 
+fn raw_head(addr: SocketAddr, req: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out.to_ascii_lowercase()
+}
+
+fn browser_access(addr: SocketAddr, key: &str) {
+    let ok = "https://console.example";
+    let pre = |origin: &str, method: &str, headers: &str| {
+        raw_head(addr, &format!(
+            "OPTIONS /v1/files HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: {method}\r\nAccess-Control-Request-Headers: {headers}\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n"
+        ))
+    };
+    let r = pre(ok, "POST", "authorization,content-type");
+    assert!(r.starts_with("http/1.1 204"), "{r}");
+    for h in [
+        "access-control-allow-origin: https://console.example",
+        "access-control-allow-methods: get, post",
+        "access-control-allow-headers: authorization, content-type",
+        "access-control-allow-private-network: true",
+        "vary: origin",
+    ] {
+        assert!(r.contains(h), "{h}: {r}");
+    }
+    for r in [pre("https://evil.example", "POST", "authorization"), pre(ok, "DELETE", "authorization"), pre(ok, "POST", "x-other")] {
+        assert!(r.starts_with("http/1.1 403") && !r.contains("access-control-allow-origin"), "{r}");
+    }
+    let get = |host: String, origin: &str| {
+        raw_head(addr, &format!("GET /v1/models HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"))
+    };
+    let r = get(addr.to_string(), ok);
+    assert!(r.starts_with("http/1.1 200") && r.contains("access-control-allow-origin: https://console.example"), "{r}");
+    let r = get(format!("localhost:{}", addr.port()), ok);
+    assert!(r.starts_with("http/1.1 200"), "{r}");
+    let r = get(format!("rebind.example:{}", addr.port()), ok);
+    assert!(r.starts_with("http/1.1 421"), "{r}");
+    let r = get(addr.to_string(), "https://evil.example");
+    assert!(r.starts_with("http/1.1 403") && !r.contains("access-control-allow-origin"), "{r}");
+}
+
+#[test]
+fn origins_parse() {
+    use bombyx_client::api::parse_origin;
+    for o in ["https://console.devnet.bombyx.network", "https://a.example:8443", "http://127.0.0.1:3000", "http://localhost:3000", "http://[::1]:3000"] {
+        assert_eq!(parse_origin(o).as_deref(), Ok(o));
+    }
+    for o in [
+        "console.example",
+        "http://console.example",
+        "https://console.example/",
+        "https://Console.example",
+        "https://console.example:443",
+        "https://console.example:0",
+        "https://console.example:65536",
+        "https://console.example:",
+        "https://[fe80::1]",
+        "https://",
+        "*",
+        "null",
+    ] {
+        assert!(parse_origin(o).is_err(), "{o}");
+    }
+}
+
 #[test]
 fn auto_receipt_splits_reuses_order_and_bills() {
     let mut w = world("auto");
     w.provider();
     let (b, addr, key) = w.bridge(false);
+    browser_access(addr, &key);
     let api = Api { addr, key };
 
     assert_eq!(Api { addr, key: "bx-nope".into() }.json("GET", "/v1/models", Value::Null).0, 401);

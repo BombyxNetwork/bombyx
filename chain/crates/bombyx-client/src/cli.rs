@@ -53,6 +53,10 @@ pub struct ServeArgs {
     pub rpc: RpcArgs,
     #[arg(long, default_value = "127.0.0.1:8090")]
     pub listen: SocketAddr,
+    /// Web origin allowed to call the bridge from a browser, e.g. `https://console.devnet.bombyx.network`
+    /// (repeat for more; giving any replaces the default)
+    #[arg(long = "allow-origin", default_value = "https://console.devnet.bombyx.network")]
+    pub allow_origin: Vec<String>,
     /// Provider address for new orders
     #[arg(long)]
     pub provider: String,
@@ -173,6 +177,7 @@ pub fn config(a: &ServeArgs) -> Result<Config> {
         accept_timeout: a.accept_timeout,
         open_timeout: 3600,
         submit_timeout: 600,
+        origins: a.allow_origin.iter().map(|o| crate::api::parse_origin(o)).collect::<Result<_>>()?,
         explorer: a.explorer,
     })
 }

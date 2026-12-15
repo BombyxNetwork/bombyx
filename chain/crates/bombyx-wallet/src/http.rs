@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bombyx_channel::svc::SecureStream;
@@ -70,10 +70,22 @@ impl From<SocketAddr> for Endpoint {
     }
 }
 
+pub fn resolve(hostport: &str) -> Result<SocketAddr> {
+    if let Ok(a) = hostport.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    let all: Vec<SocketAddr> = hostport.to_socket_addrs().map_err(|e| format!("{hostport:?}: {e}"))?.collect();
+    all.iter()
+        .find(|a| a.is_ipv4())
+        .or(all.first())
+        .copied()
+        .ok_or_else(|| format!("{hostport:?}: the name has no addresses"))
+}
+
 impl std::str::FromStr for Endpoint {
     type Err = String;
     fn from_str(s: &str) -> Result<Self> {
-        let parse = |a: &str| a.parse::<SocketAddr>().map_err(|e| format!("endpoint {s:?}: {e}"));
+        let parse = |a: &str| resolve(a).map_err(|e| format!("endpoint {e}"));
         Ok(match s.strip_prefix(PLAIN_PREFIX) {
             Some(a) => Self::Plain(parse(a)?),
             None => parse(s)?.into(),
@@ -201,6 +213,19 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoints_accept_names() {
+        let local: SocketAddr = "127.0.0.1:18470".parse().unwrap();
+        assert_eq!(resolve("127.0.0.1:18470").unwrap(), local);
+        assert_eq!(resolve("localhost:18470").unwrap(), local);
+        assert_eq!("localhost:18470".parse::<Endpoint>().unwrap(), Endpoint::from(local));
+        assert_eq!("plain://localhost:18470".parse::<Endpoint>().unwrap(), Endpoint::Plain(local));
+        assert_eq!(resolve("[::1]:5").unwrap(), "[::1]:5".parse::<SocketAddr>().unwrap());
+        for bad in ["localhost", "name.invalid:1", "plain://", ":1"] {
+            assert!(bad.parse::<Endpoint>().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_length_and_chunked_bodies() {

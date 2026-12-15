@@ -45,6 +45,7 @@ pub struct Config {
     pub open_timeout: u64,
     pub submit_timeout: u64,
     pub explorer: Option<std::net::SocketAddr>,
+    pub origins: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

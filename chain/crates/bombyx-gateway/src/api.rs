@@ -103,6 +103,16 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+pub fn public_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/info", get(info))
+        .route("/v1/models/{m}/manifest", get(model_manifest))
+        .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
+        .route("/v1/providers", get(providers))
+        .layer(DefaultBodyLimit::max(0))
+        .with_state(app)
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, app: Arc<App>) -> std::io::Result<()> {
     let cfg = bombyx_channel::server::ServerConfig::with_identity(app.store.gw.key.clone());
     bombyx_channel::server::serve(listener, router(app), cfg).await
@@ -806,6 +816,7 @@ mod tests {
 
     struct T {
         addr: std::net::SocketAddr,
+        public: std::net::SocketAddr,
         chain: ChainId,
         gw: Address,
         m: Hash48,
@@ -857,8 +868,12 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
         let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let addr = l.local_addr().unwrap();
+        let pl = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let public = pl.local_addr().unwrap();
+        let pr = public_router(app.clone());
+        rt.spawn(async move { axum::serve(pl, pr).await });
         rt.spawn(serve(l, app));
-        T { addr, chain, gw, m, e, mock, dir, _rt: rt }
+        T { addr, public, chain, gw, m, e, mock, dir, _rt: rt }
     }
 
     impl T {
@@ -875,6 +890,30 @@ mod tests {
         fn p(&self, rest: &str) -> String {
             format!("/v1/orders/{}{rest}", self.e.order_id)
         }
+    }
+
+    fn plain(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).unwrap();
+        (r[9..12].parse().unwrap(), r.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+    }
+
+    #[test]
+    fn public_router_serves_reads_only() {
+        let t = setup("public", Limits::default());
+        let (code, body) = plain(t.public, "GET", "/v1/info");
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), t.client(1).call("GET", "/v1/info", b"").unwrap().json().unwrap());
+        assert_eq!(plain(t.public, "GET", "/v1/providers").0, 200);
+        assert_eq!(plain(t.public, "GET", &format!("/v1/models/{}/manifest", t.m)).0, 200);
+        assert_eq!(plain(t.public, "GET", &format!("/v1/models/{}/tokenizer", t.m)).0, 200);
+        for (m, p) in [("GET", "/v1/provider/stats"), ("POST", "/v1/proposals"), ("GET", "/v1/customer/orders"), ("GET", &*t.p(""))] {
+            assert_eq!(plain(t.public, m, p).0, 404, "{m} {p}");
+        }
+        assert_eq!(plain(t.public, "POST", "/v1/info").0, 405);
     }
 
     #[test]
@@ -1225,7 +1264,8 @@ mod tests {
         let get = |path: &str| http(p, "GET", path, &bearer(&tok), b"").unwrap();
 
         assert_eq!(http(p, "GET", "/v1/provider/stats", &[], b"").unwrap().status, 401);
-        let wrong = format!("{}0", &tok[..tok.len() - 1]);
+        let last = if tok.ends_with('0') { '1' } else { '0' };
+        let wrong = format!("{}{last}", &tok[..tok.len() - 1]);
         assert_eq!(http(p, "GET", "/v1/provider/stats", &bearer(&wrong), b"").unwrap().status, 401);
         assert_eq!(http(p, "GET", "/v1/providers", &bearer(&tok[..10]), b"").unwrap().status, 401);
 

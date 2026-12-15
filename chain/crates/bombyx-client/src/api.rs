@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -36,6 +36,85 @@ fn bad(e: String) -> Response {
 
 fn ok(v: Value) -> Response {
     axum::Json(v).into_response()
+}
+
+const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+const PRIVATE_NETWORK_REQUEST: HeaderName = HeaderName::from_static("access-control-request-private-network");
+const PRIVATE_NETWORK_ALLOW: HeaderName = HeaderName::from_static("access-control-allow-private-network");
+
+fn host_name(authority: &str) -> &str {
+    match authority.find(']') {
+        Some(i) if authority.starts_with('[') => &authority[..=i],
+        _ => authority.split(':').next().unwrap_or_default(),
+    }
+}
+
+pub fn parse_origin(s: &str) -> Result<String, String> {
+    let bad = || format!("--allow-origin {s:?}: expected https://host[:port], or http:// with a loopback host");
+    let (scheme, rest) = s.split_once("://").ok_or_else(bad)?;
+    let host = host_name(rest);
+    let port = &rest[host.len()..];
+    let loopback = LOOPBACK.contains(&host);
+    let host_ok = loopback || (!host.is_empty() && host.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-'));
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|p| !p.starts_with('0') && p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok());
+    let default_port = (scheme == "https" && port == ":443") || (scheme == "http" && port == ":80");
+    let scheme_ok = scheme == "https" || (scheme == "http" && loopback);
+    if scheme_ok && host_ok && port_ok && !default_port { Ok(s.to_string()) } else { Err(bad()) }
+}
+
+fn text(h: &HeaderMap, name: HeaderName) -> Option<String> {
+    h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+fn allow(r: &mut Response, origin: &str) {
+    if let Ok(v) = HeaderValue::from_str(origin) {
+        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    r.headers_mut().append(header::VARY, HeaderValue::from_static("origin"));
+}
+
+async fn guard(State(b): State<Arc<Bridge>>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if !text(h, header::HOST).is_some_and(|v| LOOPBACK.contains(&host_name(&v))) {
+        return error(StatusCode::MISDIRECTED_REQUEST, "the client bridge only answers requests addressed to a loopback host");
+    }
+    let origin = text(h, header::ORIGIN);
+    if let Some(o) = &origin
+        && !b.cfg.origins.contains(o)
+    {
+        return error(StatusCode::FORBIDDEN, &format!("origin {o} is not allowed: start the bridge with --allow-origin {o}"));
+    }
+    if req.method() == Method::OPTIONS {
+        let Some(o) = origin else {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "OPTIONS is only answered for cross-origin preflight requests");
+        };
+        let method_ok = text(h, header::ACCESS_CONTROL_REQUEST_METHOD).is_some_and(|m| m == "GET" || m == "POST");
+        let headers_ok = text(h, header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .unwrap_or_default()
+            .split(',')
+            .map(|x| x.trim().to_ascii_lowercase())
+            .all(|x| x.is_empty() || x == "authorization" || x == "content-type");
+        if !method_ok || !headers_ok {
+            return error(StatusCode::FORBIDDEN, "cross-origin requests may only use GET or POST with Authorization and Content-Type");
+        }
+        let private = text(h, PRIVATE_NETWORK_REQUEST).is_some_and(|v| v == "true");
+        let mut r = StatusCode::NO_CONTENT.into_response();
+        allow(&mut r, &o);
+        let rh = r.headers_mut();
+        rh.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        rh.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type"));
+        rh.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        if private {
+            rh.insert(PRIVATE_NETWORK_ALLOW, HeaderValue::from_static("true"));
+        }
+        return r;
+    }
+    let mut r = next.run(req).await;
+    if let Some(o) = origin {
+        allow(&mut r, &o);
+    }
+    r
 }
 
 async fn blocking<T: Send + 'static>(b: &Arc<Bridge>, f: impl FnOnce(&Bridge) -> bombyx_wallet::Result<T> + Send + 'static) -> Result<T, Response> {
@@ -154,6 +233,7 @@ pub fn router(b: Arc<Bridge>) -> Router {
         .route("/v1/billing", get(billing))
         .layer(middleware::from_fn_with_state(b.clone(), auth))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD + (1 << 20)))
+        .layer(middleware::from_fn_with_state(b.clone(), guard))
         .with_state(b)
 }
 
