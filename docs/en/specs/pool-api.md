@@ -2,7 +2,7 @@
 
 The pool service (`bombyx-pool`), prover (`bombyx-prover --pool`), inference mining worker (`bombyx-worker` / `bombyx_native.Miner`), and read-only explorer pages use this interface.
 
-Read public statistics over HTTPS at `https://pool.devnet.bombyx.network`. Use `GET /v1/info`, `/v1/stats`, `/v1/blocks`, `/v1/payouts` or `/v1/miner/{address}`. [Miners](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/mining.md) submit shares over the encrypted connection to `pool.devnet.bombyx.network:18460`.
+Read the [public pool statistics](https://pool.devnet.bombyx.network/v1/stats) over HTTPS. Use `GET /v1/info`, `/v1/stats`, `/v1/blocks`, `/v1/payouts` or `/v1/miner/{address}`. [Miners](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/mining.md) submit shares over the encrypted connection to `pool.devnet.bombyx.network:18460`.
 
 ```bash
 curl -fsS https://pool.devnet.bombyx.network/v1/info
@@ -194,7 +194,7 @@ The miner submits the winning tile's plaintext witness without generating a ZK p
 - A (m×k) and Bᵀ (n×k) are row-major int7 byte matrices, zero-padded to a 1024-byte boundary. Each has a keyed-BLAKE3 Merkle tree: the proof library's `pearl_blake3`, key = `job_key`, with 1024-byte leaves. Roots are not transmitted; they are recomputed from the opening paths.
 - na, sa, nb, and sb are determined by the shape. Leaf indices are the union of `[⌊r·k/1024⌋, ⌊((r+1)·k−1)/1024⌋]` covered by each tile row r. Sibling counts are computed by simulating the proof library's `get_multileaf_proof` level by level. The total length must match exactly, or decoding fails. Trailing bytes are forbidden.
 - The limit `MAX_PLAIN_SHARE_BYTES` = 22 + 2 × (136 × 1024 + 136 × 28 × 32) = 522 262 B. Actual sizes are much smaller: about 25 KiB for k = 1536 and 66 KiB for k = 4096.
-- Normative vectors: `chain/scripts/vectors/plain_share.py` contains shape tables and the SHA-384 of a deterministic share.
+- Normative vectors: `scripts/vectors/plain_share.py` under `chain/` in the [bombyx repository](https://github.com/BombyxNetwork/bombyx/tree/main/chain) contains shape tables and the SHA-384 of a deterministic share.
 
 **Pool step 9, replacing certificate verification**:
 
