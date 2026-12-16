@@ -397,6 +397,7 @@ fn open(data: &Path, p: &ConsensusParams, eng: &dyn Engine) -> Result<Chain> {
 pub fn run(cli: Cli, eng: &dyn Engine) -> Result<()> {
     let p = eng.params(cli.network)?;
     let net = NetClass::of(p.network)?;
+    bombyx_wallet::rpc::sign_for(p.network, p.chain_id);
     let data = cli.data.unwrap_or_else(|| PathBuf::from(format!("{}.redb", p.network)));
     match cli.cmd {
         Cmd::Keygen { out } => {

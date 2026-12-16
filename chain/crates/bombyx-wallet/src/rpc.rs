@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -294,7 +294,28 @@ pub fn state(rpc: &Rpc, order: &Hash48) -> Result<State> {
     Ok(State { mining_height: u64_at(&v, "mining_height")?, escrow: out("escrow")?, bond: out("bond")?, pending_in_mempool: bool_at(&v, "escrow_spent_in_mempool")? })
 }
 
+static SIGNING_CHAIN: OnceLock<(&'static str, bombyx_tx::ChainId)> = OnceLock::new();
+
+pub fn sign_for(network: &'static str, chain: bombyx_tx::ChainId) {
+    let _ = SIGNING_CHAIN.set((network, chain));
+}
+
+fn same_chain(info: &Value, network: &str, chain: &bombyx_tx::ChainId) -> Result<()> {
+    let have = str_at(info, "chain_id")?;
+    if have == chain.0.to_string() {
+        return Ok(());
+    }
+    let node = info["network"].as_str().unwrap_or("unknown");
+    Err(format!(
+        "node is on network {node} (chain_id {have}), but this binary signs for {network} (chain_id {}); use the bombyxd build for {node}",
+        chain.0
+    ))
+}
+
 pub fn submit_tx(rpc: &Rpc, tx: &bombyx_tx::Transaction) -> Result<Hash48> {
+    if let Some((network, chain)) = SIGNING_CHAIN.get() {
+        same_chain(&rpc.call("getinfo", json!([]))?, network, chain)?;
+    }
     let v = rpc.call("sendrawtx", json!([hex::encode(tx.encode())]))?;
     let id = parse_hash(str_of(&v)?)?;
     if id != tx.txid() {
@@ -746,6 +767,23 @@ mod tests {
         assert!(parse_receipt(&r(json!([p]))).is_err());
         assert!(parse_receipt(&r(json!([p, p, p]))).is_err());
         assert!(parse_receipt(&r(json!([p, "zz"]))).is_err());
+    }
+
+    #[test]
+    fn chain_mismatch_names_both_networks() {
+        let chain = bombyx_tx::ChainId(Hash48([7; 48]));
+        let info = |id: &Hash48| json!({"network": "bombyx-devnet-pouw", "chain_id": id.to_string()});
+        assert!(same_chain(&info(&chain.0), "devnet", &chain).is_ok());
+        let other = Hash48([8; 48]);
+        let e = same_chain(&info(&other), "devnet", &chain).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "node is on network bombyx-devnet-pouw (chain_id {other}), but this binary signs for devnet (chain_id {}); use the bombyxd build for bombyx-devnet-pouw",
+                chain.0
+            )
+        );
+        assert!(same_chain(&json!({"network": "x"}), "devnet", &chain).is_err());
     }
 
     #[test]
