@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 exclude = ["pouw-node"]
-members = ["crates/bombyx-primitives", "crates/bombyx-crypto", "crates/bombyx-tx", "crates/bombyx-consensus", "crates/bombyx-orders", "crates/bombyx-chain", "crates/bombyx-pouw", "crates/bombyx-channel", "crates/bombyx-net", "crates/bombyx-wallet", "crates/bombyx-gateway", "crates/bombyx-client", "crates/bombyxd", "crates/bombyx-prover", "crates/bombyx-pool", "crates/bombyx-vm", "crates/bombyx-contract-test", "crates/bombyx-contract-tests"]
+members = ["crates/bombyx-primitives", "crates/bombyx-crypto", "crates/bombyx-tx", "crates/bombyx-consensus", "crates/bombyx-orders", "crates/bombyx-chain", "crates/bombyx-pouw", "crates/bombyx-channel", "crates/bombyx-net", "crates/bombyx-wallet", "crates/bombyx-gateway", "crates/bombyx-client", "crates/bombyxd", "crates/bombyx-reel", "crates/bombyx-prover", "crates/bombyx-pool", "crates/bombyx-vm", "crates/bombyx-contract-test", "crates/bombyx-contract-tests"]
 
 [workspace.package]
 version = "0.1.0"

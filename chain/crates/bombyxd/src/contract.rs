@@ -4,7 +4,7 @@ use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::{Keypair, NetClass};
 use bombyx_primitives::{Amount, Hash32, Hash48};
 use bombyx_tx::{AccountMeta, CallBody, ChainId, Deposit, Transaction};
-use bombyx_vm::{Account, LoaderIx, META_HEADER, Meta, encode_seeds, loader_id, min_balance, pda, program_id, program_meta_id, validate_code};
+use bombyx_vm::{Account, LoaderIx, META_HEADER, Meta, encode_seeds, loader_id, min_balance, pda, program_id, program_meta_id};
 use bombyx_wallet::contract as wc;
 use bombyx_wallet::idl;
 use bombyx_wallet::rpc::{Rpc, RpcArgs, spendable, submit_tx};
@@ -13,13 +13,16 @@ use clap::Subcommand;
 
 use crate::Result;
 
+mod project;
+pub use project::{Artifact, build, new_project, test_command};
+
 #[derive(Subcommand)]
-pub enum ContractCmd {
+pub(crate) enum ContractCmd {
     /// Create a contract project from the counter template: contract plus Sandbox tests (docs/en/guides/contract-quickstart.md)
     New {
         /// Project directory (must not exist); its name becomes the package name
         dir: PathBuf,
-        /// The `chain/` directory of the Bombyx source, used for path dependencies; default is where this program was built
+        /// The `chain/` directory of the Bombyx source, used for path dependencies; default is the matching release tag on GitHub
         #[arg(long)]
         chain_dir: Option<PathBuf>,
     },
@@ -205,30 +208,26 @@ pub enum ContractCmd {
     },
 }
 
-pub fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<()> {
+pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<()> {
     let chain = &params.chain_id;
     match cmd {
-        ContractCmd::New { dir, chain_dir } => new_project(&dir, chain_dir),
+        ContractCmd::New { dir, chain_dir } => {
+            let name = new_project(&dir, chain_dir)?;
+            println!("created {} (package {name})", dir.display());
+            println!("next: bombyxd contract test --dir {}", dir.display());
+            Ok(())
+        }
         ContractCmd::Test { dir, args } => {
-            build(&dir)?;
-            let st = std::process::Command::new("cargo")
-                .arg("test")
-                .args(&args)
-                .current_dir(&dir)
-                .env_remove("RUSTFLAGS")
-                .env_remove("CARGO_TARGET_DIR")
-                .status()
-                .map_err(|e| format!("run cargo: {e}"))?;
+            print_build(&dir)?;
+            let st = test_command(&dir, &args).status().map_err(|e| format!("run cargo: {e}"))?;
             if st.success() { Ok(()) } else { Err("cargo test failed".into()) }
         }
-        ContractCmd::Build { dir } => build(&dir),
+        ContractCmd::Build { dir } => print_build(&dir),
         ContractCmd::Deploy { rpc, key, wasm, fee, keep_idl } => {
             let rpc = &rpc.require()?;
-            let mut code = std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
-            if !keep_idl && idl::section(&code)?.is_some() {
-                let before = code.len();
-                code = idl::strip(&code)?;
-                println!("idl stripped {} bytes (--keep-idl to deploy it)", before - code.len());
+            let DeployCode { code, stripped } = deploy_code(&wasm, keep_idl)?;
+            if stripped > 0 {
+                println!("idl stripped {stripped} bytes (--keep-idl to deploy it)");
             }
             let (tx, fee) = deploy_tx(rpc, chain, &load_key(&key)?, code, fee)?;
             let txid = submit_tx(rpc, &tx)?;
@@ -236,11 +235,7 @@ pub fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<
             Ok(())
         }
         ContractCmd::Idl { wasm } => {
-            let code = std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
-            let sec = idl::section(&code)?.ok_or_else(|| format!("{}: no bombyx.idl section", wasm.display()))?;
-            let json = std::str::from_utf8(sec).map_err(|_| "bombyx.idl section is not UTF-8")?;
-            idl::Idl::parse(json)?;
-            println!("{json}");
+            println!("{}", wasm_idl(&wasm)?);
             Ok(())
         }
         ContractCmd::Encode { idl: path, instruction, arg } => {
@@ -319,12 +314,9 @@ pub fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<
         ContractCmd::Show { rpc, id } => {
             let id = parse_id(&id)?;
             let rpc = &rpc.require()?;
-            match account(rpc, &id)? {
+            match show(rpc, &id)? {
                 None => println!("none"),
-                Some(a) => {
-                    let meta = if a.executable { account(rpc, &program_meta_id(&id))? } else { None };
-                    print!("{}", describe(&id, &a, meta.as_ref(), net));
-                }
+                Some(view) => print!("{}", describe(&id, &view.account, view.metadata.as_ref(), net)),
             }
             Ok(())
         }
@@ -345,20 +337,9 @@ pub fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<
             let rpc = &rpc.require()?;
             let parsed = path.as_deref().map(load_idl).transpose()?;
             let txid = parse_hash(&txid)?;
-            let t = rpc.call("gettx", serde_json::json!([txid.to_string()]))?;
-            if t.is_null() {
-                return Err(format!("tx {txid} is not on the best chain"));
-            }
-            let block = parse_hash(t["block"].as_str().ok_or("gettx: missing block")?)?;
-            let called = match Transaction::decode(&hex::decode(t["hex"].as_str().ok_or("gettx: missing hex")?).map_err(|e| format!("gettx hex: {e}"))?) {
-                Ok(Transaction::Call { call, .. }) => Some(call.program),
-                _ => None,
-            };
-            let index = t["index"].as_u64().ok_or("gettx: missing index")?;
-            let rs = receipts(rpc, &block)?.ok_or_else(|| format!("block {block} left the best chain; retry"))?;
-            let r = rs.iter().find(|r| u64::from(r.tx) == index).ok_or_else(|| format!("tx {txid} has no contract receipt (not a contract call)"))?;
-            println!("block {block} height {}", t["height"]);
-            print_receipt(r, net, called.as_ref(), parsed.as_ref());
+            let Logs { block, height, called, receipt } = logs(rpc, &txid)?;
+            println!("block {block} height {height}");
+            print_receipt(&receipt, net, called.as_ref(), parsed.as_ref());
             Ok(())
         }
         ContractCmd::Pda { program, seed } => {
@@ -368,48 +349,51 @@ pub fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<
     }
 }
 
-fn build(dir: &Path) -> Result<()> {
-    let dir = &std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let st = std::process::Command::new("cargo")
-        .args(["build", "--release", "--target", "wasm32v1-none", "--target-dir"])
-        .arg(dir.join("target"))
-        .current_dir(dir)
-        .env_remove("RUSTFLAGS")
-        .status()
-        .map_err(|e| format!("run cargo: {e}"))?;
-    if !st.success() {
-        return Err("cargo build failed (target installed? `rustup target add wasm32v1-none`)".into());
+fn print_build(dir: &Path) -> Result<()> {
+    let (mut command, out) = project::build_command(dir)?;
+    let status = command.status().map_err(|e| format!("run cargo: {e}"))?;
+    if !status.success() {
+        return Err(project::BUILD_ERROR.into());
     }
-    let out = dir.join("target/wasm32v1-none/release");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&out)
-        .map_err(|e| format!("{}: {e}", out.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
-        .collect();
-    files.sort();
-    let mut bad = 0;
-    for p in &files {
-        let code = std::fs::read(p).map_err(|e| e.to_string())?;
-        match validate_code(&code) {
-            Ok(()) => println!("{} {} B ok (deposit {} atom)", p.display(), code.len(), bombyx_vm::deploy_deposit(code.len())),
-            Err(e) => {
-                bad += 1;
-                println!("{} {} B REJECTED: {e}", p.display(), code.len());
-            }
+    project::validate_build(&out, |module, error| {
+        let path = module.path.display();
+        let bytes = module.bytes;
+        match error {
+            None => println!("{path} {bytes} B ok (deposit {} atom)", module.deposit),
+            Some(e) => println!("{path} {bytes} B REJECTED: {e}"),
         }
-    }
-    if bad > 0 {
-        return Err(format!("{bad} module(s) rejected by validate_code"));
-    }
+    })?;
     Ok(())
 }
 
-fn load_idl(path: &Path) -> Result<idl::Idl> {
+pub struct DeployCode {
+    pub code: Vec<u8>,
+    pub stripped: usize,
+}
+
+pub fn deploy_code(path: &Path, keep_idl: bool) -> Result<DeployCode> {
+    let mut code = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let before = code.len();
+    if !keep_idl && idl::section(&code)?.is_some() {
+        code = idl::strip(&code)?;
+    }
+    Ok(DeployCode { stripped: before - code.len(), code })
+}
+
+pub fn wasm_idl(path: &Path) -> Result<String> {
+    let code = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sec = idl::section(&code)?.ok_or_else(|| format!("{}: no bombyx.idl section", path.display()))?;
+    let json = std::str::from_utf8(sec).map_err(|_| "bombyx.idl section is not UTF-8")?;
+    idl::Idl::parse(json)?;
+    Ok(json.to_string())
+}
+
+pub fn load_idl(path: &Path) -> Result<idl::Idl> {
     let b = idl_bytes(path)?;
     idl::Idl::parse(std::str::from_utf8(&b).map_err(|_| format!("{}: IDL is not UTF-8", path.display()))?)
 }
 
-fn idl_bytes(path: &Path) -> Result<Vec<u8>> {
+pub fn idl_bytes(path: &Path) -> Result<Vec<u8>> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let json = if b.starts_with(b"\0asm") {
         idl::section(&b)?.ok_or_else(|| format!("{}: no bombyx.idl section", path.display()))?.to_vec()
@@ -422,12 +406,12 @@ fn idl_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(json)
 }
 
-pub(crate) fn deploy_tx(rpc: &Rpc, chain: &ChainId, payer: &Keypair, code: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64)> {
+pub fn deploy_tx(rpc: &Rpc, chain: &ChainId, payer: &Keypair, code: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64)> {
     let coins = payer_coins(rpc, payer)?;
     wc::build_deploy(chain, &coins, address_of(payer), code, fee_policy(fee))
 }
 
-pub(crate) fn call_tx(
+pub fn call_tx(
     rpc: &Rpc,
     chain: &ChainId,
     payer: &Keypair,
@@ -448,7 +432,7 @@ pub(crate) fn call_tx(
     wc::build_call(chain, &coins, &cos, address_of(payer), body, fee_policy(fee))
 }
 
-fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair], max: u64) -> Result<()> {
+pub fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair], max: u64) -> Result<()> {
     let signers: Vec<_> = std::iter::once(payer).chain(cos.iter().copied()).map(address_of).collect();
     let sim = fit_fuel(rpc, body, &signers, max)?;
     if sim.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -459,7 +443,7 @@ fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair
     Err(format!("simulation failed: {e} (exit code {code}); pass --fuel to submit anyway"))
 }
 
-pub(crate) fn loader_body(ix: &LoaderIx, deposit: u64) -> Result<CallBody> {
+pub fn loader_body(ix: &LoaderIx, deposit: u64) -> Result<CallBody> {
     Ok(CallBody {
         program: loader_id(),
         accounts: vec![AccountMeta { id: program_meta_id(ix.program()), writable: true }],
@@ -470,7 +454,7 @@ pub(crate) fn loader_body(ix: &LoaderIx, deposit: u64) -> Result<CallBody> {
     })
 }
 
-fn set_idl_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, program: Hash32, idl: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64, u64)> {
+pub fn set_idl_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, program: Hash32, idl: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64, u64)> {
     let meta = account(rpc, &program_meta_id(&program))?.ok_or_else(|| format!("program {program} has no metadata account"))?;
     let deposit = min_balance(META_HEADER + idl.len()).saturating_sub(meta.balance);
     let (tx, fee) = loader_tx(rpc, params, key, LoaderIx::SetIdl { program, idl }, deposit, fee)?;
@@ -492,7 +476,7 @@ fn fee_policy(fee: Option<u64>) -> wc::FeePolicy {
     fee.map_or(wc::FeePolicy::default(), wc::FeePolicy::Fixed)
 }
 
-pub(crate) fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) -> Result<serde_json::Value> {
+pub fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) -> Result<serde_json::Value> {
     use serde_json::json;
     let accounts: Vec<_> = body.accounts.iter().map(|m| json!({ "id": m.id.to_string(), "writable": m.writable })).collect();
     let mut p = json!({
@@ -508,7 +492,7 @@ pub(crate) fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Add
     rpc.call("simulatecall", p)
 }
 
-pub(crate) fn fit_fuel(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
+pub fn fit_fuel(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
     body.fuel_limit = max;
     let sim = simulate(rpc, body, signers)?;
     let used = sim.get("fuel_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
@@ -516,12 +500,47 @@ pub(crate) fn fit_fuel(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto:
     Ok(sim)
 }
 
-pub(crate) fn account(rpc: &Rpc, id: &Hash32) -> Result<Option<Account>> {
+pub fn account(rpc: &Rpc, id: &Hash32) -> Result<Option<Account>> {
     Ok(bombyx_wallet::rpc::account(rpc, *id)?.map(|a| Account { owner: a.owner, balance: a.balance, data: a.data, executable: a.executable }))
 }
 
-pub(crate) fn receipts(rpc: &Rpc, block: &Hash48) -> Result<Option<Vec<bombyx_wallet::rpc::Receipt>>> {
+pub fn receipts(rpc: &Rpc, block: &Hash48) -> Result<Option<Vec<bombyx_wallet::rpc::Receipt>>> {
     bombyx_wallet::rpc::receipts(rpc, *block)
+}
+
+pub struct AccountView {
+    pub account: Account,
+    pub metadata: Option<Account>,
+}
+
+pub fn show(rpc: &Rpc, id: &Hash32) -> Result<Option<AccountView>> {
+    let Some(account_data) = account(rpc, id)? else { return Ok(None) };
+    let metadata = if account_data.executable { account(rpc, &program_meta_id(id))? } else { None };
+    Ok(Some(AccountView { account: account_data, metadata }))
+}
+
+pub struct Logs {
+    pub block: Hash48,
+    pub height: serde_json::Value,
+    pub called: Option<Hash32>,
+    pub receipt: bombyx_wallet::rpc::Receipt,
+}
+
+pub fn logs(rpc: &Rpc, txid: &Hash48) -> Result<Logs> {
+    let t = rpc.call("gettx", serde_json::json!([txid.to_string()]))?;
+    if t.is_null() {
+        return Err(format!("tx {txid} is not on the best chain"));
+    }
+    let block = parse_hash(t["block"].as_str().ok_or("gettx: missing block")?)?;
+    let called = match Transaction::decode(&hex::decode(t["hex"].as_str().ok_or("gettx: missing hex")?).map_err(|e| format!("gettx hex: {e}"))?) {
+        Ok(Transaction::Call { call, .. }) => Some(call.program),
+        _ => None,
+    };
+    let index = t["index"].as_u64().ok_or("gettx: missing index")?;
+    let rs = receipts(rpc, &block)?.ok_or_else(|| format!("block {block} left the best chain; retry"))?;
+    let receipt = rs.into_iter().find(|r| u64::from(r.tx) == index).ok_or_else(|| format!("tx {txid} has no contract receipt (not a contract call)"))?;
+    let height = t["height"].clone();
+    Ok(Logs { block, height, called, receipt })
 }
 
 fn print_receipt(r: &bombyx_wallet::rpc::Receipt, net: NetClass, called: Option<&Hash32>, idl: Option<&idl::Idl>) {
@@ -550,54 +569,6 @@ fn log_line(l: &bombyx_vm::Log, called: Option<&Hash32>, idl: Option<&idl::Idl>)
         Ok(s) if s.chars().all(|c| !c.is_control()) => format!("  log {s:?}{from}"),
         _ => format!("  log hex:{}{from}", hex::encode(&l.data)),
     }
-}
-
-const TPL_CARGO: &str = include_str!("../templates/contract/Cargo.toml.in");
-const TPL_LIB: &str = include_str!("../templates/contract/lib.rs.in");
-const TPL_TEST: &str = include_str!("../templates/contract/sandbox.rs.in");
-const TPL_GITIGNORE: &str = include_str!("../templates/contract/gitignore.in");
-
-fn valid_package_name(n: &str) -> bool {
-    n.len() <= 64
-        && n.starts_with(|c: char| c.is_ascii_lowercase())
-        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
-    vars.iter().fold(tpl.to_string(), |s, (k, v)| s.replace(&format!("{{{{{k}}}}}"), v))
-}
-
-fn new_project(dir: &Path, chain_dir: Option<PathBuf>) -> Result<()> {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    if !valid_package_name(name) {
-        return Err(format!("{}: directory name must be a package name ([a-z][a-z0-9_-]*, at most 64 bytes)", dir.display()));
-    }
-    let chain_dir = chain_dir.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")));
-    let path_of = |rel: &str| -> Result<String> {
-        let p = chain_dir.join(rel);
-        let p = p.canonicalize().map_err(|e| format!("{}: {e} (pass --chain-dir <bombyx>/chain)", p.display()))?;
-        if !p.join("Cargo.toml").is_file() {
-            return Err(format!("{}: no Cargo.toml (pass --chain-dir <bombyx>/chain)", p.display()));
-        }
-        let s = p.to_str().filter(|s| !s.chars().any(|c| c == '"' || c == '\\' || c.is_control()));
-        Ok(s.ok_or_else(|| format!("{}: unsupported characters in path", p.display()))?.to_string())
-    };
-    let (sdk, test) = (path_of("contracts/bombyx-contract")?, path_of("crates/bombyx-contract-test")?);
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let vars = [("name", name), ("sdk", sdk.as_str()), ("test", test.as_str())];
-    for (rel, tpl) in [("Cargo.toml", TPL_CARGO), ("src/lib.rs", TPL_LIB), ("tests/sandbox.rs", TPL_TEST), (".gitignore", TPL_GITIGNORE)] {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(&p, render(tpl, &vars)).map_err(|e| format!("{}: {e}", p.display()))?;
-    }
-    println!("created {} (package {name})", dir.display());
-    println!("next: bombyxd contract test --dir {}", dir.display());
-    Ok(())
 }
 
 fn describe(id: &Hash32, a: &Account, program_meta: Option<&Account>, net: NetClass) -> String {
@@ -635,7 +606,7 @@ fn parse_meta(s: &str) -> Result<AccountMeta> {
     Ok(AccountMeta { id: parse_id(id)?, writable })
 }
 
-pub(crate) fn parse_deposit(s: &str) -> Result<Deposit> {
+pub fn parse_deposit(s: &str) -> Result<Deposit> {
     let (i, rest) = s.split_once(':').ok_or("deposit: expected <index>:<atoms> or <index>:min:<len>")?;
     let account = i.parse::<u8>().map_err(|e| format!("deposit index: {e}"))?;
     let atoms = match rest.strip_prefix("min:") {
@@ -679,7 +650,7 @@ fn piece(s: &str, net: NetClass) -> Result<Piece> {
     }))
 }
 
-pub(crate) fn concat(pieces: &[String], net: NetClass) -> Result<Vec<u8>> {
+pub fn concat(pieces: &[String], net: NetClass) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for p in pieces {
         match piece(p, net)? {
@@ -690,7 +661,7 @@ pub(crate) fn concat(pieces: &[String], net: NetClass) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn pda_of(program: &Hash32, seeds: &[String], net: NetClass) -> Result<Hash32> {
+pub fn pda_of(program: &Hash32, seeds: &[String], net: NetClass) -> Result<Hash32> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for s in seeds {
         match piece(s, net)? {
@@ -721,47 +692,6 @@ pub(crate) mod tests {
         assert_eq!(log_line(&cpi, Some(&me), Some(&idl)), format!("  log hex:{} from {other}", hex::encode(&cpi.data)));
         let text = bombyx_vm::Log { program: other, data: b"hi".to_vec() };
         assert_eq!(log_line(&text, None, Some(&idl)), format!("  log \"hi\" from {other}"));
-    }
-
-    #[test]
-    fn new_project_writes_template_and_refuses_existing() {
-        for (n, ok) in [("counter", true), ("my-token_2", true), ("Counter", false), ("2x", false), ("a b", false), ("", false)] {
-            assert_eq!(valid_package_name(n), ok, "{n:?}");
-        }
-        assert!(!valid_package_name(&"a".repeat(65)));
-        assert_eq!(render("x {{name}} {{sdk}} {{name}} {{other}}", &[("name", "c"), ("sdk", "/p")]), "x c /p c {{other}}");
-
-        let root = std::env::temp_dir().join(format!("bombyxd-contract-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("nested/my-counter");
-        new_project(&dir, None).unwrap();
-        let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-        assert!(cargo.contains("name = \"my-counter\""));
-        assert!(!cargo.contains("{{"), "all variables substituted");
-        let sdk = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/bombyx-contract")).canonicalize().unwrap();
-        assert!(cargo.contains(&format!("bombyx-contract = {{ path = \"{}\" }}", sdk.display())));
-        for f in ["src/lib.rs", "tests/sandbox.rs", ".gitignore"] {
-            assert!(dir.join(f).is_file(), "{f}");
-        }
-        std::fs::write(dir.join("src/lib.rs"), "mine").unwrap();
-        assert!(new_project(&dir, None).is_err());
-        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), "mine");
-        assert!(new_project(&root.join("other"), Some(root.clone())).unwrap_err().to_string().contains("--chain-dir"));
-        assert!(!root.join("other").exists());
-        assert!(new_project(&root.join("Bad"), None).is_err());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn build_accepts_relative_dir() {
-        let rel = PathBuf::from(format!("../../target/contract-build-rel-{}/relcheck", std::process::id()));
-        let root = rel.parent().unwrap().to_path_buf();
-        let _ = std::fs::remove_dir_all(&root);
-        new_project(&rel, None).unwrap();
-        build(&rel).unwrap();
-        assert!(rel.join("target/wasm32v1-none/release/relcheck.wasm").is_file());
-        assert!(!rel.join(&rel).exists(), "no artifacts under dir/dir");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn kp(i: u8) -> Keypair {

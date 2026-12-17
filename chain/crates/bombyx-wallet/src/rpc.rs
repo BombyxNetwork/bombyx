@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -16,9 +17,39 @@ use crate::{Result, atoms, hex_bytes, parse_hash, parse_id, txout_from};
 
 #[derive(Clone)]
 pub struct Rpc {
-    pub addr: SocketAddr,
+    target: Target,
     auth: Arc<std::sync::Mutex<Zeroizing<String>>>,
     cookie: Option<Arc<std::path::PathBuf>>,
+}
+
+#[derive(Clone)]
+enum Target {
+    Local(SocketAddr),
+    Public(ureq::http::Uri, ureq::Agent),
+}
+
+fn retry_delay(attempt: usize) -> Option<Duration> {
+    [2, 4, 8, 16, 32, 60].get(attempt).copied().map(Duration::from_secs)
+}
+
+fn public_call(url: &ureq::http::Uri, agent: &ureq::Agent, body: &str) -> Result<Value> {
+    let mut attempt = 0;
+    loop {
+        let mut r = agent.post(url.clone()).header("Content-Type", "application/json").send(body)
+            .map_err(|e| format!("rpc request: {e}"))?;
+        if r.status().as_u16() == 429 {
+            let delay = retry_delay(attempt).ok_or("rpc rate limit (HTTP 429)")?;
+            std::thread::sleep(delay);
+            attempt += 1;
+            continue;
+        }
+        if !r.status().is_success() {
+            return Err(format!("rpc HTTP {}", r.status()));
+        }
+        let bytes = r.body_mut().with_config().limit(crate::http::MAX_RESPONSE).read_to_vec()
+            .map_err(|e| format!("rpc response: {e}"))?;
+        return reply_result(serde_json::from_slice(&bytes).map_err(|e| format!("rpc json: {e}"))?);
+    }
 }
 
 fn basic(user: &str, password: &str) -> Result<Zeroizing<String>> {
@@ -38,18 +69,44 @@ fn cookie_auth(path: &Path) -> Result<Zeroizing<String>> {
 
 impl std::fmt::Debug for Rpc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rpc").field("addr", &self.addr).finish_non_exhaustive()
+        f.debug_struct("Rpc").field("addr", &self.endpoint()).finish_non_exhaustive()
     }
 }
 
 impl Rpc {
+    pub fn endpoint(&self) -> String {
+        match &self.target {
+            Target::Local(addr) => addr.to_string(),
+            Target::Public(uri, _) => uri.authority().map_or_else(String::new, ToString::to_string),
+        }
+    }
+
+    pub fn is_url(&self) -> bool {
+        matches!(self.target, Target::Public(..))
+    }
+
+    #[cfg(feature = "clap")]
+    fn public(input: &str) -> Result<Self> {
+        let invalid = "--rpc expects IP:PORT or an HTTP(S) URL without credentials or fragment";
+        let uri = input.parse::<ureq::http::Uri>().map_err(|_| invalid)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || input.contains('#')
+            || uri.authority().is_none_or(|a| a.as_str().contains('@') || a.host().is_empty()
+                || (a.as_str().rsplit(']').next().is_some_and(|s| s.contains(':')) && a.port_u16().is_none()))
+        {
+            return Err(invalid.into());
+        }
+        let agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30))).build().into();
+        Ok(Self { target: Target::Public(uri, agent), auth: Arc::default(), cookie: None })
+    }
+
     pub fn new(addr: SocketAddr, user: &str, password: &str) -> Result<Self> {
-        Ok(Self { addr, auth: Arc::new(std::sync::Mutex::new(basic(user, password)?)), cookie: None })
+        Ok(Self { target: Target::Local(addr), auth: Arc::new(std::sync::Mutex::new(basic(user, password)?)), cookie: None })
     }
 
     pub fn with_cookie(addr: SocketAddr, path: &Path) -> Result<Self> {
         let auth = cookie_auth(path)?;
-        Ok(Self { addr, auth: Arc::new(std::sync::Mutex::new(auth)), cookie: Some(Arc::new(path.to_path_buf())) })
+        Ok(Self { target: Target::Local(addr), auth: Arc::new(std::sync::Mutex::new(auth)), cookie: Some(Arc::new(path.to_path_buf())) })
     }
 
     fn auth(&self) -> Zeroizing<String> {
@@ -74,16 +131,20 @@ impl Rpc {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let addr = match &self.target {
+            Target::Public(url, agent) => return public_call(url, agent, &body),
+            Target::Local(addr) => *addr,
+        };
         let post = || {
             let hdr = [("Authorization", self.auth().to_string()), ("Content-Type", "application/json".to_string())];
-            http(Endpoint::Plain(self.addr), "POST", "/", &hdr, body.as_bytes()).map_err(|e| format!("rpc {}: {e}", self.addr))
+            http(Endpoint::Plain(addr), "POST", "/", &hdr, body.as_bytes()).map_err(|e| format!("rpc {}: {e}", addr))
         };
         let mut r = post()?;
         if r.status == 401 && self.reload() {
             r = post()?;
         }
         if r.status == 401 {
-            return Err(format!("rpc {}: unauthorized (check --rpc-cookie / --rpc-user)", self.addr));
+            return Err(format!("rpc {}: unauthorized (check --rpc-cookie / --rpc-user)", addr));
         }
         reply_result(r.json()?)
     }
@@ -111,11 +172,12 @@ impl Rpc {
 
     fn ws_connect(&self) -> Result<tungstenite::WebSocket<std::net::TcpStream>> {
         use tungstenite::client::IntoClientRequest;
-        let mut req = format!("ws://{}/", self.addr).into_client_request().map_err(|e| e.to_string())?;
+        let Target::Local(addr) = self.target else { return Err("URL RPC does not support WebSocket subscriptions".into()) };
+        let mut req = format!("ws://{}/", addr).into_client_request().map_err(|e| e.to_string())?;
         req.headers_mut().insert("Authorization", self.auth().as_str().parse().map_err(|_| "bad rpc credentials")?);
-        let tcp = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).map_err(|e| format!("rpc connect {}: {e}", self.addr))?;
+        let tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("rpc connect {}: {e}", addr))?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-        Ok(tungstenite::client::client(req, tcp).map_err(|e| format!("rpc ws {}: {e}", self.addr))?.0)
+        Ok(tungstenite::client::client(req, tcp).map_err(|e| format!("rpc ws {}: {e}", addr))?.0)
     }
 }
 
@@ -175,6 +237,13 @@ impl TipWatch {
     }
 
     fn follow(&self, rpc: &Rpc) -> Result<()> {
+        if rpc.is_url() {
+            loop {
+                let i = info(rpc)?;
+                self.set(Some((i.tip, i.mining_height)));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
         let mut s = rpc.subscribe("newtip")?;
         let i = info(rpc)?;
         self.set(Some((i.tip, i.mining_height)));
@@ -316,12 +385,19 @@ pub fn submit_tx(rpc: &Rpc, tx: &bombyx_tx::Transaction) -> Result<Hash48> {
     if let Some((network, chain)) = SIGNING_CHAIN.get() {
         same_chain(&rpc.call("getinfo", json!([]))?, network, chain)?;
     }
-    let v = rpc.call("sendrawtx", json!([hex::encode(tx.encode())]))?;
+    let v = rpc
+        .call("sendrawtx", json!([hex::encode(tx.encode())]))
+        .map_err(|e| format!("{e} (txid {}; check txstatus before sending again)", tx.txid()))?;
     let id = parse_hash(str_of(&v)?)?;
     if id != tx.txid() {
         return Err(format!("node returned txid {id}, expected {}", tx.txid()));
     }
     Ok(id)
+}
+
+pub fn test_tx(rpc: &Rpc, tx: &bombyx_tx::Transaction) -> Result<()> {
+    let v = rpc.call("testtx", json!([hex::encode(tx.encode())]))?;
+    if bool_at(&v, "ok")? { Ok(()) } else { Err(format!("transaction rejected: {}", str_at(&v, "error")?)) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,7 +586,20 @@ pub struct RawBlock {
     pub mining_height: u64,
     pub active: bool,
     pub finalized: bool,
+    pub mined_cert_bytes: BTreeMap<Hash48, u64>,
     pub bytes: Vec<u8>,
+}
+
+fn mined_cert_bytes(block: &Value) -> Result<BTreeMap<Hash48, u64>> {
+    let mut sizes = BTreeMap::new();
+    if let Some(mined) = block.get("mined") {
+        for entry in mined.as_array().ok_or("getblock: expected mined array")? {
+            if entry.get("cert_bytes").is_some() {
+                sizes.insert(hash_at(entry, "id")?, u64_at(entry, "cert_bytes")?);
+            }
+        }
+    }
+    Ok(sizes)
 }
 
 pub fn block(rpc: &Rpc, at: At) -> Result<Option<RawBlock>> {
@@ -533,6 +622,7 @@ pub fn block(rpc: &Rpc, at: At) -> Result<Option<RawBlock>> {
         mining_height: u64_at(&m, "mining_height")?,
         active: bool_at(&m, "active")?,
         finalized: bool_at(&m, "final")?,
+        mined_cert_bytes: mined_cert_bytes(&m)?,
         bytes,
     }))
 }
@@ -714,9 +804,9 @@ fn parse_receipt(r: &Value) -> Result<Receipt> {
 #[cfg(feature = "clap")]
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct RpcArgs {
-    /// Node JSON-RPC address (`bombyxd run --json-rpc`)
-    #[arg(long = "rpc", value_name = "IP:PORT")]
-    pub rpc: Option<SocketAddr>,
+    /// Node JSON-RPC address with authentication or a public HTTP(S) URL without credentials
+    #[arg(long = "rpc", value_name = "IP:PORT|URL")]
+    pub rpc: Option<String>,
     /// Node cookie file (`<node data file>.cookie`)
     #[arg(long = "rpc-cookie", value_name = "FILE", conflicts_with = "rpc_user")]
     pub rpc_cookie: Option<std::path::PathBuf>,
@@ -731,11 +821,17 @@ pub struct RpcArgs {
 #[cfg(feature = "clap")]
 impl RpcArgs {
     pub fn connect(&self) -> Result<Option<Rpc>> {
-        let Some(addr) = self.rpc else {
+        let Some(input) = &self.rpc else {
             if self.rpc_cookie.is_some() || self.rpc_user.is_some() {
                 return Err("--rpc-cookie/--rpc-user need --rpc".into());
             }
             return Ok(None);
+        };
+        let Ok(addr) = input.parse::<SocketAddr>() else {
+            if self.rpc_cookie.is_some() || self.rpc_user.is_some() || self.rpc_password_file.is_some() {
+                return Err("--rpc URL cannot be combined with --rpc-cookie, --rpc-user or --rpc-password-file".into());
+            }
+            return Rpc::public(input).map(Some);
         };
         rpc_from(addr, self.rpc_cookie.as_deref(), self.rpc_user.as_deref(), self.rpc_password_file.as_deref()).map(Some)
     }
@@ -757,6 +853,17 @@ pub fn rpc_from(addr: SocketAddr, cookie: Option<&Path>, user: Option<&str>, pas
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mined_certificate_lengths_are_optional_and_keyed_by_id() {
+        let a = Hash48([1; 48]);
+        let b = Hash48([2; 48]);
+        let old = json!({"mined": [{"id": a.to_string()}]});
+        assert!(mined_cert_bytes(&old).unwrap().is_empty());
+        let block = json!({"mined": [{"id": b.to_string(), "cert_bytes": 191000}, {"id": a.to_string(), "cert_bytes": 8}]});
+        assert_eq!(mined_cert_bytes(&block).unwrap(), BTreeMap::from([(a, 8), (b, 191000)]));
+        assert!(mined_cert_bytes(&json!({"mined": [{"id": a.to_string(), "cert_bytes": -1}]})).is_err());
+    }
 
     #[test]
     fn receipt_logs_pair_with_programs() {
@@ -824,12 +931,94 @@ mod tests {
     }
 
     #[test]
+    fn bounded_rate_limit_backoff() {
+        assert_eq!((0..6).map(|i| retry_delay(i).unwrap().as_secs()).collect::<Vec<_>>(), [2, 4, 8, 16, 32, 60]);
+        assert_eq!(retry_delay(6), None);
+        assert_eq!(retry_delay(usize::MAX), None);
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn public_rpc_has_no_credentials() {
+        let args = |s: &str| RpcArgs { rpc: Some(s.to_string()), ..RpcArgs::default() };
+        for s in ["http://127.0.0.1:1", "https://example.org/v1", "http://[::1]:65535"] {
+            assert!(args(s).require().unwrap().is_url());
+        }
+        for s in ["", "127.0.0.1:18911", "https://", "http://x:65536", "http://x:bad", "ws://x", "https://user@x", "https://x/#a"] {
+            assert!(args(s).require().is_err(), "{s}");
+        }
+        for a in [
+            RpcArgs { rpc_cookie: Some("missing".into()), ..args("https://x") },
+            RpcArgs { rpc_user: Some("u".into()), rpc_password_file: Some("missing".into()), ..args("https://x") },
+        ] {
+            assert!(a.require().unwrap_err().contains("cannot be combined"));
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn public_post_retries_only_rate_limit() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc = Rpc::public(&format!("http://{}/rpc", l.local_addr().unwrap())).unwrap();
+        let srv = std::thread::spawn(move || {
+            for status in ["429 Too Many Requests", "200 OK", "302 Found"] {
+                let (mut s, _) = l.accept().unwrap();
+                let mut data = Vec::new();
+                while !data.ends_with(b"}") {
+                    let mut buf = [0; 2048];
+                    let n = s.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8(data).unwrap();
+                assert!(req.starts_with("POST /rpc "));
+                assert!(!req.to_lowercase().contains("authorization:"));
+                let body = r#"{"id":1,"result":7}"#;
+                write!(s, "HTTP/1.1 {status}\r\nConnection: close\r\nLocation: /other\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert_eq!(rpc.call("getinfo", json!([])).unwrap(), json!(7));
+        assert!(rpc.call("getinfo", json!([])).is_err());
+        srv.join().unwrap();
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn lost_submit_reply_reports_txid() {
+        use std::io::{Read, Write};
+        let key = bombyx_crypto::Keypair::from_seed(&[7; 32]);
+        let me = crate::address_of(&key);
+        let amount = |n| Amount::from_atoms(n).unwrap();
+        let coin = OutPoint { txid: Hash48([1; 48]), index: 0 };
+        let chain = bombyx_tx::ChainId::from_network("bombyx-devnet");
+        let tx = bombyx_tx::build_signed_transfer(&chain, &[(coin, TxOut::pay(amount(100_000), me), &key)], vec![TxOut::pay(amount(1_000), me)]).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc = Rpc::public(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"}") {
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                data.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let e = submit_tx(&rpc, &tx).unwrap_err();
+        srv.join().unwrap();
+        assert!(e.contains("502") && e.contains(&tx.txid().to_string()), "{e}");
+    }
+
+    #[test]
     fn cookie_reloaded_after_401() {
         use std::io::{Read, Write};
         let dir = std::env::temp_dir().join(format!("bombyx-rpc-reload-{}", std::process::id()));
         std::fs::write(&dir, "__cookie__:old\n").unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc = Rpc::with_cookie(l.local_addr().unwrap(), &dir).unwrap();
+        let addr = l.local_addr().unwrap();
+        let rpc = Rpc::with_cookie(addr, &dir).unwrap();
         std::fs::write(&dir, "__cookie__:new\n").unwrap();
         let b = |p: &str| base64::engine::general_purpose::STANDARD.encode(format!("__cookie__:{p}"));
         let (old, new) = (b("old"), b("new"));
@@ -858,7 +1047,7 @@ mod tests {
         });
         assert_eq!(rpc.call("x", json!([])).unwrap(), json!(7));
         std::fs::write(&dir, "__cookie__:other\n").unwrap();
-        let rpc2 = Rpc::with_cookie(rpc.addr, &dir).unwrap();
+        let rpc2 = Rpc::with_cookie(addr, &dir).unwrap();
         assert!(rpc2.call("x", json!([])).unwrap_err().contains("unauthorized"));
         assert_eq!(srv.join().unwrap(), vec!["old", "new", "?"]);
         std::fs::remove_file(&dir).unwrap();

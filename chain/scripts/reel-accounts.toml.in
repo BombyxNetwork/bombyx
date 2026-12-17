@@ -1,0 +1,26 @@
+[project]
+name = "bombyx_std_brc1"
+
+[accounts.mint]
+program = "token"
+seeds = ["text:mint", "id:$signer", "text:SILK"]
+
+[accounts.source]
+program = "token"
+seeds = ["text:acct", "id:$mint", "id:$signer"]
+
+[accounts.recipient]
+program = "token"
+seeds = ["text:acct", "id:$mint", "id:{{recipient}}"]
+
+[accounts.vault]
+program = "multisig"
+seeds = ["text:msig", "id:$signer", "text:ops"]
+
+[accounts.offer]
+program = "escrow"
+seeds = ["text:offer", "id:$signer", "text:x"]
+
+[accounts.holder]
+program = "token"
+seeds = ["text:acct", "id:$mint", "id:$offer"]

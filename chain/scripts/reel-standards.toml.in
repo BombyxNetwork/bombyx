@@ -1,0 +1,69 @@
+[[step]]
+id = "token"
+deploy = "bombyx_std_brc1"
+
+[[step]]
+id = "multisig"
+deploy = "bombyx_std_multisig"
+
+[[step]]
+id = "escrow"
+deploy = "bombyx_std_escrow"
+
+[[step]]
+id = "init-mint"
+call = "token"
+instruction = "init_mint"
+args = { tag = "text:SILK", authority = "$signer", decimals = 8 }
+deposit = "mint:min:42"
+
+[[step]]
+id = "init-source"
+call = "token"
+instruction = "init_account"
+accounts = { account = "source" }
+args = { owner = "$signer" }
+deposit = "account:min:73"
+
+[[step]]
+id = "init-recipient"
+call = "token"
+instruction = "init_account"
+accounts = { account = "recipient" }
+args = { owner = "{{recipient}}" }
+deposit = "account:min:73"
+
+[[step]]
+id = "mint-to"
+call = "token"
+instruction = "mint_to"
+accounts = { to = "source" }
+args = { amount = 1000 }
+
+[[step]]
+id = "transfer"
+call = "token"
+instruction = "transfer"
+accounts = { from = "source", to = "recipient" }
+args = { amount = 400 }
+
+[[step]]
+id = "create-vault"
+call = "multisig"
+instruction = "create"
+args = { tag = "text:ops", threshold = 2, n = 3, members = "hex:{{members}}" }
+deposit = "vault:min:140"
+
+[[step]]
+id = "deposit"
+call = "multisig"
+instruction = "deposit"
+deposit = "vault:1000000"
+
+[[step]]
+id = "create-offer"
+call = "escrow"
+instruction = "create"
+accounts = { token_program = "$token", give_mint = "mint", maker_src = "source" }
+args = { tag = "text:x", maker = "$signer", give_amount = 300, want_kind = 0, want_mint = "0000000000000000000000000000000000000000000000000000000000000000", want_amount = 50000000, expiry = 0 }
+deposit = "offer:1060000"

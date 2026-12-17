@@ -1,5 +1,7 @@
 # Explorer indexer and HTTP API
 
+This specification defines indexing rules and response formats. For connection steps and request examples, see the [Explorer API reference](https://github.com/BombyxNetwork/docs/blob/main/docs/en/reference/explorer-api.md).
+
 ## 1. Data source: node JSON-RPC v2
 
 The indexer reads from the node over [JSON-RPC v2](node-rpc.md), using only read-only methods.
@@ -19,19 +21,7 @@ The indexer reads from the node over [JSON-RPC v2](node-rpc.md), using only read
 | `getaccount [id]` | Current contract account state at the node's chain tip; `null` if absent |
 
 
-## 2. The `bombyx-explorer` indexer
-
-- Command: `bombyx-explorer serve --rpc 127.0.0.1:<port> --rpc-cookie <cookie-file> --db <file.redb> [--listen 127.0.0.1:8094] [--network devnet|testnet] [--poll-ms 1000] [--idl-dir <directory>] [--undo-keep 720]`
-
-| Parameter | Default | Description |
-|---|---|---|
-| `--rpc` / `--rpc-cookie` / `--rpc-user` / `--rpc-password-file` | – | Node JSON-RPC; see §1 |
-| `--db` | – | Index database file (redb) |
-| `--listen` | `127.0.0.1:8094` | Only loopback or private addresses are allowed: IPv4 private ranges and IPv6 `fc00::/7`. Public deployments require a reverse proxy |
-| `--network` | `devnet` | Network category. Parameters are selected from `getinfo.network`: `devnet` accepts `bombyx-devnet` and `bombyx-devnet-pouw`; `testnet` accepts `bombyx-testnet`. A mismatch prevents startup |
-| `--poll-ms` | `1000` | Polling interval in milliseconds, with a minimum of 50 |
-| `--undo-keep` | `720` | Number of recent blocks whose undo records are retained, with a minimum of 1. This is the maximum index rollback depth. Set it at least as high as the node's `--undo-keep`. Older records are deleted when each block is applied and when the database is opened. Increasing the value does not restore deleted records |
-| `--idl-dir` | None | Directory for operator IDLs, with files named `<64-hex-digit-program-ID>.json`. An embedded `bombyx.idl` section in program code takes precedence (§3.5) |
+## 2. Indexing
 
 ### 2.1 Following the node
 
@@ -56,7 +46,7 @@ In each polling round (`--poll-ms`):
 
 ### 2.2 Storage
 
-- The storage format version is recorded in `meta.schema`; the **current version is 8**. Version 5 added source program IDs to receipt logs; version 6 added cumulative mining income to address summaries; version 7 stores addresses, program IDs, and account IDs as 32 bytes; version 8 indexes ledger blocks, included mining blocks, and seat settlement. Databases with a different version are rejected: delete the database file and resync.
+- The storage format version is recorded in `meta.schema`; the **current version is 10**. Version 5 added source program IDs to receipt logs; version 6 added cumulative mining income to address summaries; version 7 stores addresses, program IDs, and account IDs as 32 bytes; version 8 indexes ledger blocks, included mining blocks, and seat settlement. Version 9 adds activity, contract state and holder history. Version 10 adds a mining height index. Databases with a different version are rejected: delete the database file and resync.
   - Version 2 added contract receipts to `txs` and `meta.contracts`; version 3 added `exit_code/error/return_data` to receipts; version 4 added order participants, provider statistics, order fee splits, program and account transaction tables, and `BlockSummary.order_fees`.
 - Heights and positions within blocks use big-endian encoding in keys for range scans.
 
@@ -78,6 +68,10 @@ In each polling round (`--poll-ms`):
 | `seats` | Mining block ID | Mining height ‖ inclusion ledger height ‖ coinbase txid ‖ settlement (ledger height ‖ paid ‖ seat fees)? |
 | `seat_txs` | Settlement entry txid | Mining block ID ‖ entry kind (reward or seat fees) |
 | `program_accounts` | Program ID ‖ account ID | First height at which the account was declared writable in a successful call to this program, excluding the program itself |
+| `mining_blocks` | Mining height | Mining ID, header time, target, payee, certificate length and containing ledger block ID |
+| `activity` | Ledger time and height | Transaction count and mining payees in each nonempty block |
+| `contract_state` | Account ID | Contract account after replay |
+| `holder_events` | Mint, height, transaction index, account ID | Owner, transaction ID and balances before and after |
 | `meta` | `tip` / `supply` / `burned` / `contracts` / `orders` / `network` / `schema` | Chain tip (height ‖ id), circulating supply (UTXOs + contract accounts), cumulative burned seat rewards and fees, contract holdings, order totals (`OrderTotals`), network name, storage format version |
 | `undo` | Height | Every write this block makes to the tables above: (table, key, old value?), in write order; restored in reverse order on rollback |
 
@@ -125,9 +119,12 @@ Common rules:
 | `/api/programs` | `after, limit, hash` | Indexed deployments (§3.5) |
 | `/api/tokens` | `owner, mint, cursor, limit` | BRC-1 mints or holdings (§3.5.1) |
 | `/api/token/{mint}` | – | Current mint details (§3.5.1) |
+| `/api/token/{mint}/holders/history` | `cursor, limit` | Indexed holder changes (§3.5.1) |
 | `/api/token-transfers` | `kind, mint, cursor, limit` | Resolved BRC-1 events (§3.5.1) |
 | `/api/program/{id}/accounts` | `after, limit` | Program accounts (§3.5) |
 | `/api/account/{id}` | `before, limit` | Contract account (§3.5) |
+| `/api/mining-block/{height_or_id}` | – | Mining block details |
+| `/api/mining-blocks` | `cursor, limit` | Latest mining blocks |
 | `/api/search` | `q` | `{kind, key}` (§3.3) |
 | `/api/stream` | – | SSE (§3.6) |
 
@@ -138,11 +135,13 @@ Common rules:
 - `lag` = `node_height − indexed_height`, floored at 0. If either is null, `lag` is null and the service is unhealthy.
 - Failure to read the indexed tip returns 503 `{ok: false, error}`.
 
-**`/api/stats`**: `{network, height, tip, indexed_height, node_height, final_height, mining_height, supply_atoms, in_contracts_atoms, block_reward_atoms, mempool_txs, avg_block_secs_last_100, error?}`
+**`/api/stats`**: `{network, height, tip, indexed_height, node_height, final_height, mining_height, supply_atoms, in_contracts_atoms, block_reward_atoms, mempool_txs, tx_count_24h, active_miners_24h, avg_block_secs_last_100, avg_mining_block_secs, error?}`
 - `height` and `indexed_height` are the indexed ledger tip height; `tip` is its ID; `mining_height` is its mining height. All are null before indexing begins. `node_height`, `final_height`, and `mempool_txs` come from the latest successful `getinfo`, or are null if none has succeeded.
 - `supply` = all unspent outputs + contract account balances = Σsettled outputs − Σtransaction fees. Rewards and fees of seats awaiting settlement are not in circulation.
 - `in_contracts` = contract account holdings = Σcontract inflows − Σappended outputs.
 - `block_reward` = `block_reward(mining_height+1)`, using mining height 1 before indexing.
+- In the interval (server time − 86,400 seconds, server time], using ledger timestamps, `tx_count_24h` counts transactions including coinbases. Settlement entries are excluded. `active_miners_24h` counts distinct Pay addresses on included coinbases, regardless of settlement.
+- `avg_mining_block_secs` uses the latest 100 included mining blocks or all available if fewer. Divide elapsed mining header seconds by the number of intervals (at most 99) and round down. Fewer than two blocks or a negative elapsed time gives null.
 - `avg_block_secs_last_100` = (tip timestamp − timestamp at height `height − n`) / n, where n = min(height, 100), rounded down to whole seconds. Null at height 0 or before indexing.
 - `error` appears only when an error exists (§2.1).
 
@@ -153,6 +152,10 @@ Common rules:
 - `txs` counts entries in `txids` (included mining block coinbases, then transactions); `mined_blocks` counts included mining blocks; `size` is the full encoded block length in bytes.
 - `fees` = sum of non-coinbase transaction fees in the block, including order miner shares; `order_fees` is the portion from order settlement (§2.2).
 - `settled` = outputs created by seats settling in this block (rewards and seat fees); `burned` = rewards and seat fees of seats burned in this block.
+
+**`/api/mining-block/{height_or_id}`** accepts a decimal mining height or a 96-digit hex mining block ID. It returns `{mining_height, mblock_id, timestamp, miner, difficulty, certificate_bytes, included_height, included_block_id, seat}`. The timestamp comes from the mining header. The miner is the first Pay address in the coinbase or null. Difficulty is the integer work implied by the target, in decimal as a string. Certificate size counts proof payload bytes without framing. It is null when unavailable at indexing time. Inclusion refers to the ledger block. The seat uses the transaction format below, including its current settlement status. Invalid keys return 400 and missing blocks return 404.
+
+**`/api/mining-blocks`** returns `{mining_blocks, next_cursor}` with the same details in descending mining height order. Start with an empty or omitted cursor. Use the last height as the exclusive cursor for the next page. A null next cursor marks the end. The limit defaults to 20 and is capped at 100.
 
 **`/api/block/{height|id}`**: block list entry + `{parent, leader_key, final_epochs, tx_root, mined[], txids[], settled_txids[]}`. `mined` lists included mining block IDs in order; the first entries of `txids` are their coinbase txids, in the same order. `settled_txids` lists settlement entries, at positions after `txids`. A value containing only digits is interpreted as a height; otherwise the value must be a 96-hex-digit block ID. Only the indexed main chain is searched. Invalid values return 400; no match returns 404.
 
@@ -170,9 +173,10 @@ Common rules:
 ```text
 {txid, height, block_id, index, timestamp, final, kind, seat?, contract?, order_action?, order_id?,
  inputs:[{txid, index, value_atoms, lock, …}], outputs:[{index, appended, value_atoms, lock, …, spent_by?}],
- fee_atoms, contract_in_atoms?, receipt?, size}
+ net, fee_atoms, contract_in_atoms?, receipt?, size}
 ```
 - The index is searched first, then the node's mempool (`getmempooltx`). The endpoint returns 404 if the transaction is absent from both. For mempool transactions, `height`, `block_id`, and `index` are null, `final` is false, and `receipt` is absent.
+- `net` maps each Pay address in the inputs and outputs to a signed decimal string in atoms. It sums outputs including change and appended payments, then subtracts inputs. An unresolved input makes the entire field null.
 - `timestamp` is the block time in Unix seconds, or null for pending transactions.
 - `final` is true when `height` ≤ the node's `final_height`.
 - `kind`: `coinbase | transfer | order | deploy | call | settlement`.
@@ -214,10 +218,11 @@ Common rules:
 - Each mining block is attributed to the first Pay address of its coinbase. `blocks` counts attributed mining blocks; `from_height`/`to_height` are the ledger height bounds of the window, or null before indexing.
 - `miners` is ordered by descending block count, with ties broken by address bytes. `share_bps` = block count × 10000 / `blocks`, rounded down to an integer.
 
-**`/api/search?q=`**: `{kind: block|tx|address|order, key}`.
+**`/api/search?q=`**: `{kind: block|mining-block|tx|address|order, key}`.
 - Missing or empty `q` returns 400.
 - Values containing only digits: looks up a block by height; `key` is the block ID. Returns 404 if the height is absent.
-- 96 hex digits: searches, in order, blocks, transactions (including the node mempool, with node errors ignored), and orders. Returns 404 if none match.
+- An `m` followed by a decimal height selects a mining block. The kind is `mining-block` and the key is its ID.
+- 96 hex digits: searches, in order, mining blocks, ledger blocks, transactions (including the node mempool, with node errors ignored), and orders. Returns 404 if none match.
 - 64 hex digits: looks up an address. Returns 404 if the address has no history. Program and account IDs are not searched; use `/api/account/{id}`.
 - Any other value: parsed as a Bech32m address. A valid address returns `address` without requiring history; an invalid address or an address for another network returns 400.
 
@@ -297,6 +302,10 @@ The explorer recognizes BRC-1 account layouts and events. Matching a layout does
 - With no filter, items describe mints as above, with `node_height` on the page.
 - An `owner` address or a `mint` ID switches to nonzero holdings `{mint, program_id, account, owner, address, amount, decimals}`. Filters may be combined. `owner` is the raw ID, and `address` is its network encoding. A holding must match its program-derived account ID and the mint’s program.
 
+**`/api/token/{mint}/holders/history`** returns `{mint, events, next_cursor}`. Each event has `{kind, height, index, txid, account, owner, before, after}`. Successful calls are replayed at the indexed block, including calls between programs. Each holding account contributes at most one net change per transaction. A missing account has a null balance. An existing balance is a decimal string in token base units, including zero. The kinds are `created`, `balance_changed` and `closed`. Both account and owner are 64-digit hex IDs.
+
+Events descend by ledger height, transaction index and holding account ID. Use an empty or omitted cursor initially, then pass the opaque `next_cursor` unchanged for that mint until null. The default limit is 20 and the maximum is 100. An unknown mint returns an empty list.
+
 **`/api/token-transfers`** returns `{items, node_height, scanned, unresolved, next_cursor}`. Items have `{mint, program_id, kind, from, to, amount, decimals, txid, height, timestamp, log_index}`. Filter by `mint` or `kind` (`mint`, `transfer`, `burn`). The endpoints of a transfer are holding account IDs. Minting has a null source and burning a null destination.
 
 - The scan reads successful receipts from newest transaction to oldest, in log order within a transaction. It stops after 256 transactions, 8 MiB of encoded transactions, or the account lookup budget. It uses the emitting program and current account state to resolve the mint. Matching event layouts that cannot be resolved, for example after an account closes, are skipped and counted in `unresolved`.
@@ -316,10 +325,10 @@ The explorer recognizes BRC-1 account layouts and events. Matching a layout does
 - At most 256 concurrent streams are allowed (`MAX_STREAMS`); excess connections return 503 `{"error": "too many streams"}` with `Content-Type: application/json`.
 - A keep-alive comment is sent every 15 s.
 
-## 4. Web interface (`explorer/`)
+## 4. Web interface
 
 - Routes: `/` for statistics, recent blocks, and the mempool; `/block/[id]`, `/tx/[id]`, `/address/[id]`, `/order/[id]`. There is one search box at the top.
-- A separate Next.js project in `explorer/` runs on local port 3004. The main website's old `/explorer/*` URLs retain redirects.
-- API base URL: `NEXT_PUBLIC_EXPLORER_API`, default `http://127.0.0.1:8094`.
+- The main website's old `/explorer/*` URLs retain redirects.
+- API base URL: `https://explorer-api.devnet.bombyx.network`.
 
 - The web interface supports program/contract account details at `/account/{id}` and direct navigation through `account:<64hex>` and `program:<64hex>` searches. A bare 64-digit value is looked up as a program or account first, then as an address.

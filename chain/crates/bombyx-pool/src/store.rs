@@ -18,7 +18,8 @@ const COMMITTED: TableDefinition<&[u8], u64> = TableDefinition::new("committed")
 const PAYOUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("payouts");
 const RECENT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recent");
 
-const SCHEMA: u64 = 4;
+const OPEN: TableDefinition<u64, ()> = TableDefinition::new("open_payouts");
+const SCHEMA: u64 = 5;
 pub const HASHRATE_WINDOW_SECS: u64 = 900;
 pub const HASHRATE_MIN_SPAN_SECS: u64 = 60;
 pub const MAX_PAYOUT_ENTRIES: usize = 4096;
@@ -294,6 +295,14 @@ pub struct Payout {
 }
 
 impl Payout {
+    pub(crate) fn transaction(&self) -> Result<bombyx_tx::Transaction> {
+        let tx = bombyx_tx::Transaction::decode(&self.raw).map_err(|e| format!("payout {}: stored tx: {e}", self.id))?;
+        if tx.txid() != self.txid || tx.signed_inputs().is_empty() {
+            return Err(corrupt());
+        }
+        Ok(tx)
+    }
+
     pub fn total(&self) -> Result<Amount> {
         self.entries.iter().try_fold(Amount::ZERO, |a, (_, v)| a.checked_add(*v).map_err(|e| e.to_string()))
     }
@@ -418,6 +427,18 @@ fn check_schema(txn: &WriteTransaction) -> Result<()> {
     let stored = meta.get("schema").map_err(se)?.map(|v| v.value());
     match stored {
         Some(SCHEMA) => Ok(()),
+        Some(4) => {
+            if let Some(id) = meta.remove("open_payout").map_err(se)?.map(|v| v.value()) {
+                let t = txn.open_table(PAYOUTS).map_err(se)?;
+                let p = Payout::decode(t.get(id).map_err(se)?.ok_or_else(corrupt)?.value())?;
+                if p.id != id || p.status.is_final() {
+                    return Err(corrupt());
+                }
+                txn.open_table(OPEN).map_err(se)?.insert(id, ()).map_err(se)?;
+            }
+            meta.insert("schema", SCHEMA).map_err(se)?;
+            Ok(())
+        }
         None if txn.open_table(SHARES).map_err(se)?.is_empty().map_err(se)? && txn.open_table(BLOCKS).map_err(se)?.is_empty().map_err(se)? => {
             meta.insert("schema", SCHEMA).map_err(se)?;
             Ok(())
@@ -441,6 +462,7 @@ impl Store {
         txn.open_table(COMMITTED).map_err(se)?;
         txn.open_table(PAYOUTS).map_err(se)?;
         txn.open_table(RECENT).map_err(se)?;
+        txn.open_table(OPEN).map_err(se)?;
         check_schema(&txn)?;
         txn.commit().map_err(se)?;
         Ok(Self { db })
@@ -570,21 +592,48 @@ impl Store {
         Ok(out)
     }
 
-    pub fn open_payout(&self) -> Result<Option<Payout>> {
+    pub fn last_claim(&self) -> Result<u64> {
         let txn = self.db.begin_read().map_err(se)?;
-        let meta = txn.open_table(META).map_err(se)?;
-        let Some(id) = meta.get("open_payout").map_err(se)?.map(|v| v.value()) else { return Ok(None) };
+        Ok(txn.open_table(META).map_err(se)?.get("last_claim").map_err(se)?.map_or(0, |v| v.value()))
+    }
+
+    pub fn credit_claim(&self, id: u64, to: &Address, amount: Amount) -> Result<()> {
+        self.write(|txn| {
+            let mut meta = txn.open_table(META).map_err(se)?;
+            let last = meta.get("last_claim").map_err(se)?.map_or(0, |v| v.value());
+            if id == 0 || amount == Amount::ZERO {
+                return Err("invalid faucet claim".into());
+            }
+            if id == last {
+                return Ok(());
+            }
+            if last.checked_add(1) != Some(id) {
+                return Err("out-of-order faucet claim".into());
+            }
+            add_to(&mut txn.open_table(MATURED).map_err(se)?, to, amount)?;
+            meta.insert("last_claim", id).map_err(se)?;
+            Ok(())
+        })
+    }
+
+    pub fn open_payouts(&self) -> Result<Vec<Payout>> {
+        let txn = self.db.begin_read().map_err(se)?;
         let t = txn.open_table(PAYOUTS).map_err(se)?;
-        let rec = t.get(id).map_err(se)?.ok_or_else(corrupt)?;
-        Ok(Some(Payout::decode(rec.value())?))
+        let mut out = Vec::new();
+        for row in txn.open_table(OPEN).map_err(se)?.iter().map_err(se)? {
+            let id = row.map_err(se)?.0.value();
+            let p = Payout::decode(t.get(id).map_err(se)?.ok_or_else(corrupt)?.value())?;
+            if p.id != id || p.status.is_final() {
+                return Err(corrupt());
+            }
+            out.push(p);
+        }
+        Ok(out)
     }
 
     pub fn create_payout(&self, p: &mut Payout) -> Result<u64> {
         self.write(|txn| {
             let mut meta = txn.open_table(META).map_err(se)?;
-            if meta.get("open_payout").map_err(se)?.is_some() {
-                return Err("a payout is still open".into());
-            }
             if p.status != PayoutStatus::Prepared
                 || p.entries.is_empty()
                 || p.entries.len() > MAX_PAYOUT_ENTRIES
@@ -594,8 +643,6 @@ impl Store {
             }
             let id = meta.get("next_payout").map_err(se)?.map_or(0, |v| v.value());
             meta.insert("next_payout", id.checked_add(1).ok_or("payout id overflow")?).map_err(se)?;
-            meta.insert("open_payout", id).map_err(se)?;
-            p.id = id;
             let matured = txn.open_table(MATURED).map_err(se)?;
             let mut committed = txn.open_table(COMMITTED).map_err(se)?;
             let mut seen = std::collections::BTreeSet::new();
@@ -609,6 +656,21 @@ impl Store {
                 }
                 add_to(&mut committed, a, *x)?;
             }
+            let mut open = txn.open_table(OPEN).map_err(se)?;
+            let payouts = txn.open_table(PAYOUTS).map_err(se)?;
+            let tx = p.transaction()?;
+            for row in open.iter().map_err(se)? {
+                let other = row.map_err(se)?.0.value();
+                let active = Payout::decode(payouts.get(other).map_err(se)?.ok_or_else(corrupt)?.value())?;
+                let reserved = active.transaction()?;
+                if tx.signed_inputs().iter().any(|input| input.prev.txid == active.txid ||
+                    reserved.signed_inputs().iter().any(|i| i.prev == input.prev)) {
+                    return Err("payout input already reserved".into());
+                }
+            }
+            drop(payouts);
+            open.insert(id, ()).map_err(se)?;
+            p.id = id;
             txn.open_table(PAYOUTS).map_err(se)?.insert(id, p.encode().as_slice()).map_err(se)?;
             Ok(id)
         })
@@ -616,14 +678,14 @@ impl Store {
 
     pub fn update_payout(&self, id: u64, u: PayoutUpdate) -> Result<Payout> {
         self.write(|txn| {
-            let mut meta = txn.open_table(META).map_err(se)?;
-            if meta.get("open_payout").map_err(se)?.map(|v| v.value()) != Some(id) {
+            let mut open = txn.open_table(OPEN).map_err(se)?;
+            if open.get(id).map_err(se)?.is_none() {
                 return Err(format!("payout {id} is not open"));
             }
             let mut t = txn.open_table(PAYOUTS).map_err(se)?;
             let mut p = Payout::decode(t.get(id).map_err(se)?.ok_or_else(corrupt)?.value())?;
-            if u.status == PayoutStatus::Aborted && p.status != PayoutStatus::Prepared {
-                return Err(format!("payout {id} was broadcast; it cannot be aborted"));
+            if u.status == PayoutStatus::Aborted {
+                return Err(format!("payout {id} may have been broadcast and cannot be aborted"));
             }
             if u.status == PayoutStatus::Prepared && p.status != PayoutStatus::Prepared {
                 return Err(format!("payout {id} cannot go back to prepared"));
@@ -639,7 +701,7 @@ impl Store {
                 }
             }
             if u.status.is_final() {
-                meta.remove("open_payout").map_err(se)?;
+                open.remove(id).map_err(se)?;
             }
             Ok(p)
         })

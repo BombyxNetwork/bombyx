@@ -2,9 +2,9 @@ import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 
-const [dir, port, host = '127.0.0.1'] = process.argv.slice(2);
+const [dir, port, host = '127.0.0.1', gatewayPort] = process.argv.slice(2);
 if (!dir || !port) {
-  console.error('usage: serve-static.mjs <dir> <port> [host]');
+  console.error('usage: serve-static.mjs <dir> <port> [host] [gateway-port]');
   process.exit(2);
 }
 const root = resolve(dir);
@@ -77,6 +77,16 @@ createServer(async (req, res) => {
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405).end();
+    return;
+  }
+  if (gatewayPort && host === '127.0.0.1' && req.method === 'GET' && pathname === '/v1/providers') {
+    try {
+      const upstream = await fetch(`http://127.0.0.1:${Number(gatewayPort)}/v1/providers`, { redirect: 'error' });
+      const body = await upstream.text();
+      res.writeHead(upstream.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(body);
+    } catch {
+      res.writeHead(502).end();
+    }
     return;
   }
   const moved = redirect(pathname);

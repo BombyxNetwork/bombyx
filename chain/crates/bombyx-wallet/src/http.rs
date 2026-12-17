@@ -17,7 +17,7 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-const MAX_RESPONSE: u64 = 64 << 20;
+pub(crate) const MAX_RESPONSE: u64 = 64 << 20;
 const MAX_HEAD: usize = 16 << 10;
 
 pub struct Response {

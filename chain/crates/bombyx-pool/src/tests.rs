@@ -422,7 +422,7 @@ fn payout_lifecycle_pays_exact_amounts_once() {
     let r = step(&t.pool, &key, &cfg, 5).unwrap();
     let Step::Created { id, status, total: tot, fee, outputs } = r else { panic!("{r:?}") };
     assert_eq!((id, status, tot.atoms(), outputs), (0, PayoutStatus::Broadcast, total, 3));
-    let p = t.pool.store.open_payout().unwrap().unwrap();
+    let p = t.pool.store.open_payouts().unwrap().remove(0);
     let Transaction::Transfer { outputs: outs, .. } = Transaction::decode(&p.raw).unwrap() else { panic!() };
     let mut want = credits.clone();
     want.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -437,7 +437,7 @@ fn payout_lifecycle_pays_exact_amounts_once() {
     let m = wait_included(&t.node, p.txid);
     let h = t.node.tx(p.txid).unwrap().unwrap().height;
     assert_eq!(step(&t.pool, &key, &cfg, 7).unwrap(), Step::Advanced { id, status: PayoutStatus::Broadcast });
-    assert_eq!(t.pool.store.open_payout().unwrap().unwrap().seen_height, h);
+    assert_eq!(t.pool.store.open_payouts().unwrap().remove(0).seen_height, h);
     mine_to(&t.node, m + FINAL_DEPTH - 1);
     assert_eq!(step(&t.pool, &key, &cfg, 8).unwrap(), Step::Advanced { id, status: PayoutStatus::Broadcast });
     external_block(&t.node, miner(9));
@@ -488,7 +488,7 @@ fn conflicting_spend_drops_then_insolvent_then_repays() {
     external_block(&t.node, miner(9));
     let since = t.node.info().unwrap().height;
     assert_eq!(step(&t.pool, &key, &cfg, 5).unwrap(), Step::Advanced { id, status: PayoutStatus::Prepared });
-    assert_eq!(t.pool.store.open_payout().unwrap().unwrap().conflict_since, since);
+    assert_eq!(t.pool.store.open_payouts().unwrap().remove(0).conflict_since, since);
     assert!(t.pool.store.owed().unwrap().is_empty());
     for _ in 0..2 {
         external_block(&t.node, miner(9));
@@ -509,7 +509,7 @@ fn conflicting_spend_drops_then_insolvent_then_repays() {
     external_block(&t.node, miner(9));
     let r = step(&t.pool, &key, &cfg, 9).unwrap();
     assert!(matches!(r, Step::Created { id: 1, status: PayoutStatus::Broadcast, outputs: 3, .. }), "{r:?}");
-    let m = wait_included(&t.node, t.pool.store.open_payout().unwrap().unwrap().txid);
+    let m = wait_included(&t.node, t.pool.store.open_payouts().unwrap().remove(0).txid);
     mine_to(&t.node, m + FINAL_DEPTH);
     assert_eq!(step(&t.pool, &key, &cfg, 10).unwrap(), Step::Advanced { id: 1, status: PayoutStatus::Confirmed });
     for (a, x) in &credits {
@@ -518,16 +518,16 @@ fn conflicting_spend_drops_then_insolvent_then_repays() {
 }
 
 #[test]
-fn rejected_prepared_aborts_but_broadcast_is_kept() {
+fn rejected_rebroadcast_never_releases_uncertain_payments() {
     let t = net("payout-abort");
     let credits = funded(&t);
     let key = pool_key();
     let cfg = pc(1, 50);
     let wrong = Keypair::from_seed(&[0x55; 32]);
     let (id, _) = record_only(&t, &wrong, &credits);
-    assert_eq!(step(&t.pool, &key, &cfg, 5).unwrap(), Step::Advanced { id, status: PayoutStatus::Aborted });
-    assert_eq!(t.pool.store.owed().unwrap(), credits);
-    let (id, _) = record_only(&t, &wrong, &credits);
+    assert!(t.pool.store.update_payout(id, PayoutUpdate { status: PayoutStatus::Aborted, seen_height: 0, conflict_since: 0 }).is_err());
+    assert_eq!(step(&t.pool, &key, &cfg, 5).unwrap(), Step::Advanced { id, status: PayoutStatus::Prepared });
+    assert!(t.pool.store.owed().unwrap().is_empty());
     t.pool.store.update_payout(id, PayoutUpdate { status: PayoutStatus::Broadcast, seen_height: 0, conflict_since: 0 }).unwrap();
     assert_eq!(step(&t.pool, &key, &cfg, 6).unwrap(), Step::Advanced { id, status: PayoutStatus::Broadcast });
     assert!(t.pool.store.owed().unwrap().is_empty());
@@ -559,21 +559,30 @@ fn store_guards_and_thresholds() {
     assert!(t.pool.store.create_payout(&mut mk(vec![(a, Amount::ZERO)])).is_err());
     assert!(t.pool.store.create_payout(&mut mk(vec![(credits[1].0, one), (miner(7), one)])).is_err());
     assert_eq!(t.pool.store.owed().unwrap(), credits);
-    assert!(t.pool.store.open_payout().unwrap().is_none());
+    assert!(t.pool.store.open_payouts().unwrap().is_empty());
     let mut sorted = credits.clone();
     sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let r = step(&t.pool, &key, &pc(sorted[0].1.atoms(), 50), 5).unwrap();
     assert!(matches!(r, Step::Created { outputs: 1, .. }), "{r:?}");
-    assert_eq!(t.pool.store.open_payout().unwrap().unwrap().entries, vec![sorted[0]]);
-    assert!(t.pool.store.create_payout(&mut mk(vec![(sorted[1].0, one)])).unwrap_err().contains("still open"));
-    let m = wait_included(&t.node, t.pool.store.open_payout().unwrap().unwrap().txid);
+    assert_eq!(t.pool.store.open_payouts().unwrap().remove(0).entries, vec![sorted[0]]);
+    let mut overlap = t.pool.store.open_payouts().unwrap().remove(0);
+    overlap.status = PayoutStatus::Prepared;
+    overlap.entries = vec![(sorted[1].0, one)];
+    assert!(t.pool.store.create_payout(&mut overlap).unwrap_err().contains("already reserved"));
+    let m = wait_included(&t.node, t.pool.store.open_payouts().unwrap().remove(0).txid);
+    let waiting = crate::payout::available(&t.pool.store, &t.pool.cfg.rpc, t.owner).unwrap();
+    assert!(waiting.coins.is_empty() && waiting.pending_change > Amount::ZERO);
+    assert!(matches!(step(&t.pool, &key, &pc(1, 1), 5).unwrap(), Step::Advanced { status: PayoutStatus::Broadcast, .. }));
+    assert_eq!(t.pool.store.payouts().unwrap().len(), 1);
     mine_to(&t.node, m + FINAL_DEPTH);
     assert!(matches!(step(&t.pool, &key, &pc(1, 1), 6).unwrap(), Step::Advanced { status: PayoutStatus::Confirmed, .. }));
     let r = step(&t.pool, &key, &pc(1, 1), 7).unwrap();
     assert!(matches!(r, Step::Created { outputs: 1, .. }), "{r:?}");
-    assert_eq!(t.pool.store.open_payout().unwrap().unwrap().entries, vec![sorted[1]]);
+    assert_eq!(t.pool.store.open_payouts().unwrap().remove(0).entries, vec![sorted[1]]);
     assert!(PayoutConfig { max_outputs: 0, ..pc(1, 1) }.check().is_err());
     assert!(pc(0, 1).check().is_err());
+    assert!(pc(1, crate::store::MAX_PAYOUT_ENTRIES).check().is_ok());
+    assert!(pc(1, crate::store::MAX_PAYOUT_ENTRIES + 1).check().is_err());
 }
 
 #[test]
@@ -598,7 +607,7 @@ fn old_schema_is_rejected() {
         }
         txn.commit().unwrap();
     };
-    for (v, want) in [(None, "schema 1 is not supported"), (Some(3), "schema 3 is not supported"), (Some(5), "newer than supported")] {
+    for (v, want) in [(None, "schema 1 is not supported"), (Some(3), "schema 3 is not supported"), (Some(6), "newer than supported")] {
         set(v);
         let e = Store::open(&path).err().unwrap();
         assert!(e.contains(want), "{e}");
@@ -737,4 +746,94 @@ mod plain {
         assert_eq!(proved.load(Ordering::SeqCst), 1);
         assert_eq!(pool.store.share_count().unwrap(), 2);
     }
+}
+
+#[test]
+fn independent_payouts_survive_restart_and_rebroadcast() {
+    let t = net("parallel");
+    let key = pool_key();
+    for _ in 0..MAT + 3 {
+        external_block(&t.node, t.owner);
+    }
+    let cfg = pc(1, 1);
+    for i in 1..=2 {
+        t.pool.store.credit(&miner(i), Amount::from_atoms(100000).unwrap()).unwrap();
+        let r = step(&t.pool, &key, &cfg, u64::from(i)).unwrap();
+        assert!(matches!(r, Step::Created { status: PayoutStatus::Broadcast, .. }), "{r:?}");
+    }
+    let open = t.pool.store.open_payouts().unwrap();
+    assert_eq!(open.len(), 2);
+    let funds = crate::payout::available(&t.pool.store, &t.pool.cfg.rpc, t.owner).unwrap();
+    let change = open.iter().map(|p| p.transaction().unwrap().outputs()[1].value)
+        .try_fold(Amount::ZERO, |a, x| a.checked_add(x)).unwrap();
+    assert_eq!(funds.pending_change, change);
+    assert!(funds.coins.iter().all(|(op, _)| open.iter().all(|p| p.txid != op.txid)));
+    let first = open[0].transaction().unwrap();
+    let second = open[1].transaction().unwrap();
+    assert!(first.signed_inputs().iter().all(|a| second.signed_inputs().iter().all(|b| a.prev != b.prev)));
+    assert!(t.pool.store.owed().unwrap().is_empty());
+    let rpc = t.pool.cfg.rpc.clone();
+    let chain = t.pool.chain;
+    let owner = t.owner;
+    drop(t.pool);
+    let path = std::env::temp_dir().join(format!("bombyx-pool-parallel-{}/pool.redb", std::process::id()));
+    let store = Store::open(&path).unwrap();
+    let w = crate::payout::HotWallet { rpc, chain: &chain, address: owner, key: &key };
+    crate::payout::step_store(&store, &w, &cfg, 99).unwrap();
+    assert_eq!(store.payouts().unwrap(), open);
+    assert_eq!(t.node.info().unwrap().mempool_txs, 2);
+    let h = wait_included(&t.node, second.txid());
+    mine_to(&t.node, h + FINAL_DEPTH);
+    crate::payout::step_store(&store, &w, &cfg, 100).unwrap();
+    assert!(store.open_payouts().unwrap().is_empty());
+    for i in 1..=2 {
+        assert_eq!(balance(&t.node, miner(i)), 100000);
+    }
+}
+
+#[test]
+fn migrated_broadcast_missing_from_pool_reuses_signed_transaction() {
+    let t = net("migrate");
+    let credits = funded(&t);
+    let key = pool_key();
+    let (id, tx) = record_only(&t, &key, &credits);
+    t.pool.store.update_payout(id, PayoutUpdate { status: PayoutStatus::Broadcast, seen_height: 0, conflict_since: 0 }).unwrap();
+    let rpc = t.pool.cfg.rpc.clone();
+    let chain = t.pool.chain;
+    let owner = t.owner;
+    drop(t.pool);
+    let path = std::env::temp_dir().join(format!("bombyx-pool-migrate-{}/pool.redb", std::process::id()));
+    {
+        let db = redb::Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(redb::TableDefinition::<&str, u64>::new("meta")).unwrap();
+            meta.insert("schema", 4).unwrap();
+            meta.insert("open_payout", id).unwrap();
+        }
+        txn.delete_table(redb::TableDefinition::<u64, ()>::new("open_payouts")).unwrap();
+        txn.commit().unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.open_payouts().unwrap()[0].transaction().unwrap().txid(), tx.txid());
+    assert_eq!(t.node.info().unwrap().mempool_txs, 0);
+    let w = crate::payout::HotWallet { rpc, chain: &chain, address: owner, key: &key };
+    for i in 1..=2 {
+        crate::payout::step_store(&store, &w, &pc(1, 50), i).unwrap();
+        assert_eq!(store.payouts().unwrap().len(), 1);
+        assert_eq!(t.node.info().unwrap().mempool_txs, 1);
+    }
+    wait_included(&t.node, tx.txid());
+}
+
+#[test]
+fn rejected_new_payout_keeps_balances_owed() {
+    let t = net("preflight");
+    let credits = funded(&t);
+    let wrong = Keypair::from_seed(&[0x55; 32]);
+    let e = step(&t.pool, &wrong, &pc(1, 50), 5).unwrap_err();
+    assert!(e.contains("transaction rejected"), "{e}");
+    assert!(t.pool.store.payouts().unwrap().is_empty());
+    assert_eq!(t.pool.store.owed().unwrap(), credits);
+    assert!(matches!(step(&t.pool, &pool_key(), &pc(1, 50), 6).unwrap(), Step::Created { status: PayoutStatus::Broadcast, .. }));
 }

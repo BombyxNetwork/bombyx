@@ -56,6 +56,15 @@ impl Sandbox {
         validate_code(code)?;
         self.deploys += 1;
         let id = program_id(&tagged_hash(b"bombyx/sandbox-deploy", &self.deploys.to_le_bytes()), 0);
+        self.install(id, code, authority)
+    }
+
+    pub fn deploy_at(&mut self, id: Hash32, code: &[u8], authority: Option<Address>) -> Result<Hash32, Failure> {
+        validate_code(code)?;
+        self.install(id, code, authority)
+    }
+
+    fn install(&mut self, id: Hash32, code: &[u8], authority: Option<Address>) -> Result<Hash32, Failure> {
         match contract::deploy(self, id, code, authority) {
             Ok(true) => Ok(id),
             Ok(false) => Err(Failure::Access(contract::DEPLOY_OCCUPIED)),

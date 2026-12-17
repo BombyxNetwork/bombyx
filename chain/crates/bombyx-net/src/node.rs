@@ -189,6 +189,7 @@ pub(crate) enum Local {
     Seat { mining_height: u64, reply: Reply<Result<Option<bombyx_chain::SeatRecord>, String>> },
     Settlement { id: Hash48, reply: Reply<Result<Option<Vec<bombyx_chain::Settlement>>, String>> },
     Block { at: BlockRef, reply: Reply<Result<Option<BlockRaw>, String>> },
+    MinedCertBytes { id: Hash48, reply: Reply<Result<Option<u64>, String>> },
     Mempool { reply: Reply<Vec<Hash48>> },
     MempoolTx { txid: Hash48, reply: Reply<Option<Transaction>> },
     TxCheck { tx: Box<Transaction>, reply: Reply<Result<TxCheck, String>> },
@@ -961,6 +962,10 @@ impl Core {
             Local::Block { at, reply } => {
                 let _ = reply.send(self.block_raw(at).map_err(|e| e.to_string()));
             }
+            Local::MinedCertBytes { id, reply } => {
+                let size = self.chain.mined(&id).map(|v| v.map(|(_, cert)| cert.proof.len() as u64));
+                let _ = reply.send(size.map_err(|e| e.to_string()));
+            }
             Local::Mempool { reply } => {
                 let _ = reply.send(self.mempool.txids());
             }
@@ -1314,6 +1319,10 @@ impl NodeHandle {
 
     pub fn block(&self, at: BlockRef) -> Result<Option<BlockRaw>, String> {
         self.request(|reply| Local::Block { at, reply })?
+    }
+
+    pub fn mined_cert_bytes(&self, id: Hash48) -> Result<Option<u64>, String> {
+        self.request(|reply| Local::MinedCertBytes { id, reply })?
     }
 
     pub fn mempool(&self) -> Result<Vec<Hash48>, String> {

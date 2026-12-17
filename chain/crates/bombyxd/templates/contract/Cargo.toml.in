@@ -9,10 +9,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-bombyx-contract = { path = "{{sdk}}" }
+bombyx-contract = { {{sdk}} }
 
 [dev-dependencies]
-bombyx-contract-test = { path = "{{test}}" }
+bombyx-contract-test = { {{test}} }
 
 # Standalone project, not part of an outer workspace.
 [workspace]

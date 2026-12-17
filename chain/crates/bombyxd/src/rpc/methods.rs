@@ -330,11 +330,15 @@ fn getblock(svc: &Service, p: &Params<'_>) -> RpcResult {
     let mut m = block_place(&raw);
     m.insert("size".into(), raw.bytes.len().into());
     m.insert("header".into(), Value::Object(header_fields(svc, &b.header)));
-    let mined: Vec<Value> = b
-        .mined
-        .iter()
-        .map(|e| json!({ "id": e.id().to_string(), "height": e.header.height, "coinbase": e.coinbase.txid().to_string() }))
-        .collect();
+    let mut mined = Vec::with_capacity(b.mined.len());
+    for e in &b.mined {
+        let id = e.id();
+        let mut entry = json!({ "id": id.to_string(), "height": e.header.height, "coinbase": e.coinbase.txid().to_string() });
+        if let Some(size) = svc.node.mined_cert_bytes(id).map_err(node_err)? {
+            entry["cert_bytes"] = size.into();
+        }
+        mined.push(entry);
+    }
     m.insert("mined".into(), mined.into());
     m.insert(
         "aux".into(),

@@ -1,0 +1,219 @@
+use crate::config::Alias;
+use bombyx_crypto::{Address, NetClass};
+use bombyx_primitives::Hash32;
+use bombyx_tx::{AccountMeta, CallBody};
+use bombyx_wallet::{Result, idl::Idl, parse_id, parse_user_address};
+use bombyxd::contract;
+use std::{collections::BTreeMap, path::PathBuf};
+
+pub type Programs = BTreeMap<String, Hash32>;
+
+#[derive(clap::Args)]
+#[group(id = "ContractArguments")]
+pub struct Call {
+    pub program: String,
+    pub instruction: String,
+    #[arg(value_name = "NAME=VALUE")]
+    pub args: Vec<String>,
+    #[arg(long = "account", value_name = "NAME=ID_OR_ALIAS")]
+    pub accounts: Vec<String>,
+    #[arg(long)]
+    pub idl: Option<PathBuf>,
+    #[arg(long)]
+    pub deposit: Option<String>,
+    #[arg(long)]
+    pub fuel: Option<u64>,
+    #[arg(long, default_value_t = 1)]
+    pub fuel_price: u64,
+    #[arg(long)]
+    pub fee: Option<u64>,
+    #[arg(long)]
+    pub cosigner: Vec<String>,
+}
+
+pub struct Names<'a> {
+    pub programs: &'a Programs,
+    pub aliases: &'a BTreeMap<String, Alias>,
+    pub signer: Address,
+    pub net: NetClass,
+}
+
+fn pair(s: &str) -> Result<(&str, &str)> {
+    s.split_once('=')
+        .ok_or_else(|| format!("Expected name=value, got {s:?}"))
+}
+
+impl Names<'_> {
+    pub fn program(&self, name: &str) -> Result<Hash32> {
+        let name = name.strip_prefix('$').unwrap_or(name);
+        self.programs
+            .get(name)
+            .copied()
+            .or_else(|| parse_id(name).ok())
+            .ok_or_else(|| {
+                format!("Unknown program {name:?}. Deploy it first or use a 64-digit program ID.")
+            })
+    }
+
+    pub fn account(&self, value: &str) -> Result<Hash32> {
+        self.resolve(value, &mut vec![])
+    }
+
+    fn resolve(&self, value: &str, stack: &mut Vec<String>) -> Result<Hash32> {
+        if value == "$signer" {
+            return Ok(self.signer.0);
+        }
+        let name = value.strip_prefix('$').unwrap_or(value);
+        if let Some(alias) = self.aliases.get(name) {
+            if stack.iter().any(|v| v == name) {
+                return Err(format!("reel.toml: cyclic account alias {name}"));
+            }
+            stack.push(name.into());
+            let program = self.program(&alias.program)?;
+            let mut seeds = Vec::new();
+            for seed in &alias.seeds {
+                if let Some(id) = seed.strip_prefix("id:").filter(|s| s.starts_with('$')) {
+                    seeds.push(format!("id:{}", self.resolve(id, stack)?));
+                } else {
+                    seeds.push(seed.clone())
+                }
+            }
+            stack.pop();
+            return contract::pda_of(&program, &seeds, self.net)
+                .map_err(|e| format!("reel.toml accounts.{name}.seeds: {e}"));
+        }
+        self.programs.get(name).copied().or_else(||parse_user_address(name,self.net).ok().map(|a|a.0)).ok_or_else(||format!("Unknown account {value:?}. Supply an ID or define [accounts.{name}] in reel.toml."))
+    }
+
+    pub fn body(&self, call: &Call, idl: &Idl, max: u64) -> Result<CallBody> {
+        let ix = idl.instruction(&call.instruction)?;
+        let mut supplied = BTreeMap::new();
+        for kv in &call.accounts {
+            let (key, val) = pair(kv)?;
+            if !ix.accounts.iter().any(|a| a.name == key) {
+                return Err(format!("Unknown account {key:?} for {}", ix.name));
+            }
+            if supplied.insert(key, val).is_some() {
+                return Err(format!("Duplicate account {key:?}"));
+            }
+        }
+        let mut missing = Vec::new();
+        let mut accounts = Vec::new();
+        for a in &ix.accounts {
+            let name = a.name.as_str();
+            if !supplied.contains_key(name) && !self.aliases.contains_key(name) {
+                missing.push(name);
+                continue;
+            }
+            let id = self.account(supplied.get(name).copied().unwrap_or(name))?;
+            accounts.push(AccountMeta {
+                id,
+                writable: a.writable,
+            });
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "Missing accounts: {}. Supply --account name=alias_or_id.",
+                missing.join(", ")
+            ));
+        }
+        let args = call
+            .args
+            .iter()
+            .map(|v| {
+                let (k, v) = pair(v)?;
+                Ok((k.to_owned(), v.to_owned()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let data = idl.encode(&ix.name, &args, &|v| Ok(self.account(v)?.0))?;
+        let deposit = call
+            .deposit
+            .as_deref()
+            .map(|s| {
+                let (name, amount) = s
+                    .split_once(':')
+                    .ok_or("Use --deposit name:atoms or name:min:bytes")?;
+                let i = ix
+                    .accounts
+                    .iter()
+                    .position(|a| a.name == name)
+                    .ok_or_else(|| format!("Unknown deposit account {name:?}"))?;
+                contract::parse_deposit(&format!("{i}:{amount}"))
+            })
+            .transpose()?;
+        let body = CallBody {
+            program: self.program(&call.program)?,
+            accounts,
+            data,
+            deposit,
+            fuel_limit: call.fuel.unwrap_or(max),
+            fuel_price: call.fuel_price,
+        };
+        body.check()?;
+        Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arguments_and_accounts() -> Result<()> {
+        let idl = Idl::parse(include_str!(
+            "../../../contracts/standards/brc1/brc1.idl.json"
+        ))?;
+        let names = Names {
+            programs: &BTreeMap::from([("token".into(), Hash32([1; 32]))]),
+            aliases: &BTreeMap::new(),
+            signer: Address(Hash32([2; 32])),
+            net: NetClass::Dev,
+        };
+        let mut call = Call {
+            program: "token".into(),
+            instruction: "transfer".into(),
+            args: vec![],
+            accounts: vec![],
+            idl: None,
+            deposit: None,
+            fuel: None,
+            fuel_price: 1,
+            fee: None,
+            cosigner: vec![],
+        };
+        let body = |c: &Call| names.body(c, &idl, 1_000_000);
+        let err = body(&call).expect_err("missing accounts");
+        assert!(err.contains("from") && err.contains("to"), "{err}");
+        call.accounts = vec![format!("to={}", "03".repeat(32)), "from=$signer".into()];
+        for args in [
+            vec![],
+            vec!["amount=0", "amount=0"],
+            vec!["amount=2", "extra=0"],
+            vec!["amount=18446744073709551616"],
+        ] {
+            call.args = args.into_iter().map(String::from).collect();
+            assert!(body(&call).is_err());
+        }
+        for n in [0, u64::MAX] {
+            call.args = vec![format!("amount={n}")];
+            let b = body(&call)?;
+            assert_eq!(&b.data[1..], n.to_le_bytes());
+            assert_eq!(b.accounts[0].id, names.signer.0);
+            assert!(b.accounts[0].writable);
+        }
+        for key in ["to", "other"] {
+            call.accounts.push(format!("{key}=$signer"));
+            assert!(body(&call).is_err());
+            call.accounts.pop();
+        }
+        let max = bombyx_primitives::MAX_AMOUNT;
+        call.deposit = Some(format!("from:{max}"));
+        assert_eq!(body(&call)?.deposit.expect("deposit").amount.atoms(), max);
+        call.deposit = Some(format!("from:{}", max + 1));
+        assert!(body(&call).is_err());
+        for d in ["from:0", "to:18446744073709551616", "wrong:min:56"] {
+            call.deposit = Some(d.into());
+            assert!(body(&call).is_err());
+        }
+        Ok(())
+    }
+}

@@ -15,7 +15,7 @@ use crate::bridge::{Bridge, Config, OrderPolicy};
 use crate::keys;
 
 #[derive(Parser)]
-#[command(name = "bombyx-client", about = "Bombyx client bridge: a local OpenAI Batch compatible API")]
+#[command(name = "bombyx-client", version, about = "Bombyx client bridge: a local OpenAI Batch compatible API")]
 pub struct Cli {
     #[command(subcommand)]
     pub cmd: Cmd,

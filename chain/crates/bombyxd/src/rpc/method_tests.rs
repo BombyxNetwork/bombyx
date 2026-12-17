@@ -125,14 +125,14 @@ fn param_shape_errors() {
 
 const SEND: u64 = ATOMS_PER_BOMX;
 
-fn mine(s: &Service, payee: &str) -> (Value, u64) {
+fn mine(s: &Service, payee: &str) -> (Value, u64, usize) {
     let t = ok(s, "gettemplate", json!([payee]));
     let hb = hex::decode(t["header_hex"].as_str().unwrap()).unwrap();
     let mut h = Header::read(&mut bombyx_tx::codec::Reader::new(&hb)).unwrap();
     let c = DevHashWork::mine(&mut h, 0, u64::MAX).unwrap();
     let r = ok(s, "submitwork", json!([hex::encode(h.encode()), c.version, hex::encode(&c.proof)]));
     wait("mined block in the ledger", 60, || s.node.info().unwrap().mining_height >= h.height);
-    (r, h.height)
+    (r, h.height, c.proof.len())
 }
 
 fn pay(s: &Service, from: &Keypair, coin: usize, to: Address, fee: u64) -> Transaction {
@@ -177,14 +177,14 @@ fn methods_end_to_end() {
     assert_eq!(tpl["height"].as_u64(), Some(mh0 + 1));
     assert_eq!(tpl["vote_key"].as_str().unwrap(), crate::testnode::vote_key().public_key().key_id().to_string());
     assert_eq!(ok(&s, "getblockheader", json!([tpl["anchor"]]))["active"], true);
-    let (r, mh) = mine(&s, &miner.0.to_string());
+    let (r, mh, _) = mine(&s, &miner.0.to_string());
     assert_eq!(keys(&r), set(&["block_id", "result"]));
     assert_eq!(r["result"].as_str(), Some("accepted"));
     assert_eq!(mh, mh0 + 1);
     let mut h = Header::read(&mut bombyx_tx::codec::Reader::new(&hex::decode(tpl["header_hex"].as_str().unwrap()).unwrap())).unwrap();
     h.tx_root.0[0] ^= 1;
     assert_eq!(err(&s, "submitwork", json!([hex::encode(h.encode()), 1, ""])).code, -32003);
-    let (r, mh) = mine(&s, &miner.to_text(NetClass::Dev));
+    let (r, mh, cert_bytes) = mine(&s, &miner.to_text(NetClass::Dev));
     assert_eq!((r["result"].as_str(), mh), (Some("accepted"), mh0 + 2));
     let mblock = r["block_id"].clone();
 
@@ -204,12 +204,14 @@ fn methods_end_to_end() {
     assert_eq!(b1["mining_height"].as_u64(), Some(mh));
     let mined = b1["mined"].as_array().unwrap();
     let entry = mined.iter().find(|e| e["id"] == mblock).unwrap();
-    assert_eq!(keys(entry), set(&["id", "height", "coinbase"]));
+    assert_eq!(keys(entry), set(&["id", "height", "coinbase", "cert_bytes"]));
+    assert_eq!(entry["cert_bytes"], cert_bytes);
     assert_eq!(entry["height"].as_u64(), Some(mh));
     let txids = b1["txids"].as_array().unwrap();
     assert_eq!(txids[..mined.len()].iter().collect::<Vec<_>>(), mined.iter().map(|e| &e["coinbase"]).collect::<Vec<_>>());
     let id = b1["id"].as_str().unwrap().to_string();
     let b2 = ok(&s, "getblock", json!({"block": id, "verbosity": 2}));
+    assert_eq!(b2["mined"], b1["mined"]);
     assert_eq!(keys(&b2), set(&[PLACE, &["size", "header", "mined", "aux", "txs"]].concat()));
     assert_eq!(keys(&b2["txs"][0]), set(&["txid", "hex"]));
     assert_eq!(&b2["txs"].as_array().unwrap().iter().map(|t| t["txid"].clone()).collect::<Vec<_>>(), txids);

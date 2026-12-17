@@ -394,6 +394,14 @@ fn action_of(cmd: &ActCmd, order: &Hash48) -> Result<OrderAction> {
 }
 
 fn landed(rpc: &Rpc, s: &State, txid: Hash48) -> Result<bool> {
+    if rpc.is_url() {
+        let v = rpc.call("txstatus", serde_json::json!([txid.to_string()]))?;
+        return match v["status"].as_str() {
+            Some("confirmed") => Ok(true),
+            Some("mempool" | "unknown") => Ok(false),
+            _ => Err("unexpected txstatus reply".into()),
+        };
+    }
     if s.escrow.as_ref().is_some_and(|(op, _)| op.txid == txid) {
         return Ok(true);
     }
@@ -417,7 +425,7 @@ fn act(rpc: &Rpc, chain: &ChainId, dev_fund: Address, order: Hash48, cmd: &ActCm
     const MAX_REBUILDS: u32 = 20;
     let mut rebuilds = 0;
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(if rpc.is_url() { 2000 } else { 500 }));
         let s = state(rpc, &order)?;
         let txid = tx.txid();
         if landed(rpc, &s, txid)? {

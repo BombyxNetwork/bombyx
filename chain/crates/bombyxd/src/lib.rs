@@ -11,8 +11,10 @@ use bombyx_wallet::rpc::{Rpc, RpcArgs, spendable, submit_tx};
 use bombyx_wallet::{address_of, load_key, parse_bomx, parse_user_address, write_secret};
 use clap::{Parser, Subcommand};
 
-mod contract;
-mod contract_gen;
+pub mod contract;
+pub mod contract_gen;
+#[cfg(feature = "dev-work")]
+pub mod dev;
 mod order;
 pub mod produce;
 #[cfg(any(test, feature = "testnode"))]
@@ -29,6 +31,8 @@ pub use bombyx_wallet::Result;
 pub enum Network {
     /// Devnet, using the engine's own devnet parameters
     Devnet,
+    /// Public devnet signing parameters for RPC clients
+    DevnetPouw,
     /// Public testnet (real PoUW certificates)
     Testnet,
 }
@@ -40,7 +44,7 @@ pub trait Engine {
 }
 
 #[derive(Parser)]
-#[command(about = "Bombyx node and command-line tools")]
+#[command(version, about = "Bombyx node and command-line tools")]
 pub struct Cli {
     /// Network
     #[arg(long, global = true, value_enum, default_value_t = Network::Devnet)]
@@ -395,6 +399,9 @@ fn open(data: &Path, p: &ConsensusParams, eng: &dyn Engine) -> Result<Chain> {
 }
 
 pub fn run(cli: Cli, eng: &dyn Engine) -> Result<()> {
+    if cli.network == Network::DevnetPouw && matches!(cli.cmd, Cmd::Run { .. } | Cmd::Mine { .. } | Cmd::Send { .. } | Cmd::Balance { .. } | Cmd::Info) {
+        return Err("devnet-pouw is for RPC clients only; run a PoUW node with bombyxd-pouw --network devnet".into());
+    }
     let p = eng.params(cli.network)?;
     let net = NetClass::of(p.network)?;
     bombyx_wallet::rpc::sign_for(p.network, p.chain_id);

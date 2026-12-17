@@ -1,5 +1,7 @@
 # Node RPC v2 (JSON-RPC 2.0)
 
+This specification defines transport, limits and method contracts. For connection steps and request examples, see the [Node RPC reference](https://github.com/BombyxNetwork/docs/blob/main/docs/en/reference/node-rpc.md).
+
 ## 1. Transport
 
 | Item | Requirement |
@@ -62,7 +64,7 @@ Parameters can be supplied as positional arrays or named objects; both forms are
 | `getblockhash` | `height` | Block ID at the specified height on the best chain, or `null` |
 | `getseat` | `mining_height` | `{mblock_id, mining_height, status:"pending"\|"paid"\|"burned"}` for the mined block at that height on the best chain, or `null`. `status` is decided when the reward settles, 500 mined blocks later |
 | `getsettlement` | `block` | Seats settled by a best-chain ledger block, one per mining height m the block crosses, for the mining block at m − 500, in ascending mining height: `[{mining_height, mblock_id, status:"paid"\|"burned", reward, fees, outputs:[{txid, index, amount, txout_hex}]}]`. `reward` is the mining block's coinbase total and `fees` the fees the seat earned as leader. `outputs` are the outputs this block creates: empty when burned; rewards keep the coinbase txid and the fee output uses `seat_fees_txid`. `null` if the block is not on the best chain |
-| `getblock` | `block`, `verbosity`=1 | 0: the encoded block as hex; 1: `{id, height, mining_height, active, final, size, header:{…}, mined:[{id, height, coinbase}], aux:{votes, evidence, final_proof}, txids:[…]}`, where `header` has the `getblockheader` fields, `mined` lists the mining blocks this block includes (`coinbase` is its txid), and `txids` lists those coinbases first, then the transactions; 2: the same as 1, with `txs:[{txid, hex}]` replacing `txids`. `null` if the block is absent |
+| `getblock` | `block`, `verbosity`=1 | Returns `null` if the ledger block is absent. Level `0` returns the encoded block as hex. Level `1` returns `{id, height, mining_height, active, final, size, header:{…}, mined:[{id, height, coinbase, cert_bytes}], aux:{votes, evidence, final_proof}, txids:[…]}`. `header` has the `getblockheader` fields. `mined` lists the mining blocks included in this ledger block. `coinbase` gives the coinbase transaction ID. `cert_bytes` counts the bytes in the certificate’s `proof`, including public data and excluding the version and length prefix. Older nodes omit this field, as do nodes without the certificate. `txids` lists the coinbases before the other transactions. Level `2` replaces `txids` with `txs:[{txid, hex}]` |
 | `getblockheader` | `block` | `{id, height, mining_height, active, final, version, chain_id, slot, time, parent, mined_root, tx_root, state_root, leader_key, final_epochs, aux_root, hex}` or `null`; `time` = genesis time + slot × slot seconds |
 | `gettx` | `txid` | `{hex, height, mining_height, block, index, final}` from the best-chain transaction index, or `null`; `index` is the position in the block, counting mining-block coinbases first; use `getmempooltx` for mempool transactions |
 | `txstatus` | `txid`, `hex`? | `{status:"mempool"}` / `{status:"confirmed", height, final, block}` / `{status:"missing"}` / `{status:"conflicted"}`. Without `hex`, only the first two statuses and `"unknown"` can be distinguished. With `hex`, missing and conflicted are distinguished by whether the inputs remain unspent |

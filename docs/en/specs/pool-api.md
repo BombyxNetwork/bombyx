@@ -308,13 +308,14 @@ In-memory token buckets use integer millitokens, with no floating-point arithmet
 - Behind a reverse proxy, the peer IP is the proxy's IP: `X-Forwarded-For` is not read. All clients share one IP bucket. The encrypted main endpoint should not be placed behind an HTTP proxy.
 - Rate-limit state is not persisted and resets on restart.
 
-## 5. Storage (redb, schema 4)
+## 5. Storage (redb, schema 5)
 
 ### 5.1 Tables
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `schema` / `next_seq` / `next_payout` / `open_payout` | u64 |
+| `meta` | `schema` / `next_seq` / `next_payout` / `last_claim` | u64 |
+| `open_payouts` | Payout ID | Unit |
 | `shares` | Share sequence number | Share record; see below |
 | `seen` | challenge ‖ `statement_commitment` (96 B) | Share height; cleanup removes entries below chain tip − 17 |
 | `miners` | Address (32 B) | Share count u64 LE ‖ cumulative work 32 B big-endian |
@@ -335,12 +336,12 @@ committed(a) = Σ amounts paid to a in payouts that are neither dropped nor abor
 owed(a)      = matured(a) − committed(a) ≥ 0
 ```
 
-The transaction that creates a payout record checks `committed ≤ matured` for each entry. Any violation rolls back the entire transaction. At most one payout can be unsettled at a time.
+The transaction that creates a payout record checks `committed ≤ matured` for each entry. Any violation rolls back the entire transaction. Concurrent batches reserve disjoint inputs. A pending transaction’s outputs stay unavailable until finality. On restart the payer checks each transaction ID, rebroadcasts the same signed bytes if missing, and releases unpaid credit only on proof of a different final spend. The faucet persists the latest claim with the rate limits and replays it against the last credited ID.
 
 ### 5.3 Schema version
 
-- A new database is written with `meta.schema = 4`.
-- A database with any other version is rejected. There is no migration: start with a new data directory.
+- A new database is written with `meta.schema = 5`.
+- Opening schema 4 atomically migrates the pending ID from `open_payout` to `open_payouts`. Other versions are rejected.
 
 ## 6. Clients
 

@@ -1,0 +1,45 @@
+{
+  "about": "Wallet MasterSeed from H32(bombyx/reel/v1/accounts, devnet) as BIP39 entropy with empty passphrase. Dev class, account 0, indicated index.",
+  "accounts": [
+    {
+      "key": "dev:0",
+      "address": "dbx1q6y9gwzp43wwj8d4jn338flr0pdlfkq4aukjmtr82067y54xfk4hsw8nkza"
+    },
+    {
+      "key": "dev:1",
+      "address": "dbx1qqaxct4jjhurspk632efc9s5je3hc2x7pnsvkh94nd6qyatevd0pqw4lhak"
+    },
+    {
+      "key": "dev:2",
+      "address": "dbx1q6dhh80akn500m54cenn4stfly7r6zu3gz30q05sg34ncylv0e6ysuq72dd"
+    },
+    {
+      "key": "dev:3",
+      "address": "dbx1qj02e6w0g59e9dx8cn6hzz8eed9juvmfu5w86mmcqynmruua5z8uscsvq5u"
+    },
+    {
+      "key": "dev:4",
+      "address": "dbx1qjzhy3wczv3kp3tnet7dfjp6zrhr7n7zx7yp0fuudhmad3zcx2ctq5p40ut"
+    },
+    {
+      "key": "dev:5",
+      "address": "dbx1q0c606gfc4p82uasrlsrx2n8jaa7mfu8ny7nk9qlg6h8q4rwpy2nsh7grcn"
+    },
+    {
+      "key": "dev:6",
+      "address": "dbx1q6em94dzk4acjzuq69zz2gx6m74xtsrfh69k38l93q7fcuumr7cdsjrskfc"
+    },
+    {
+      "key": "dev:7",
+      "address": "dbx1qj0ppv629gmfde4uzt753y4ad3hctka73c4hauu08mw2h2z9u34cqz9c9qm"
+    },
+    {
+      "key": "dev:8",
+      "address": "dbx1qkn9uh960nt4lrea42punym6wa0lpr3lfy5w2p2ymgqdk9eq4538qvt3p4p"
+    },
+    {
+      "key": "dev:9",
+      "address": "dbx1qvxqcndccnwuw5lcf5gj66wjur7hhuz6fwlzhjkht8ne60xvh8aqszul4mq"
+    }
+  ]
+}

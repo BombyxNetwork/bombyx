@@ -1,12 +1,12 @@
 use bombyx_crypto::Keypair;
 use bombyx_primitives::Amount;
-use bombyx_tx::Transaction;
+use std::collections::BTreeSet;
 use bombyx_wallet::Result;
 use bombyx_wallet::account::build_payment_many;
-use bombyx_wallet::rpc::{TxCheck, spendable, submit_tx, tx_check};
+use bombyx_wallet::rpc::{TxCheck, address_txs, chain_tx, spendable, submit_tx, test_tx, tx_check};
 
 use bombyx_crypto::Address;
-use bombyx_tx::ChainId;
+use bombyx_tx::{ChainId, OutPoint, TxOut};
 use bombyx_wallet::rpc::Rpc;
 
 use crate::pool::{Pool, node_heights};
@@ -54,15 +54,22 @@ pub fn step(pool: &Pool, key: &Keypair, pc: &PayoutConfig, now: u64) -> Result<S
 
 pub fn step_store(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, now: u64) -> Result<Step> {
     let (tip, final_height) = node_heights(&w.rpc)?;
-    match store.open_payout()? {
-        Some(p) => advance(store, w, p, tip, final_height),
-        None => create(store, w, pc, tip, now),
+    let mut last = Step::Idle;
+    for p in store.open_payouts()? {
+        last = advance(store, w, p, tip, final_height)?;
+    }
+    if matches!(last, Step::Advanced { status, .. } if status.is_final()) {
+        return Ok(last);
+    }
+    match create(store, w, pc, tip, now)? {
+        Step::Idle => Ok(last),
+        other => Ok(other),
     }
 }
 
 fn advance(store: &Store, w: &HotWallet<'_>, p: Payout, tip: u64, final_height: u64) -> Result<Step> {
     let rpc = &w.rpc;
-    let tx = Transaction::decode(&p.raw).map_err(|e| format!("payout {}: stored tx: {e}", p.id))?;
+    let tx = p.transaction()?;
     let mut u = PayoutUpdate { status: p.status, seen_height: p.seen_height, conflict_since: 0 };
     match tx_check(rpc, &tx)? {
         TxCheck::Mempool => {
@@ -77,17 +84,13 @@ fn advance(store: &Store, w: &HotWallet<'_>, p: Payout, tip: u64, final_height: 
             u.seen_height = 0;
             match submit_tx(rpc, &tx) {
                 Ok(_) => u.status = PayoutStatus::Broadcast,
-                Err(e) if p.status == PayoutStatus::Prepared && tx_check(rpc, &tx)? == TxCheck::Missing => {
-                    eprintln!("[pool] payout {} rejected by node, aborting: {e}", p.id);
-                    u.status = PayoutStatus::Aborted;
-                }
                 Err(e) => eprintln!("[pool] payout {} rebroadcast rejected (kept): {e}", p.id),
             }
         }
         TxCheck::Conflicted => {
             u.seen_height = 0;
             u.conflict_since = if p.conflict_since == 0 { tip.max(1) } else { p.conflict_since };
-            if final_height >= u.conflict_since {
+            if final_height >= u.conflict_since && final_conflict(w, &p, final_height)? {
                 u.status = PayoutStatus::Dropped;
             }
         }
@@ -97,6 +100,55 @@ fn advance(store: &Store, w: &HotWallet<'_>, p: Payout, tip: u64, final_height: 
     }
     let p = store.update_payout(p.id, u)?;
     Ok(Step::Advanced { id: p.id, status: p.status })
+}
+
+pub struct Available {
+    pub coins: Vec<(OutPoint, TxOut)>,
+    pub pending: bool,
+    pub pending_change: Amount,
+}
+
+pub fn available(store: &Store, rpc: &Rpc, address: Address) -> Result<Available> {
+    let mut inputs = BTreeSet::new();
+    let mut pending = BTreeSet::new();
+    let mut pending_change = Amount::ZERO;
+    for p in store.open_payouts()? {
+        let tx = p.transaction()?;
+        inputs.extend(tx.signed_inputs().iter().map(|i| i.prev));
+        if p.conflict_since == 0 && let Some(change) = tx.outputs().get(p.entries.len())
+            && change.lock.signer() == Some(address)
+        {
+            pending_change = pending_change.checked_add(change.value).map_err(|e| e.to_string())?;
+        }
+        pending.insert(p.txid);
+    }
+    let mut coins = spendable(rpc, address)?;
+    coins.retain(|(op, _)| !inputs.contains(op) && !pending.contains(&op.txid));
+    Ok(Available { coins, pending_change, pending: !pending.is_empty() })
+}
+
+fn final_conflict(w: &HotWallet<'_>, p: &Payout, final_height: u64) -> Result<bool> {
+    let inputs = p.transaction()?.spent_outpoints();
+    let mut cursor = None;
+    loop {
+        let (page, next) = address_txs(&w.rpc, w.address, cursor.as_deref(), 100)?;
+        for row in page {
+            if row.height < p.scan_from {
+                return Ok(false);
+            }
+            if row.height <= final_height && row.txid != p.txid
+                && let Some(other) = chain_tx(&w.rpc, row.txid)?
+                && other.finalized
+                && other.tx.spent_outpoints().iter().any(|op| inputs.contains(op))
+            {
+                return Ok(true);
+            }
+        }
+        if next.is_none() {
+            return Ok(false);
+        }
+        cursor = next;
+    }
 }
 
 fn create(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, tip: u64, now: u64) -> Result<Step> {
@@ -110,21 +162,22 @@ fn create(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, tip: u64, now: u6
     due.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     due.truncate(pc.max_outputs);
 
-    let coins = spendable(rpc, w.address)?;
-    let balance = coins.iter().try_fold(Amount::ZERO, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+    let Available { coins, pending, pending_change } = available(store, rpc, w.address)?;
+    let balance = coins.iter().try_fold(pending_change, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
     if balance <= liabilities {
-        return Ok(Step::Insolvent { balance, need: liabilities });
+        return Ok(if !pending { Step::Insolvent { balance, need: liabilities } } else { Step::Idle });
     }
     let with_key: Vec<_> = coins.iter().map(|(op, o)| (*op, o.clone(), w.key)).collect();
     let (tx, fee) = match build_payment_many(w.chain, &with_key, &due, None, w.address) {
         Ok(v) => v,
-        Err(e) if e.starts_with("insufficient spendable funds") => return Ok(Step::Insolvent { balance, need: liabilities }),
+        Err(e) if e.starts_with("insufficient spendable funds") => return Ok(if !pending { Step::Insolvent { balance, need: liabilities } } else { Step::Idle }),
         Err(e) => return Err(e),
     };
     let need = liabilities.checked_add(fee).map_err(|e| e.to_string())?;
     if balance < need {
-        return Ok(Step::Insolvent { balance, need });
+        return Ok(if !pending { Step::Insolvent { balance, need } } else { Step::Idle });
     }
+    test_tx(rpc, &tx)?;
     let total = due.iter().try_fold(Amount::ZERO, |a, (_, x)| a.checked_add(*x)).map_err(|e| e.to_string())?;
     let mut p = Payout {
         id: 0,

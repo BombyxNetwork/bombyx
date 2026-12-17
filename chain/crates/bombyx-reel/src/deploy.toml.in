@@ -1,0 +1,16 @@
+[[step]]
+id = "{{name}}"
+deploy = "{{name}}"
+
+[[step]]
+id = "{{name}}-init"
+call = "{{name}}"
+instruction = "init"
+args = { owner = "$signer" }
+deposit = "counter:min:56"
+
+[[step]]
+id = "{{name}}-bump"
+call = "{{name}}"
+instruction = "bump"
+args = { by = 5 }
