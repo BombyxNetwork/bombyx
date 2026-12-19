@@ -4,7 +4,7 @@ use crate::Result;
 
 pub const SECTION: &str = "bombyx.idl";
 pub const MAX_LEN: usize = 16 * 1024;
-pub const FORMAT_VERSION: u64 = 1;
+pub const FORMAT_VERSION: u64 = 2;
 const MAX_NAME: usize = 64;
 const MAX_BYTES: usize = 255;
 const MAX_ARRAY: usize = 1024;
@@ -108,6 +108,32 @@ pub struct Event {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub name: String,
+    pub tag: Option<u8>,
+    pub trailing: bool,
+    pub fields: Vec<Field>,
+}
+
+impl State {
+    fn field_len(ty: Ty) -> usize {
+        match ty {
+            Ty::Bytes(n) => 1 + n,
+            t => t.fixed_len().unwrap_or(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.tag.is_some()) + self.fields.iter().map(|f| Self::field_len(f.ty)).sum::<usize>()
+    }
+
+    fn matches(&self, data: &[u8]) -> bool {
+        let n = self.len();
+        (data.len() == n || (self.trailing && data.len() > n)) && self.tag.is_none_or(|t| data.first() == Some(&t))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorCode {
     pub name: String,
     pub code: i32,
@@ -118,6 +144,7 @@ pub struct Idl {
     pub name: String,
     pub version: String,
     pub instructions: Vec<Instruction>,
+    pub states: Vec<State>,
     pub events: Vec<Event>,
     pub errors: Vec<ErrorCode>,
 }
@@ -249,10 +276,12 @@ impl Idl {
             return Err("IDL longer than 16 KiB".into());
         }
         let v: Value = serde_json::from_str(json).map_err(|e| format!("IDL JSON: {e}"))?;
-        let m = obj(&v, &["bombyx_idl", "name", "version", "instructions", "events", "errors"], "idl")?;
-        if m["bombyx_idl"].as_u64() != Some(FORMAT_VERSION) {
-            return Err(format!("unsupported IDL format version {}", m["bombyx_idl"]));
-        }
+        let keys: &[&str] = match v.get("bombyx_idl").and_then(Value::as_u64) {
+            Some(1) => &["bombyx_idl", "name", "version", "instructions", "events", "errors"],
+            Some(FORMAT_VERSION) => &["bombyx_idl", "name", "version", "instructions", "accounts", "events", "errors"],
+            _ => return Err(format!("unsupported IDL format version {}", v.get("bombyx_idl").unwrap_or(&Value::Null))),
+        };
+        let m = obj(&v, keys, "idl")?;
         let (pname, version) = (s(m, "name", "idl")?, s(m, "version", "idl")?);
         if !pkg(pname) || !pkg(version) {
             return Err("idl: invalid package name or version".into());
@@ -278,6 +307,21 @@ impl Idl {
         let mut tags = std::collections::HashSet::new();
         if !instructions.iter().all(|i| tags.insert(i.tag)) {
             return Err("instructions: duplicate tag".into());
+        }
+
+        let mut states = Vec::new();
+        if m.contains_key("accounts") {
+            for a in arr(m, "accounts", "idl")? {
+                let o = obj(a, &["name", "tag", "trailing", "fields"], "state")?;
+                let tag = match &o["tag"] {
+                    Value::Null => None,
+                    t => Some(t.as_u64().and_then(|t| u8::try_from(t).ok()).ok_or("state.tag: expected null or 0..=255")?),
+                };
+                let f = fields(arr(o, "fields", "state")?, "state field")?;
+                unique(f.iter().map(|x| x.name.as_str()), "state fields")?;
+                states.push(State { name: name(o, "state")?, tag, trailing: boolean(o, "trailing", "state")?, fields: f });
+            }
+            unique(states.iter().map(|x| x.name.as_str()), "accounts")?;
         }
 
         let mut events = Vec::new();
@@ -321,7 +365,7 @@ impl Idl {
             return Err("errors: duplicate code".into());
         }
 
-        Ok(Idl { name: pname.into(), version: version.into(), instructions, events, errors })
+        Ok(Idl { name: pname.into(), version: version.into(), instructions, states, events, errors })
     }
 
     pub fn instruction(&self, name: &str) -> Result<&Instruction> {
@@ -342,6 +386,26 @@ impl Idl {
         Ok(out)
     }
 
+    /// Decodes account data by the `#[state]` layout it matches. The type byte decides between tagged layouts;
+    /// otherwise exactly one layout must match the length.
+    pub fn decode_account(&self, data: &[u8]) -> Option<(&str, Vec<(&str, String)>)> {
+        let found: Vec<_> = self.states.iter().filter(|s| s.matches(data)).collect();
+        let tagged: Vec<_> = found.iter().filter(|s| s.tag.is_some()).collect();
+        let st = match (tagged.as_slice(), found.as_slice()) {
+            ([one], _) => **one,
+            ([], [one]) => *one,
+            _ => return None,
+        };
+        let mut rest = &data[usize::from(st.tag.is_some())..];
+        let mut out = Vec::new();
+        for f in &st.fields {
+            let (b, t) = rest.split_at(State::field_len(f.ty));
+            rest = t;
+            out.push((f.name.as_str(), value(f.ty, b)?));
+        }
+        Some((&st.name, out))
+    }
+
     pub fn decode_event(&self, log: &[u8]) -> Option<(&str, Vec<(&str, String)>)> {
         let rest = log.strip_prefix(EVENT_PREFIX)?;
         let (topic, mut data) = rest.split_at_checked(TOPIC_LEN)?;
@@ -354,17 +418,7 @@ impl Idl {
         for f in &ev.fields {
             let (b, t) = data.split_at(f.ty.fixed_len()?);
             data = t;
-            let le = |b: &[u8]| b.iter().rev().fold(0u64, |a, x| (a << 8) | u64::from(*x));
-            let v = match f.ty {
-                Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => le(b).to_string(),
-                Ty::Bool => match b[0] {
-                    0 => "false".into(),
-                    1 => "true".into(),
-                    _ => return None,
-                },
-                Ty::Id | Ty::Array(_) | Ty::Bytes(_) => hex::encode(b),
-            };
-            out.push((f.name.as_str(), v));
+            out.push((f.name.as_str(), value(f.ty, b)?));
         }
         Some((&ev.name, out))
     }
@@ -372,6 +426,30 @@ impl Idl {
     pub fn error_name(&self, code: i32) -> Option<&str> {
         self.errors.iter().find(|e| e.code == code).map(|e| e.name.as_str())
     }
+}
+
+fn value(ty: Ty, b: &[u8]) -> Option<String> {
+    let le = |b: &[u8]| b.iter().rev().fold(0u64, |a, x| (a << 8) | u64::from(*x));
+    Some(match ty {
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => le(b).to_string(),
+        Ty::Bool => match b[0] {
+            0 => "false".into(),
+            1 => "true".into(),
+            _ => return None,
+        },
+        Ty::Bytes(n) => {
+            let len = usize::from(b[0]);
+            if len > n {
+                return None;
+            }
+            let v = &b[1..1 + len];
+            match std::str::from_utf8(v) {
+                Ok(t) if t.chars().all(|c| !c.is_control()) => format!("text:{t}"),
+                _ => format!("hex:{}", hex::encode(v)),
+            }
+        }
+        Ty::Id | Ty::Array(_) => hex::encode(b),
+    })
 }
 
 pub fn encode_value(ty: Ty, v: &str, id: &dyn Fn(&str) -> Result<[u8; 32]>, out: &mut Vec<u8>) -> Result<()> {
@@ -478,13 +556,41 @@ mod tests {
     }
 
     #[test]
+    fn states_decode_accounts() {
+        let idl = Idl::parse(TOKEN).unwrap();
+        assert_eq!(idl.states.iter().map(|s| (s.name.as_str(), s.len())).collect::<Vec<_>>(), [("Mint", 42), ("TokenAccount", 73)]);
+        let mut acct = vec![b'A'];
+        acct.extend_from_slice(&[1; 32]);
+        acct.extend_from_slice(&[2; 32]);
+        acct.extend_from_slice(&600u64.to_le_bytes());
+        let (n, f) = idl.decode_account(&acct).unwrap();
+        assert_eq!((n, f[2].clone()), ("TokenAccount", ("amount", "600".to_string())));
+        assert!(idl.decode_account(&acct[..72]).is_none());
+        acct[0] = b'Z';
+        assert!(idl.decode_account(&acct).is_none());
+
+        let v1 = TOKEN.replacen(r#""bombyx_idl":2"#, r#""bombyx_idl":1"#, 1);
+        let (a, b) = (v1.find(r#","accounts":[{"name":"Mint""#).unwrap(), v1.find(r#","events":"#).unwrap());
+        let old = Idl::parse(&format!("{}{}", &v1[..a], &v1[b..])).unwrap();
+        assert!(old.states.is_empty() && old.decode_account(&[]).is_none());
+
+        let note = r#","accounts":[{"name":"Note","tag":null,"trailing":true,"fields":[{"name":"label","type":"bytes(4)"},{"name":"on","type":"bool"}]}],"events":"#;
+        let n = Idl::parse(&format!("{}{note}{}", &TOKEN[..TOKEN.find(r#","accounts":[{"name":"Mint""#).unwrap()], &TOKEN[TOKEN.find(r#","events":"#).unwrap() + 10..])).unwrap();
+        let (_, f) = n.decode_account(&[2, b'h', b'i', 0, 0, 1, 9]).unwrap();
+        assert_eq!(f, [("label", "text:hi".to_string()), ("on", "true".to_string())]);
+        assert!(n.decode_account(&[5, 0, 0, 0, 0, 0]).is_none(), "length byte above 4");
+        assert!(Idl::parse(&TOKEN.replacen(r#""tag":77"#, r#""tag":256"#, 1)).is_err());
+    }
+
+    #[test]
     fn parse_rejects_malformed() {
         let ok = Idl::parse(TOKEN).unwrap();
         let mutate = |from: &str, to: &str| {
             assert!(TOKEN.contains(from), "{from}");
             Idl::parse(&TOKEN.replacen(from, to, 1)).unwrap_err()
         };
-        mutate(r#""bombyx_idl":1"#, r#""bombyx_idl":2"#);
+        mutate(r#""bombyx_idl":2"#, r#""bombyx_idl":3"#);
+        mutate(r#""bombyx_idl":2"#, r#""bombyx_idl":1"#);
         mutate(r#""tag":1,"#, r#""tag":0,"#);
         mutate(r#""name":"burn","accounts""#, r#""name":"mint_to","accounts""#);
         mutate(r#""type":"bytes(32)""#, r#""type":"bytes(256)""#);

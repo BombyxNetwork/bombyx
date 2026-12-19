@@ -11,7 +11,7 @@ pub const SECTION: &str = "bombyx.idl";
 /// Maximum IDL JSON length.
 pub const MAX_LEN: usize = 16 * 1024;
 /// Format version (JSON key `bombyx_idl`).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Maximum name length.
 pub const MAX_NAME: usize = 64;
 /// Maximum N for `bytes(N)` and `array(N)`.
@@ -110,6 +110,15 @@ pub struct InstructionSpec {
     pub args: &'static [Field],
 }
 
+/// Account data layout from `#[state]`.
+#[derive(Clone, Copy)]
+pub struct StateSpec {
+    pub name: &'static str,
+    pub tag: Option<u8>,
+    pub trailing: bool,
+    pub fields: &'static [Field],
+}
+
 pub struct EventSpec {
     pub name: &'static str,
     pub fields: &'static [Field],
@@ -124,6 +133,8 @@ pub struct Idl {
     pub name: &'static str,
     pub version: &'static str,
     pub instructions: &'static [InstructionSpec],
+    /// Candidate states, in order; the IDL keeps the first of each name.
+    pub states: &'static [&'static [Option<StateSpec>]],
     pub events: &'static [EventSpec],
     pub errors: &'static [ErrorSpec],
 }
@@ -242,6 +253,20 @@ const fn check(idl: &Idl) {
         }
         i += 1;
     }
+    let mut i = 0;
+    while i < idl.states.len() {
+        let mut j = 0;
+        while j < idl.states[i].len() {
+            if let Some(st) = idl.states[i][j] {
+                match earlier_state(idl, i, j, st.name) {
+                    Some(prev) => assert!(same_state(&prev, &st), "two different states share a name"),
+                    None => check_state(&st),
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
     let ev = idl.events;
     let mut i = 0;
     while i < ev.len() {
@@ -284,6 +309,69 @@ const fn check(idl: &Idl) {
         }
         i += 1;
     }
+}
+
+const fn check_state(st: &StateSpec) {
+    assert!(ident(st.name), "state name must match [A-Za-z_][A-Za-z0-9_]* (at most 64 bytes)");
+    let f = st.fields;
+    let mut a = 0;
+    while a < f.len() {
+        assert!(ident(f[a].name), "state field name must match [A-Za-z_][A-Za-z0-9_]* (at most 64 bytes)");
+        check_ty(f[a].ty);
+        let mut b = 0;
+        while b < a {
+            assert!(!eq(f[a].name, f[b].name), "duplicate state field name");
+            b += 1;
+        }
+        a += 1;
+    }
+}
+
+const fn same_state(a: &StateSpec, b: &StateSpec) -> bool {
+    let tag = match (a.tag, b.tag) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    };
+    if !tag || a.trailing != b.trailing || a.fields.len() != b.fields.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.fields.len() {
+        if !eq(a.fields[i].name, b.fields[i].name) || !same_ty(a.fields[i].ty, b.fields[i].ty) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn same_ty(a: Ty, b: Ty) -> bool {
+    match (a, b) {
+        (Ty::Bytes(x), Ty::Bytes(y)) | (Ty::Array(x), Ty::Array(y)) => x == y,
+        (Ty::U8, Ty::U8) | (Ty::U16, Ty::U16) | (Ty::U32, Ty::U32) | (Ty::U64, Ty::U64) | (Ty::Bool, Ty::Bool) | (Ty::Id, Ty::Id) => true,
+        _ => false,
+    }
+}
+
+/// The first state named `name` before position (`i`, `j`).
+const fn earlier_state(idl: &Idl, i: usize, j: usize, name: &str) -> Option<StateSpec> {
+    let mut a = 0;
+    while a <= i {
+        let g = idl.states[a];
+        let end = if a == i { j } else { g.len() };
+        let mut b = 0;
+        while b < end {
+            if let Some(st) = g[b] {
+                if eq(st.name, name) {
+                    return Some(st);
+                }
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    None
 }
 
 struct W<'a> {
@@ -416,6 +504,34 @@ const fn write(idl: &Idl, out: &mut [u8]) -> usize {
         w.s("],\"args\":");
         w.fields(ix[i].args);
         w.b(b"}");
+        i += 1;
+    }
+    w.s("],\"accounts\":[");
+    let mut n = 0;
+    let mut i = 0;
+    while i < idl.states.len() {
+        let mut j = 0;
+        while j < idl.states[i].len() {
+            if let Some(st) = idl.states[i][j] {
+                if earlier_state(idl, i, j, st.name).is_none() {
+                    w.sep(n);
+                    w.s("{\"name\":");
+                    w.q(st.name);
+                    w.s(",\"tag\":");
+                    match st.tag {
+                        Some(t) => w.num(t as u64),
+                        None => w.s("null"),
+                    }
+                    w.s(",\"trailing\":");
+                    w.boolean(st.trailing);
+                    w.s(",\"fields\":");
+                    w.fields(st.fields);
+                    w.b(b"}");
+                    n += 1;
+                }
+            }
+            j += 1;
+        }
         i += 1;
     }
     w.s("],\"events\":[");

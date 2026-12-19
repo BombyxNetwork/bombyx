@@ -107,11 +107,16 @@ fn expand_state(args: StateArgs, item: ItemStruct) -> Result<Tokens> {
     let name = &item.ident;
     let fields = named_fields(&item)?;
     let mut checks = Vec::new();
+    let mut specs = Vec::new();
     let mut off = quote!(0);
-    for (_, ty) in &fields {
+    for (f, ty) in &fields {
         checks.push(quote!(<#ty as #k::Field>::check(p.add(#off))?;));
         off = quote!(#off + ::core::mem::size_of::<#ty>());
+        let n = f.to_string();
+        let t = idl_ty(ty);
+        specs.push(quote!(#k::idl::Field { name: #n, ty: #t }));
     }
+    let label = name.to_string();
     let tag = match &args.tag {
         Some(t) => quote!(::core::option::Option::Some(#t)),
         None => quote!(::core::option::Option::None),
@@ -126,6 +131,12 @@ fn expand_state(args: StateArgs, item: ItemStruct) -> Result<Tokens> {
         unsafe impl #k::State for #name {
             const TAG: ::core::option::Option<u8> = #tag;
             const TRAILING: bool = #trailing;
+            const SPEC: #k::idl::StateSpec = #k::idl::StateSpec {
+                name: #label,
+                tag: #tag,
+                trailing: #trailing,
+                fields: &[ #( #specs ),* ],
+            };
 
             #[allow(unused_variables)]
             unsafe fn check(p: *const u8) -> #k::Result {
@@ -299,6 +310,7 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
     let mut loads = Vec::new();
     let mut checks = Vec::new();
     let mut names = Vec::new();
+    let mut states = Vec::new();
     for (i, f) in fields.named.iter().enumerate() {
         let id = f.ident.clone().unwrap();
         let ty = &f.ty;
@@ -312,6 +324,7 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
         let label = id.to_string();
         let w = quote!(#writable || <#ty as #k::FromAcc>::WRITABLE);
         specs.push(quote!(#k::idl::AccountSpec { name: #label, writable: #w, signer: #signer }));
+        states.push(quote!(<#ty as #k::FromAcc>::STATE));
         bits.push(quote!((#w) as u8 | ((#signer as u8) << 1)));
         loads.push(quote!(<#ty as #k::FromAcc>::load_into(ctx, #k::Acc(#ix), &raw mut (*dst).#id)?;));
         let wrong = quote!(#k::Error::WRONG_ACCOUNT);
@@ -337,6 +350,7 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
     Ok(quote! {
         impl #k::Accounts for #name {
             const SPECS: &'static [#k::idl::AccountSpec] = &[ #( #specs ),* ];
+            const STATES: &'static [::core::option::Option<#k::idl::StateSpec>] = &[ #( #states ),* ];
 
             #[allow(unused_variables)]
             unsafe fn load_into(ctx: &#k::Ctx, dst: *mut Self) -> #k::Result {
@@ -430,6 +444,7 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     let mut ixs = Vec::new();
     let mut events = Vec::new();
     let mut errors = Vec::new();
+    let mut states = Vec::new();
     for it in items.iter_mut() {
         match it {
             Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => {
@@ -449,6 +464,10 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
                     })
                     .collect();
                 events.push(quote!(#k::idl::EventSpec { name: #name, fields: &[ #( #fields ),* ] }));
+            }
+            Item::Struct(s) if has_attr(&s.attrs, "state") => {
+                let n = &s.ident;
+                states.push(quote!(&[::core::option::Option::Some(<#n as #k::State>::SPEC)]));
             }
             Item::Enum(e) if has_attr(&e.attrs, "error_code") => {
                 let en = &e.ident;
@@ -498,6 +517,11 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
             }
         }
     });
+    let states: Vec<_> = ixs
+        .iter()
+        .filter_map(|ix| ix.accounts.as_ref().map(|t| quote!(<#t as #k::Accounts>::STATES)))
+        .chain(states)
+        .collect();
     let specs = ixs.iter().map(|ix| {
         let Ix { tag, name, accounts, args } = ix;
         let label = name.to_string();
@@ -538,6 +562,7 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
             name: ::core::env!("CARGO_PKG_NAME"),
             version: ::core::env!("CARGO_PKG_VERSION"),
             instructions: &[ #( #specs ),* ],
+            states: &[ #( #states ),* ],
             events: &[ #( #events ),* ],
             errors: &[ #( #errors ),* ],
         };

@@ -214,11 +214,23 @@ impl<'a> Client<'a> {
             .as_ref()
             .and_then(Meta::of)
             .or_else(|| Meta::of(&a));
-        Ok(
-            json!({"id":id.to_string(),"balance_atoms":a.balance.to_string(),"owner":a.owner.to_string(),"executable":a.executable,
+        let state = if a.executable {
+            None
+        } else {
+            self.idl(j, a.owner, None).ok().flatten().and_then(|idl| {
+                idl.decode_account(&a.data).map(|(name, fields)| {
+                    let f: serde_json::Map<_, _> = fields.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+                    json!({"type": name, "fields": f})
+                })
+            })
+        };
+        let mut v = json!({"id":id.to_string(),"balance_atoms":a.balance.to_string(),"owner":a.owner.to_string(),"executable":a.executable,
             "data_hex":hex::encode(&a.data),"data_len":a.data.len(),"authority":meta.as_ref().and_then(|m|m.authority).map(|a|a.to_text(self.net)),
-            "idl_len":meta.map(|m|m.idl.len())}),
-        )
+            "idl_len":meta.map(|m|m.idl.len())});
+        if let Some(st) = state {
+            v["state"] = st;
+        }
+        Ok(v)
     }
 
     pub fn logs(&self, j: &Journal, txid: &str, explicit: Option<&Path>) -> Result<Value> {

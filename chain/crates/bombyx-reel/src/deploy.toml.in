@@ -7,7 +7,7 @@ id = "{{name}}-init"
 call = "{{name}}"
 instruction = "init"
 args = { owner = "$signer" }
-deposit = "counter:min:56"
+deposit = "counter:min:40"
 
 [[step]]
 id = "{{name}}-bump"

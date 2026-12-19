@@ -1,6 +1,6 @@
 # Contract IDL
 
-The SDK macros `#[program]` and `instructions!` generate this format. `bombyxd contract idl / encode / gen` reads it.
+The SDK macros `#[program]`, `#[state]` and `instructions!` generate this format. `bombyxd contract idl / encode / gen` reads it.
 
 IDL describes **off-chain** conventions: how clients encode instructions, which accounts they pass, and how they decode events and error codes. It is not part of consensus. The executor ignores wasm custom sections, so changing the IDL does not affect the execution of any deployed program.
 
@@ -52,8 +52,9 @@ fn transfer(ctx: &Ctx, from: Acc, to: Acc, amount: u64) -> Result { … }
 In canonical form, keys appear in the order shown below, with no whitespace. Integers are decimal JSON numbers.
 
 ```text
-{"bombyx_idl":1,"name":N,"version":V,"instructions":[I…],"events":[E…],"errors":[R…]}
+{"bombyx_idl":2,"name":N,"version":V,"instructions":[I…],"accounts":[S…],"events":[E…],"errors":[R…]}
 I = {"tag":t,"name":n,"accounts":[{"name":a,"writable":bool,"signer":bool}…],"args":[F…]}
+S = {"name":n,"tag":t|null,"trailing":bool,"fields":[F…]}
 E = {"name":n,"topic":"<16 hexadecimal digits>","fields":[F…]}
 F = {"name":f,"type":T}
 R = {"name":n,"code":c}
@@ -61,9 +62,10 @@ R = {"name":n,"code":c}
 
 | Field | Description |
 |---|---|
-| `bombyx_idl` | Format version, currently 1. Readers must reject unknown versions |
+| `bombyx_idl` | Format version, currently 2. Version 1 has no `accounts` key. Readers accept 1 and 2 and reject other versions |
 | `name` / `version` | The contract crate's `CARGO_PKG_NAME` / `CARGO_PKG_VERSION` (character set `[A-Za-z0-9._+-]`) |
 | `instructions` | In macro declaration order; `tag` ranges from 0 to 255, inclusive |
+| `accounts` | Account data layouts from `#[state]`: every state used by an instruction's `Account<T>` or `Uninit<T>`, then every `#[state]` declared in the `#[program]` module, each name once. `tag` is the type byte or `null`; `trailing` allows extra bytes after the fields. `instructions!` writes `[]` |
 | `topic` | The 8-byte event topic in hexadecimal: the ASCII name padded with zeros |
 | `errors.code` | The actual return code (at least 100). SDK built-in error codes 1–10 are omitted; see §6 |
 
@@ -80,6 +82,10 @@ Instruction data = `tag:u8 ‖ argument1 ‖ argument2 ‖ …`. Trailing bytes 
 | `id` | 32 bytes (an account, program, or address ID) | `Id` | `&Id` |
 | `bytes(N)` | `len:u8 ‖ bytes`, len ≤ N (exceeding N returns `BAD_INSTRUCTION`) | `&[u8]` | Not allowed |
 | `array(N)` | N bytes unchanged | `[u8; N]` | `&[u8; N]` |
+
+### Account data
+
+Account data = `tag:u8` (if not `null`) `‖ field1 ‖ field2 ‖ …`, little-endian, with no length prefix. `bytes(N)` always takes `1 + N` bytes: the length byte, then the value padded with zeros. A layout matches when the length is exact, or longer with `trailing`, and the first byte equals `tag`. Decoders use the single tagged layout that matches; with no tagged match, exactly one untagged layout must match, otherwise the data is not decoded.
 
 ## 5. Events
 

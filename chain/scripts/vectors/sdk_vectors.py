@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import unicodedata
 import sys
 from pathlib import Path
 
@@ -529,9 +530,11 @@ def idl_parse(text: str):
     def fields(lst, what):
         return [(name(obj(x, ("name", "type"), what), what), idl_type(x["type"])) for x in lst]
 
-    m = obj(v, ("bombyx_idl", "name", "version", "instructions", "events", "errors"), "idl")
-    if type(m["bombyx_idl"]) is not int or m["bombyx_idl"] != 1:
+    fmt = v.get("bombyx_idl") if isinstance(v, dict) else None
+    if type(fmt) is not int or fmt not in (1, 2):
         raise Fail("idl: unsupported format version")
+    top = ("bombyx_idl", "name", "version", "instructions") + (("accounts",) if fmt == 2 else ()) + ("events", "errors")
+    m = obj(v, top, "idl")
     for k in ("name", "version"):
         s = m[k]
         if not (isinstance(s, str) and 0 < len(s) <= 64 and s.isascii() and all(c.isalnum() or c in "._+-" for c in s)):
@@ -560,6 +563,15 @@ def idl_parse(text: str):
             raise Fail(f"event {n}: fields must be fixed-size, ≤ 1 KiB")
         events[bytes.fromhex(e["topic"])] = (n, fs)
     unique([e["name"] for e in m["events"]], "event name")
+    states = []
+    for a in m.get("accounts", []):
+        n = name(obj(a, ("name", "tag", "trailing", "fields"), "state"), "state")
+        if not (a["tag"] is None or type(a["tag"]) is int and 0 <= a["tag"] <= 255) or type(a["trailing"]) is not bool:
+            raise Fail(f"state {n}: bad tag or trailing")
+        fs = fields(a["fields"], "state field")
+        unique([x for x, _ in fs], "state field")
+        states.append((n, a["tag"], a["trailing"], fs))
+    unique([st[0] for st in states], "state name")
     for e in m["errors"]:
         obj(e, ("name", "code"), "error")
         name(e, "error")
@@ -567,7 +579,7 @@ def idl_parse(text: str):
             raise Fail("error.code: expected an integer >= 100")
     unique([e["name"] for e in m["errors"]], "error name")
     unique([e["code"] for e in m["errors"]], "error code")
-    return ixs, events
+    return ixs, events, states
 
 
 def raw_hex(h):
@@ -621,6 +633,46 @@ def idl_encode(ixs, ix_name, args: dict) -> bytes:
     return bytes(out)
 
 
+def idl_decode_account(states, data: bytes):
+    def size(t, w):
+        return w + 1 if t == "bytes" else w
+
+    def fits(st):
+        _, tag, trailing, fs = st
+        n = (tag is not None) + sum(size(t, w) for _, (t, w) in fs)
+        return (len(data) == n or trailing and len(data) > n) and (tag is None or data[:1] == bytes([tag]))
+
+    hits = [st for st in states if fits(st)]
+    tagged = [st for st in hits if st[1] is not None]
+    if len(tagged) == 1:
+        st = tagged[0]
+    elif not tagged and len(hits) == 1:
+        st = hits[0]
+    else:
+        return None
+    rest = data[st[1] is not None:]
+    out = []
+    for n, (t, w) in st[3]:
+        b, rest = rest[:size(t, w)], rest[size(t, w):]
+        if t == "bool":
+            if b[0] > 1:
+                return None
+            out.append([n, "true" if b[0] else "false"])
+        elif t == "bytes":
+            if b[0] > w:
+                return None
+            v = b[1:1 + b[0]]
+            try:
+                txt = v.decode()
+                ok = not any(unicodedata.category(c) == "Cc" for c in txt)
+            except UnicodeDecodeError:
+                ok = False
+            out.append([n, "text:" + txt if ok else "hex:" + v.hex()])
+        else:
+            out.append([n, str(int.from_bytes(b, "little")) if t[0] == "u" else b.hex()])
+    return {"name": st[0], "fields": out}
+
+
 def idl_decode_event(events, log: bytes):
     if log[:3] != b"EVT" or len(log) < 11 or log[3:11] not in events:
         return None
@@ -641,7 +693,7 @@ def idl_decode_event(events, log: bytes):
 
 
 def check_idl(f, ck, _):
-    ixs, events = idl_parse(f["idl"])
+    ixs, events, states = idl_parse(f["idl"])
     ck.n += 1
     for c in f["encode"]:
         ck.eq(idl_encode(ixs, c["instruction"], c["args"]).hex(), c["data"], f"encode {c['instruction']} {c['args']}")
@@ -650,6 +702,8 @@ def check_idl(f, ck, _):
                    IDL_WHY.get(c["why"]))
     for i, c in enumerate(f["events"]):
         ck.eq(idl_decode_event(events, unhex(c["log"])), c["event"], f"events[{i}]")
+    for i, c in enumerate(f["accounts"]):
+        ck.eq(idl_decode_account(states, unhex(c["data"])), c["account"], f"accounts[{i}]")
     ids = f["ids"]
     ck.eq(H32("bombyx/v1/loader32", b"").hex(), ids["loader"], "loader id")
     for p in ids["program_id"]:

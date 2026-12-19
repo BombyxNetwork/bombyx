@@ -254,6 +254,7 @@ macro_rules! instructions {
                     ty: $crate::__bx_ty!($aty $( ( $an ) )?),
                 } ),* )? ],
             } ),* ],
+            states: &[],
             events: &[ $( $( $crate::idl::EventSpec {
                 name: ::core::stringify!($ev),
                 fields: &[ $( $crate::idl::Field {
@@ -973,7 +974,7 @@ mod tests {
     #[test]
     fn instructions_macro_idl() {
         let expect = concat!(
-            r#"{"bombyx_idl":1,"name":"bombyx-contract","version":""#,
+            r#"{"bombyx_idl":2,"name":"bombyx-contract","version":""#,
             env!("CARGO_PKG_VERSION"),
             r#"","instructions":["#,
             r#"{"tag":7,"name":"init","accounts":[{"name":"state","writable":true,"signer":true},{"name":"cfg","writable":false,"signer":false}],"#,
@@ -981,7 +982,7 @@ mod tests {
             r#"{"tag":0,"name":"poke","accounts":[],"args":[]},"#,
             r#"{"tag":1,"name":"tick","accounts":[],"args":[{"name":"n","type":"u16"},{"name":"salt","type":"array(4)"}]},"#,
             r#"{"tag":2,"name":"peek","accounts":[{"name":"state","writable":false,"signer":false}],"args":[]}],"#,
-            r#""events":[{"name":"moved","topic":"6d6f766564000000","fields":[{"name":"from","type":"id"},{"name":"amount","type":"u64"},{"name":"ok","type":"bool"},{"name":"tag","type":"array(2)"}]},"#,
+            r#""accounts":[],"events":[{"name":"moved","topic":"6d6f766564000000","fields":[{"name":"from","type":"id"},{"name":"amount","type":"u64"},{"name":"ok","type":"bool"},{"name":"tag","type":"array(2)"}]},"#,
             r#"{"name":"empty","topic":"656d707479000000","fields":[]}],"#,
             r#""errors":[{"name":"NOT_OWNER","code":100},{"name":"TOO_LATE","code":107}]}"#,
         );
@@ -1061,6 +1062,61 @@ mod tests {
             pub note: Bytes<3>,
             pub small: u16,
         }
+    }
+
+    mod state_demo {
+        use crate::prelude::*;
+
+        #[crate::program]
+        pub mod vault {
+            use super::*;
+
+            pub fn open(_: &Ctx, _: &mut Open) -> Result {
+                Ok(())
+            }
+
+            pub fn bump(_: &Ctx, _: &mut Bump) -> Result {
+                Ok(())
+            }
+
+            #[state]
+            pub struct Note {
+                pub text: Bytes<4>,
+            }
+        }
+
+        #[state(tag = b'V', trailing)]
+        pub struct Vault {
+            pub owner: Id,
+            pub count: u64,
+        }
+
+        #[derive(Accounts)]
+        pub struct Open {
+            pub vault: Uninit<Vault>,
+            pub payer: Acc,
+        }
+
+        #[derive(Accounts)]
+        pub struct Bump {
+            #[account(mut, signed_by = owner)]
+            pub vault: Account<Vault>,
+        }
+    }
+
+    #[test]
+    fn program_macro_lists_states() {
+        let idl = state_demo::vault::IDL;
+        let i = idl.find(r#""accounts":[{"name":"Vault""#).unwrap();
+        let j = idl.find(r#","events":"#).unwrap();
+        assert_eq!(
+            &idl[i..j],
+            concat!(
+                r#""accounts":[{"name":"Vault","tag":86,"trailing":true,"fields":[{"name":"owner","type":"id"},{"name":"count","type":"u64"}]},"#,
+                r#"{"name":"Note","tag":null,"trailing":false,"fields":[{"name":"text","type":"bytes(4)"}]}]"#,
+            )
+        );
+        assert!(idl.starts_with(r#"{"bombyx_idl":2,"#));
     }
 
     #[test]

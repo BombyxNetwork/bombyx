@@ -131,7 +131,7 @@ This endpoint takes no parameters and does not access storage or the node. It al
 |---|---|---|
 | 0 | 392 | Encoded block header (`HEADER_LEN`) |
 | 392 | 2 | Version, u16 LE: certificate version, or `0x8005` for a plaintext witness share (§3.3b) |
-| 298 | ≤ 237 568 / ≤ 522 262 | Certificate proof bytes (`MAX_CERTIFICATE_BYTES` = 232 KiB) or plaintext witness (`MAX_PLAIN_SHARE_BYTES`), through the end of the body |
+| 394 | ≤ 237 568 / ≤ 522 262 | Certificate proof bytes (`MAX_CERTIFICATE_BYTES` = 232 KiB) or plaintext witness (`MAX_PLAIN_SHARE_BYTES`), through the end of the body |
 
 The request body limit `MAX_SHARE_BODY` is 392 + 2 + max(237 568, 522 262) = 522 656 bytes.
 

@@ -659,7 +659,7 @@ fn idl_file() -> Value {
     let idl = Idl::parse(TOKEN_IDL).unwrap();
     let id = |s: &str| -> Result<[u8; 32], String> { hex::decode(s).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| "bad id".into()) };
     let args = |kv: &[(&str, &str)]| kv.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-    let mut m = header("Contract IDL (token example): instruction data encoding, invalid argument values, event log decoding, program/PDA ids");
+    let mut m = header("Contract IDL (token example): instruction data encoding, invalid argument values, event log and account data decoding, program/PDA ids");
     m.insert("idl".into(), json!(TOKEN_IDL));
     let ab_s = "ab".repeat(32);
     let ab: &str = &ab_s;
@@ -726,6 +726,26 @@ fn idl_file() -> Value {
         })
         .collect();
     m.insert("events".into(), Value::Array(events));
+    let mut holder = vec![b'A'];
+    holder.extend_from_slice(&[5; 32]);
+    holder.extend_from_slice(&[6; 32]);
+    holder.extend_from_slice(&600u64.to_le_bytes());
+    let mut mint_acc = vec![b'M'];
+    mint_acc.extend_from_slice(&[7; 32]);
+    mint_acc.extend_from_slice(&1000u64.to_le_bytes());
+    mint_acc.push(8);
+    let mut wrong_tag = holder.clone();
+    wrong_tag[0] = b'Z';
+    let accounts: Vec<Value> = [&holder[..], &mint_acc[..], &holder[..72], &wrong_tag[..], &[][..]]
+        .iter()
+        .map(|d| {
+            let dec = idl.decode_account(d).map(|(n, f)| {
+                json!({"name": n, "fields": f.into_iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>()})
+            });
+            json!({"data": hx(d), "account": dec})
+        })
+        .collect();
+    m.insert("accounts".into(), Value::Array(accounts));
     let seeds = bombyx_vm::account::encode_seeds(&[b"vault", &[0x22; 4]]).unwrap();
     m.insert(
         "ids".into(),

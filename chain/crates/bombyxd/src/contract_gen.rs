@@ -33,8 +33,8 @@ const PY_RESERVED: &[&str] = &[
     "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
     "with", "yield",
 ];
-const TS_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "decodeEvent", "errorName", "_u", "_u64", "_bool", "_raw", "_fixed", "_var"];
-const PY_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "decode_event", "error_name", "_u", "_bool", "_raw", "_fixed", "_var"];
+const TS_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "decodeAccount", "_field", "decodeEvent", "errorName", "_u", "_u64", "_bool", "_raw", "_fixed", "_var"];
+const PY_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "decode_account", "_field", "decode_event", "error_name", "_u", "_bool", "_raw", "_fixed", "_var"];
 
 struct Names(HashSet<String>);
 
@@ -123,6 +123,43 @@ function _var(v: Uint8Array, n: number, what: string): number[] {
 const TS_DECODE: &str = r#"
 export type EventValue = number | bigint | boolean | Uint8Array;
 
+function _field(kind: string, b: Uint8Array): EventValue | undefined {
+  if (kind === "bool") return b[0] > 1 ? undefined : b[0] === 1;
+  if (kind === "big") {
+    let v = 0n;
+    for (let i = b.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
+    return v;
+  }
+  if (kind === "num") {
+    let v = 0;
+    for (let i = b.length - 1; i >= 0; i--) v = v * 256 + b[i];
+    return v;
+  }
+  if (kind === "var") return b[0] > b.length - 1 ? undefined : b.slice(1, 1 + b[0]);
+  return b.slice();
+}
+
+/** Decode account data by the `#[state]` layout it matches; `null` if no single layout matches. */
+export function decodeAccount(data: Uint8Array): { name: string, fields: Record<string, EventValue> } | null {
+  const size = (f: readonly [string, string, number]) => (f[1] === "var" ? f[2] + 1 : f[2]);
+  const hits = ACCOUNTS.filter((a) => {
+    const n = (a.tag === null ? 0 : 1) + a.fields.reduce((t, f) => t + size(f), 0);
+    return (data.length === n || (a.trailing && data.length > n)) && (a.tag === null || data[0] === a.tag);
+  });
+  const tagged = hits.filter((a) => a.tag !== null);
+  const st = tagged.length === 1 ? tagged[0] : tagged.length === 0 && hits.length === 1 ? hits[0] : undefined;
+  if (!st) return null;
+  const fields: Record<string, EventValue> = Object.create(null);
+  let p = st.tag === null ? 0 : 1;
+  for (const f of st.fields) {
+    const v = _field(f[1], data.subarray(p, p + size(f)));
+    if (v === undefined) return null;
+    fields[f[0]] = v;
+    p += size(f);
+  }
+  return { name: st.name, fields };
+}
+
 /** Decode a contract log as an event of this IDL; `null` if prefix, topic or length do not match. */
 export function decodeEvent(log: Uint8Array): { name: string, fields: Record<string, EventValue> } | null {
   if (log.length < 11 || log[0] !== 0x45 || log[1] !== 0x56 || log[2] !== 0x54) return null;
@@ -134,22 +171,10 @@ export function decodeEvent(log: Uint8Array): { name: string, fields: Record<str
     const fields: Record<string, EventValue> = Object.create(null);
     let p = 11;
     for (const [name, kind, n] of ev.fields) {
-      const b = log.subarray(p, p + n);
+      const v = _field(kind, log.subarray(p, p + n));
       p += n;
-      if (kind === "bool") {
-        if (b[0] > 1) return null;
-        fields[name] = b[0] === 1;
-      } else if (kind === "big") {
-        let v = 0n;
-        for (let i = n - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
-        fields[name] = v;
-      } else if (kind === "num") {
-        let v = 0;
-        for (let i = n - 1; i >= 0; i--) v = v * 256 + b[i];
-        fields[name] = v;
-      } else {
-        fields[name] = b.slice();
-      }
+      if (v === undefined) return null;
+      fields[name] = v;
     }
     return { name: ev.name, fields };
   }
@@ -160,6 +185,23 @@ export function errorName(code: number): string | null {
   return ERRORS[code] ?? null;
 }
 "#;
+
+fn ts_kind(ty: Ty) -> &'static str {
+    match ty {
+        Ty::U8 | Ty::U16 | Ty::U32 => "num",
+        Ty::U64 => "big",
+        Ty::Bool => "bool",
+        Ty::Bytes(_) => "var",
+        Ty::Id | Ty::Array(_) => "bytes",
+    }
+}
+
+fn field_width(ty: Ty) -> usize {
+    match ty {
+        Ty::Bytes(n) => n,
+        t => t.fixed_len().unwrap_or(0),
+    }
+}
 
 fn ts_ty(ty: Ty) -> &'static str {
     match ty {
@@ -206,21 +248,14 @@ fn ts(idl: &Idl) -> String {
     o.push_str("};\n\nexport const EVENTS: ReadonlyArray<{ name: string, topic: number[], fields: ReadonlyArray<[string, string, number]> }> = [\n");
     for ev in &idl.events {
         let topic = ev.topic.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
-        let fields = ev
-            .fields
-            .iter()
-            .map(|f| {
-                let kind = match f.ty {
-                    Ty::U8 | Ty::U16 | Ty::U32 => "num",
-                    Ty::U64 => "big",
-                    Ty::Bool => "bool",
-                    Ty::Id | Ty::Bytes(_) | Ty::Array(_) => "bytes",
-                };
-                format!("[{:?}, {kind:?}, {}]", f.name, f.ty.fixed_len().unwrap_or(0))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let fields = ev.fields.iter().map(|f| format!("[{:?}, {:?}, {}]", f.name, ts_kind(f.ty), field_width(f.ty))).collect::<Vec<_>>().join(", ");
         let _ = writeln!(o, "  {{ name: {:?}, topic: [{topic}], fields: [{fields}] }},", ev.name);
+    }
+    o.push_str("];\n\nexport const ACCOUNTS: ReadonlyArray<{ name: string, tag: number | null, trailing: boolean, fields: ReadonlyArray<readonly [string, string, number]> }> = [\n");
+    for st in &idl.states {
+        let fields = st.fields.iter().map(|f| format!("[{:?}, {:?}, {}]", f.name, ts_kind(f.ty), field_width(f.ty))).collect::<Vec<_>>().join(", ");
+        let tag = st.tag.map_or("null".to_string(), |t| t.to_string());
+        let _ = writeln!(o, "  {{ name: {:?}, tag: {tag}, trailing: {}, fields: [{fields}] }},", st.name, st.trailing);
     }
     o.push_str("];\n");
     o.push_str(TS_DECODE);
@@ -264,6 +299,43 @@ def _var(v: bytes, n: int, what: str) -> bytes:
 
 const PY_DECODE: &str = r#"
 
+def _field(kind: str, b: bytes):
+    if kind == "bool":
+        return None if b[0] > 1 else b[0] == 1
+    if kind == "int":
+        return int.from_bytes(b, "little")
+    if kind == "var":
+        return None if b[0] > len(b) - 1 else b[1:1 + b[0]]
+    return b
+
+
+def decode_account(data: bytes) -> tuple[str, dict] | None:
+    """Decode account data by the `#[state]` layout it matches; None if no single layout matches."""
+    data = bytes(data)
+
+    def size(f):
+        return f[2] + 1 if f[1] == "var" else f[2]
+
+    def fits(a):
+        n = (a[1] is not None) + sum(size(f) for f in a[3])
+        return (len(data) == n or a[2] and len(data) > n) and (a[1] is None or data[:1] == bytes([a[1]]))
+
+    hits = [a for a in ACCOUNTS if fits(a)]
+    tagged = [a for a in hits if a[1] is not None]
+    st = tagged[0] if len(tagged) == 1 else hits[0] if not tagged and len(hits) == 1 else None
+    if st is None:
+        return None
+    out = {}
+    p = st[1] is not None
+    for f in st[3]:
+        v = _field(f[1], data[p:p + size(f)])
+        if v is None:
+            return None
+        out[f[0]] = v
+        p += size(f)
+    return st[0], out
+
+
 def decode_event(log: bytes) -> tuple[str, dict] | None:
     """Decode a contract log as an event of this IDL; None if prefix, topic or length do not match."""
     log = bytes(log)
@@ -277,16 +349,11 @@ def decode_event(log: bytes) -> tuple[str, dict] | None:
         out = {}
         p = 11
         for fname, kind, n in fields:
-            b = log[p:p + n]
+            v = _field(kind, log[p:p + n])
             p += n
-            if kind == "bool":
-                if b[0] > 1:
-                    return None
-                out[fname] = b[0] == 1
-            elif kind == "int":
-                out[fname] = int.from_bytes(b, "little")
-            else:
-                out[fname] = b
+            if v is None:
+                return None
+            out[fname] = v
         return name, out
     return None
 
@@ -300,6 +367,15 @@ fn py_ty(ty: Ty) -> &'static str {
         Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => "int",
         Ty::Bool => "bool",
         Ty::Id | Ty::Bytes(_) | Ty::Array(_) => "bytes",
+    }
+}
+
+fn py_kind(ty: Ty) -> &'static str {
+    match ty {
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => "int",
+        Ty::Bool => "bool",
+        Ty::Bytes(_) => "var",
+        Ty::Id | Ty::Array(_) => "bytes",
     }
 }
 
@@ -340,20 +416,14 @@ fn py(idl: &Idl) -> String {
     }
     o.push_str("}\n\nEVENTS = [\n");
     for ev in &idl.events {
-        let fields = ev
-            .fields
-            .iter()
-            .map(|f| {
-                let kind = match f.ty {
-                    Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => "int",
-                    Ty::Bool => "bool",
-                    Ty::Id | Ty::Bytes(_) | Ty::Array(_) => "bytes",
-                };
-                format!("({:?}, {kind:?}, {})", f.name, f.ty.fixed_len().unwrap_or(0))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let fields = ev.fields.iter().map(|f| format!("({:?}, {:?}, {})", f.name, py_kind(f.ty), field_width(f.ty))).collect::<Vec<_>>().join(", ");
         let _ = writeln!(o, "    ({:?}, bytes.fromhex({:?}), [{fields}]),", ev.name, hex::encode(ev.topic));
+    }
+    o.push_str("]\n\nACCOUNTS = [\n");
+    for st in &idl.states {
+        let fields = st.fields.iter().map(|f| format!("({:?}, {:?}, {})", f.name, py_kind(f.ty), field_width(f.ty))).collect::<Vec<_>>().join(", ");
+        let tag = st.tag.map_or("None".to_string(), |t| t.to_string());
+        let _ = writeln!(o, "    ({:?}, {tag}, {}, [{fields}]),", st.name, py_bool(st.trailing));
     }
     o.push_str("]\n");
     o.push_str(PY_DECODE);
@@ -630,5 +700,26 @@ mod tests {
         let py = generate(&idl, Lang::Py);
         assert!(py.contains("def encode_init_mint(tag: bytes, authority: bytes, decimals: int) -> bytes:"));
         assert!(py.contains("(\"transfer\", bytes.fromhex(\"7472616e73666572\"), [(\"from\", \"bytes\", 32), (\"to\", \"bytes\", 32), (\"amount\", \"int\", 8)]),"));
+
+        let holder = format!("41{}{}5802000000000000", "05".repeat(32), "06".repeat(32));
+        let note = "4e026869000001";
+        let idl_note = TOKEN.replacen(r#""accounts":[{"name":"Mint""#, r#""accounts":[{"name":"Note","tag":78,"trailing":false,"fields":[{"name":"label","type":"bytes(4)"},{"name":"on","type":"bool"}]},{"name":"Mint""#, 1);
+        let idl = Idl::parse(&idl_note).unwrap();
+        let drivers = [
+            (Lang::Ts, "ts", format!("\nconst h = (s: string) => new Uint8Array(s.match(/../g)!.map((x) => parseInt(x, 16)));\nfor (const d of [{holder:?}, {note:?}, \"41\"]) {{ const a = decodeAccount(h(d)); console.log(a ? a.name + \" \" + Object.entries(a.fields).map(([k, v]) => k + \"=\" + (v instanceof Uint8Array ? Array.from(v).map((x) => x.toString(16).padStart(2, \"0\")).join(\"\") : String(v))).join(\",\") : \"null\"); }}\n")),
+            (Lang::Py, "py", format!("\nfor d in [{holder:?}, {note:?}, \"41\"]:\n    a = decode_account(bytes.fromhex(d))\n    print(a[0] + \" \" + \",\".join(k + \"=\" + (v.hex() if isinstance(v, bytes) else str(v).lower() if isinstance(v, bool) else str(v)) for k, v in a[1].items()) if a else \"null\")\n")),
+        ];
+        let want = [format!("TokenAccount mint={},owner={},amount=600", "05".repeat(32), "06".repeat(32)), "Note label=6869,on=true".into(), "null".into()];
+        for (lang, ext, drv) in drivers {
+            let dir = std::env::temp_dir().join(format!("bombyx-contract-gen-acct-{}-{ext}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("client.{ext}"));
+            std::fs::write(&path, format!("{}{drv}", generate(&idl, lang))).unwrap();
+            let got = run(lang, &path);
+            let _ = std::fs::remove_dir_all(&dir);
+            if let Some(got) = got {
+                assert_eq!(got, want, "{lang:?}");
+            }
+        }
     }
 }

@@ -16,10 +16,10 @@ The generated project depends on this crate and on [`bombyx-contract-test`](http
 
 ```toml
 [dependencies]
-bombyx-contract = "0.2"
+bombyx-contract = "0.3"
 
 [dev-dependencies]
-bombyx-contract-test = "0.2"
+bombyx-contract-test = "0.3"
 ```
 
 ```rust,ignore

@@ -1,5 +1,59 @@
 {
-  "about": "Contract IDL (token example): instruction data encoding, invalid argument values, event log decoding, program/PDA ids",
+  "about": "Contract IDL (token example): instruction data encoding, invalid argument values, event log and account data decoding, program/PDA ids",
+  "accounts": [
+    {
+      "account": {
+        "fields": [
+          [
+            "mint",
+            "0505050505050505050505050505050505050505050505050505050505050505"
+          ],
+          [
+            "owner",
+            "0606060606060606060606060606060606060606060606060606060606060606"
+          ],
+          [
+            "amount",
+            "600"
+          ]
+        ],
+        "name": "TokenAccount"
+      },
+      "data": "41050505050505050505050505050505050505050505050505050505050505050506060606060606060606060606060606060606060606060606060606060606065802000000000000"
+    },
+    {
+      "account": {
+        "fields": [
+          [
+            "authority",
+            "0707070707070707070707070707070707070707070707070707070707070707"
+          ],
+          [
+            "supply",
+            "1000"
+          ],
+          [
+            "decimals",
+            "8"
+          ]
+        ],
+        "name": "Mint"
+      },
+      "data": "4d0707070707070707070707070707070707070707070707070707070707070707e80300000000000008"
+    },
+    {
+      "account": null,
+      "data": "410505050505050505050505050505050505050505050505050505050505050505060606060606060606060606060606060606060606060606060606060606060658020000000000"
+    },
+    {
+      "account": null,
+      "data": "5a050505050505050505050505050505050505050505050505050505050505050506060606060606060606060606060606060606060606060606060606060606065802000000000000"
+    },
+    {
+      "account": null,
+      "data": ""
+    }
+  ],
   "deposits": {
     "account": [
       {
@@ -133,7 +187,7 @@
     }
   ],
   "format": "bombyx-vectors/1",
-  "idl": "{\"bombyx_idl\":1,\"name\":\"bombyx-example-token\",\"version\":\"0.1.0\",\"instructions\":[{\"tag\":0,\"name\":\"init_mint\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"tag\",\"type\":\"bytes(32)\"},{\"name\":\"authority\",\"type\":\"id\"},{\"name\":\"decimals\",\"type\":\"u8\"}]},{\"tag\":1,\"name\":\"init_account\",\"accounts\":[{\"name\":\"mint\",\"writable\":false,\"signer\":false},{\"name\":\"account\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"owner\",\"type\":\"id\"}]},{\"tag\":2,\"name\":\"mint_to\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":3,\"name\":\"transfer\",\"accounts\":[{\"name\":\"from\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":4,\"name\":\"burn\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"from\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]}],\"events\":[{\"name\":\"mint\",\"topic\":\"6d696e7400000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"transfer\",\"topic\":\"7472616e73666572\",\"fields\":[{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"burn\",\"topic\":\"6275726e00000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]}],\"errors\":[]}",
+  "idl": "{\"bombyx_idl\":2,\"name\":\"bombyx-example-token\",\"version\":\"0.1.0\",\"instructions\":[{\"tag\":0,\"name\":\"init_mint\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"tag\",\"type\":\"bytes(32)\"},{\"name\":\"authority\",\"type\":\"id\"},{\"name\":\"decimals\",\"type\":\"u8\"}]},{\"tag\":1,\"name\":\"init_account\",\"accounts\":[{\"name\":\"mint\",\"writable\":false,\"signer\":false},{\"name\":\"account\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"owner\",\"type\":\"id\"}]},{\"tag\":2,\"name\":\"mint_to\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":3,\"name\":\"transfer\",\"accounts\":[{\"name\":\"from\",\"writable\":true,\"signer\":false},{\"name\":\"to\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]},{\"tag\":4,\"name\":\"burn\",\"accounts\":[{\"name\":\"mint\",\"writable\":true,\"signer\":false},{\"name\":\"from\",\"writable\":true,\"signer\":false}],\"args\":[{\"name\":\"amount\",\"type\":\"u64\"}]}],\"accounts\":[{\"name\":\"Mint\",\"tag\":77,\"trailing\":false,\"fields\":[{\"name\":\"authority\",\"type\":\"id\"},{\"name\":\"supply\",\"type\":\"u64\"},{\"name\":\"decimals\",\"type\":\"u8\"}]},{\"name\":\"TokenAccount\",\"tag\":65,\"trailing\":false,\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"owner\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]}],\"events\":[{\"name\":\"mint\",\"topic\":\"6d696e7400000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"transfer\",\"topic\":\"7472616e73666572\",\"fields\":[{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"to\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]},{\"name\":\"burn\",\"topic\":\"6275726e00000000\",\"fields\":[{\"name\":\"mint\",\"type\":\"id\"},{\"name\":\"from\",\"type\":\"id\"},{\"name\":\"amount\",\"type\":\"u64\"}]}],\"errors\":[]}",
   "ids": {
     "loader": "78f104f28948dcb76612f60d898631ea395977e0b8e041f72e5d8122d9f7434c",
     "pda": [

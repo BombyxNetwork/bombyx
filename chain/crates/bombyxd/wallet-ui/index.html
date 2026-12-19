@@ -609,8 +609,9 @@ function parseIdl(json ) {
   for (const token of json.matchAll(/"(?:\\[\s\S]|[^"\\])*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
     if (token[1] !== undefined && !/^(0|[1-9][0-9]*)$/.test(token[1])) fail("IDL numbers must be unsigned decimal integers");
   }
-  const o = object(raw, ["bombyx_idl", "name", "version", "instructions", "events", "errors"], "idl");
-  integer(o.bombyx_idl, 1, 1, "bombyx_idl");
+  const format = raw && typeof raw === "object" ? (raw).bombyx_idl : undefined;
+  const o = object(raw, ["bombyx_idl", "name", "version", "instructions", ...(format === 2 ? ["accounts"] : []), "events", "errors"], "idl");
+  const version = integer(o.bombyx_idl, 1, 2, "bombyx_idl");
   const instructions = array(o.instructions, "instructions").map(value => {
     const ix = object(value, ["tag", "name", "accounts", "args"], "instruction");
     const accounts = array(ix.accounts, "accounts").map(value => { const a = object(value, ["name", "writable", "signer"], "account"); return { name: name(a.name, "account"), writable: boolean(a.writable, "writable"), signer: boolean(a.signer, "signer") }; });
@@ -618,6 +619,12 @@ function parseIdl(json ) {
     return { tag: integer(ix.tag, 0, 255, "tag"), name: name(ix.name, "instruction"), accounts, args };
   });
   unique(instructions.map(i => i.name), "instructions"); unique(instructions.map(i => i.tag), "tags");
+  const accounts = version === 2 ? array(o.accounts, "accounts").map(value => {
+    const a = object(value, ["name", "tag", "trailing", "fields"], "state");
+    const fs = fields(a.fields, "state fields"); unique(fs.map(f => f.name), "state fields");
+    return { name: name(a.name, "state"), tag: a.tag === null ? null : integer(a.tag, 0, 255, "state.tag"), trailing: boolean(a.trailing, "trailing"), fields: fs };
+  }) : [];
+  unique(accounts.map(a => a.name), "accounts");
   const events = array(o.events, "events").map(value => {
     const e = object(value, ["name", "topic", "fields"], "event"); const n = name(e.name, "event");
     if (n.length > 8) fail("Event name exceeds 8 bytes");
@@ -631,7 +638,7 @@ function parseIdl(json ) {
   unique(events.map(e => e.name), "events");
   const errors = array(o.errors, "errors").map(value => { const e = object(value, ["name", "code"], "error"); return { name: name(e.name, "error"), code: integer(e.code, 100, 2147483647, "code") }; });
   unique(errors.map(e => e.name), "errors"); unique(errors.map(e => e.code), "error codes");
-  return { bombyx_idl: 1, name: pkg(o.name, "name"), version: pkg(o.version, "version"), instructions, events, errors };
+  return { bombyx_idl: version, name: pkg(o.name, "name"), version: pkg(o.version, "version"), instructions, accounts, events, errors };
 }
 
   // One pending action across order authorization and contract operations.
