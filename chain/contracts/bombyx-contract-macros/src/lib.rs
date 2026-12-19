@@ -1,0 +1,559 @@
+//! Macros for [`bombyx-contract`](https://crates.io/crates/bombyx-contract). Use them through `bombyx_contract::prelude`.
+
+use proc_macro::TokenStream;
+use proc_macro2::{Span, TokenStream as Tokens};
+use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{
+    Attribute, Error, Expr, Fields, FnArg, Ident, Item, ItemEnum, ItemFn, ItemMod, ItemStruct, LitByte, LitInt, LitStr,
+    Pat, Result, Token, Type, parse_macro_input,
+};
+
+fn krate() -> Tokens {
+    quote!(::bombyx_contract)
+}
+
+fn named_fields(s: &ItemStruct) -> Result<Vec<(Ident, Type)>> {
+    match &s.fields {
+        Fields::Named(f) => Ok(f.named.iter().map(|f| (f.ident.clone().unwrap(), f.ty.clone())).collect()),
+        Fields::Unit => Ok(Vec::new()),
+        Fields::Unnamed(_) => Err(Error::new(s.span(), "expected named fields")),
+    }
+}
+
+fn no_generics(s: &ItemStruct) -> Result<()> {
+    if s.generics.params.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::new(s.generics.span(), "generic parameters are not supported"))
+    }
+}
+
+fn is_id(ty: &Type) -> bool {
+    matches!(ty, Type::Path(p) if p.qself.is_none() && p.path.is_ident("Id"))
+}
+
+fn idl_ty(ty: &Type) -> Tokens {
+    let k = krate();
+    if is_id(ty) { quote!(#k::idl::Ty::Id) } else { quote!(<#ty as #k::Field>::TY) }
+}
+
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn has_attr(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| a.path().segments.last().is_some_and(|s| s.ident == name))
+}
+
+fn find_attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a Attribute> {
+    attrs.iter().find(|a| a.path().segments.last().is_some_and(|s| s.ident == name))
+}
+
+/// Account data with a fixed layout: an optional type byte, then each field in declaration order (little-endian).
+///
+/// `#[state(tag = b'A')]` checks the type byte on load and writes it on save. `#[state(tag = b'V', trailing)]` allows
+/// extra bytes after the state.
+#[proc_macro_attribute]
+pub fn state(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    let args = parse_macro_input!(attr as StateArgs);
+    expand_state(args, item).unwrap_or_else(Error::into_compile_error).into()
+}
+
+#[derive(Default)]
+struct StateArgs {
+    tag: Option<LitByte>,
+    trailing: bool,
+}
+
+impl Parse for StateArgs {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let mut a = StateArgs::default();
+        while !input.is_empty() {
+            let k: Ident = input.parse()?;
+            if k == "tag" {
+                input.parse::<Token![=]>()?;
+                a.tag = Some(input.parse()?);
+            } else if k == "trailing" {
+                a.trailing = true;
+            } else {
+                return Err(Error::new(k.span(), "expected `tag = b'X'` or `trailing`"));
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(a)
+    }
+}
+
+fn expand_state(args: StateArgs, item: ItemStruct) -> Result<Tokens> {
+    no_generics(&item)?;
+    let k = krate();
+    let name = &item.ident;
+    let fields = named_fields(&item)?;
+    let mut checks = Vec::new();
+    let mut off = quote!(0);
+    for (_, ty) in &fields {
+        checks.push(quote!(<#ty as #k::Field>::check(p.add(#off))?;));
+        off = quote!(#off + ::core::mem::size_of::<#ty>());
+    }
+    let tag = match &args.tag {
+        Some(t) => quote!(::core::option::Option::Some(#t)),
+        None => quote!(::core::option::Option::None),
+    };
+    let trailing = args.trailing;
+    Ok(quote! {
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        #item
+
+        // SAFETY: a packed struct of `Field`s; `check` checks each of them.
+        unsafe impl #k::State for #name {
+            const TAG: ::core::option::Option<u8> = #tag;
+            const TRAILING: bool = #trailing;
+
+            #[allow(unused_variables)]
+            unsafe fn check(p: *const u8) -> #k::Result {
+                // SAFETY: each offset is within size_of::<Self>(), guaranteed by the caller.
+                unsafe { #( #checks )* }
+                ::core::result::Result::Ok(())
+            }
+        }
+    })
+}
+
+/// An event. The topic is the struct name in snake_case without an `Event` suffix (`TransferEvent` → `transfer`),
+/// at most 8 bytes; `#[event(name = "...")]` sets it. Declare events inside the `#[program]` module so they are in the IDL.
+#[proc_macro_attribute]
+pub fn event(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    let name = parse_macro_input!(attr as EventArgs);
+    expand_event(name, item).unwrap_or_else(Error::into_compile_error).into()
+}
+
+#[derive(Default)]
+struct EventArgs {
+    name: Option<LitStr>,
+}
+
+impl Parse for EventArgs {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.is_empty() {
+            return Ok(Self::default());
+        }
+        let k: Ident = input.parse()?;
+        if k != "name" {
+            return Err(Error::new(k.span(), "expected `name = \"...\"`"));
+        }
+        input.parse::<Token![=]>()?;
+        Ok(Self { name: Some(input.parse()?) })
+    }
+}
+
+fn event_name(item: &ItemStruct, args: &EventArgs) -> String {
+    match &args.name {
+        Some(n) => n.value(),
+        None => {
+            let s = item.ident.to_string();
+            snake(s.strip_suffix("Event").filter(|r| !r.is_empty()).unwrap_or(&s))
+        }
+    }
+}
+
+fn expand_event(args: EventArgs, item: ItemStruct) -> Result<Tokens> {
+    no_generics(&item)?;
+    let k = krate();
+    let name = &item.ident;
+    let topic = event_name(&item, &args);
+    let checks = named_fields(&item)?.into_iter().map(|(_, ty)| {
+        quote! {
+            const _: () = ::core::assert!(
+                !::core::matches!(<#ty as #k::Field>::TY, #k::idl::Ty::Bytes(_)),
+                "event fields must be fixed-size"
+            );
+        }
+    });
+    Ok(quote! {
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        #item
+
+        #( #checks )*
+
+        impl #k::Event for #name {
+            const TOPIC: [u8; #k::idl::TOPIC_LEN] = #k::idl::topic(#topic);
+        }
+    })
+}
+
+/// Program error codes: variant `n` (its discriminant) is `Error::custom(n)`. In the IDL the name is SCREAMING_SNAKE_CASE.
+/// Declare it inside the `#[program]` module so it is in the IDL.
+#[proc_macro_attribute]
+pub fn error_code(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemEnum);
+    if !attr.is_empty() {
+        return Error::new(Span::call_site(), "#[error_code] takes no arguments").into_compile_error().into();
+    }
+    let k = krate();
+    let name = &item.ident;
+    quote! {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #item
+
+        impl ::core::convert::From<#name> for #k::Error {
+            fn from(e: #name) -> Self {
+                #k::Error::custom(e as u16)
+            }
+        }
+    }
+    .into()
+}
+
+/// The accounts of an instruction, in order. Field types: `Account<T>` (owned by this program, holding `T`),
+/// `Uninit<T>` (created by the handler), `Acc` (no checks).
+///
+/// `#[account(...)]`: `mut`, `signer`, `signed_by = field` (the address in that field of this account must sign),
+/// `has_one = other` (this account's field `other` equals the ID of account `other`), `address = expr`,
+/// `constraint = expr`. `address` and `constraint` take `@ error` to choose the error (default `WRONG_ACCOUNT`).
+#[proc_macro_derive(Accounts, attributes(account))]
+pub fn derive_accounts(item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    expand_accounts(item).unwrap_or_else(Error::into_compile_error).into()
+}
+
+enum Rule {
+    Mut,
+    Signer,
+    SignedBy(Ident),
+    HasOne(Ident),
+    Address(Expr, Option<Expr>),
+    Constraint(Expr, Option<Expr>),
+}
+
+impl Parse for Rule {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Token![mut]) {
+            input.parse::<Token![mut]>()?;
+            return Ok(Rule::Mut);
+        }
+        let k: Ident = input.parse()?;
+        let err = |input: ParseStream| -> Result<Option<Expr>> {
+            if input.peek(Token![@]) {
+                input.parse::<Token![@]>()?;
+                Ok(Some(input.parse()?))
+            } else {
+                Ok(None)
+            }
+        };
+        match k.to_string().as_str() {
+            "signer" => Ok(Rule::Signer),
+            "signed_by" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::SignedBy(input.parse()?))
+            }
+            "has_one" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::HasOne(input.parse()?))
+            }
+            "address" => {
+                input.parse::<Token![=]>()?;
+                let e = input.parse()?;
+                Ok(Rule::Address(e, err(input)?))
+            }
+            "constraint" => {
+                input.parse::<Token![=]>()?;
+                let e = input.parse()?;
+                Ok(Rule::Constraint(e, err(input)?))
+            }
+            _ => {
+                Err(Error::new(k.span(), "expected `mut`, `signer`, `signed_by`, `has_one`, `address` or `constraint`"))
+            }
+        }
+    }
+}
+
+fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
+    no_generics(&item)?;
+    let k = krate();
+    let name = &item.ident;
+    let Fields::Named(fields) = &item.fields else {
+        return Err(Error::new(item.span(), "expected named fields"));
+    };
+    let mut specs = Vec::new();
+    let mut bits = Vec::new();
+    let mut loads = Vec::new();
+    let mut checks = Vec::new();
+    let mut names = Vec::new();
+    for (i, f) in fields.named.iter().enumerate() {
+        let id = f.ident.clone().unwrap();
+        let ty = &f.ty;
+        let mut rules = Vec::new();
+        for a in f.attrs.iter().filter(|a| a.path().is_ident("account")) {
+            rules.extend(a.parse_args_with(Punctuated::<Rule, Token![,]>::parse_terminated)?);
+        }
+        let writable = rules.iter().any(|r| matches!(r, Rule::Mut));
+        let signer = rules.iter().any(|r| matches!(r, Rule::Signer));
+        let ix = u8::try_from(i).map_err(|_| Error::new(f.span(), "too many accounts"))?;
+        let label = id.to_string();
+        let w = quote!(#writable || <#ty as #k::FromAcc>::WRITABLE);
+        specs.push(quote!(#k::idl::AccountSpec { name: #label, writable: #w, signer: #signer }));
+        bits.push(quote!((#w) as u8 | ((#signer as u8) << 1)));
+        loads.push(quote!(<#ty as #k::FromAcc>::load_into(ctx, #k::Acc(#ix), &raw mut (*dst).#id)?;));
+        let wrong = quote!(#k::Error::WRONG_ACCOUNT);
+        for r in rules {
+            checks.push(match r {
+                Rule::Mut | Rule::Signer => continue,
+                Rule::SignedBy(field) => quote!(ctx.require_signer(&#id.#field)?;),
+                Rule::HasOne(other) => quote! {
+                    #k::require!(#id.#other == #k::FromAcc::acc(#other).id(), #wrong);
+                },
+                Rule::Address(e, err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    quote!(#k::require!(#k::FromAcc::acc(#id).id() == #e, #err);)
+                }
+                Rule::Constraint(e, err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    quote!(#k::require!(#e, #err);)
+                }
+            });
+        }
+        names.push(id);
+    }
+    Ok(quote! {
+        impl #k::Accounts for #name {
+            const SPECS: &'static [#k::idl::AccountSpec] = &[ #( #specs ),* ];
+
+            #[allow(unused_variables)]
+            unsafe fn load_into(ctx: &#k::Ctx, dst: *mut Self) -> #k::Result {
+                const REQ: &[u8] = &[ #( #bits ),* ];
+                #k::idl::check_accounts(ctx, REQ)?;
+                // SAFETY: the caller guarantees `dst`; every field is written before it is read.
+                let Self { #( #names ),* } = unsafe {
+                    #( #loads )*
+                    &*dst
+                };
+                #( #checks )*
+                ::core::result::Result::Ok(())
+            }
+        }
+    })
+}
+
+/// The contract. Every `pub fn` in the module is an instruction, numbered from 0 in declaration order (`#[ix(n)]` sets
+/// the number); other functions are private. A handler takes `ctx: &Ctx`, then `accounts: &mut SomeAccounts` if the
+/// instruction has accounts, then its arguments, whose types are `u8 u16 u32 u64 bool Id [u8; N] Bytes<N>`. `#[event]` structs and `#[error_code]` enums declared in the
+/// module go into the IDL.
+#[proc_macro_attribute]
+pub fn program(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemMod);
+    if !attr.is_empty() {
+        return Error::new(Span::call_site(), "#[program] takes no arguments").into_compile_error().into();
+    }
+    expand_program(item).unwrap_or_else(Error::into_compile_error).into()
+}
+
+struct Ix {
+    tag: Tokens,
+    name: Ident,
+    accounts: Option<Type>,
+    args: Vec<(Ident, Type)>,
+}
+
+fn accounts_type(arg: &FnArg) -> Option<Type> {
+    let FnArg::Typed(p) = arg else { return None };
+    match &*p.ty {
+        Type::Reference(r) if r.mutability.is_some() => Some((*r.elem).clone()),
+        _ => None,
+    }
+}
+
+fn instruction(f: &mut ItemFn, index: usize) -> Result<Ix> {
+    let mut tag = None;
+    let mut keep = Vec::new();
+    for a in f.attrs.drain(..) {
+        if a.path().is_ident("ix") {
+            tag = Some(a.parse_args::<LitInt>()?);
+        } else {
+            keep.push(a);
+        }
+    }
+    f.attrs = keep;
+    let tag = match tag {
+        Some(t) => quote!(#t),
+        None => {
+            let n = u8::try_from(index).map_err(|_| Error::new(f.sig.ident.span(), "more than 256 instructions"))?;
+            quote!(#n)
+        }
+    };
+    let mut inputs = f.sig.inputs.iter().peekable();
+    if !matches!(inputs.next(), Some(FnArg::Typed(p)) if matches!(&*p.ty, Type::Reference(r) if r.mutability.is_none()))
+    {
+        return Err(Error::new(f.sig.span(), "the first parameter must be `ctx: &Ctx`"));
+    }
+    let accounts = inputs.peek().and_then(|a| accounts_type(a));
+    if accounts.is_some() {
+        inputs.next();
+    }
+    let mut args = Vec::new();
+    for a in inputs {
+        let FnArg::Typed(p) = a else {
+            return Err(Error::new(a.span(), "unexpected receiver"));
+        };
+        let Pat::Ident(id) = &*p.pat else {
+            return Err(Error::new(p.pat.span(), "expected an identifier"));
+        };
+        args.push((id.ident.clone(), (*p.ty).clone()));
+    }
+    Ok(Ix { tag, name: f.sig.ident.clone(), accounts, args })
+}
+
+fn expand_program(mut item: ItemMod) -> Result<Tokens> {
+    let k = krate();
+    let Some((_, items)) = &mut item.content else {
+        return Err(Error::new(item.span(), "#[program] needs an inline module"));
+    };
+    let mut ixs = Vec::new();
+    let mut events = Vec::new();
+    let mut errors = Vec::new();
+    for it in items.iter_mut() {
+        match it {
+            Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => {
+                let n = ixs.len();
+                ixs.push(instruction(f, n)?);
+            }
+            Item::Struct(s) if has_attr(&s.attrs, "event") => {
+                let a = find_attr(&s.attrs, "event").unwrap();
+                let args = if matches!(a.meta, syn::Meta::Path(_)) { EventArgs::default() } else { a.parse_args()? };
+                let name = event_name(s, &args);
+                let fields: Vec<_> = named_fields(s)?
+                    .iter()
+                    .map(|(f, t)| {
+                        let n = f.to_string();
+                        let ty = idl_ty(t);
+                        quote!(#k::idl::Field { name: #n, ty: #ty })
+                    })
+                    .collect();
+                events.push(quote!(#k::idl::EventSpec { name: #name, fields: &[ #( #fields ),* ] }));
+            }
+            Item::Enum(e) if has_attr(&e.attrs, "error_code") => {
+                let en = &e.ident;
+                for v in &e.variants {
+                    let vn = &v.ident;
+                    let label = snake(&vn.to_string()).to_ascii_uppercase();
+                    errors.push(
+                        quote!(#k::idl::ErrorSpec { name: #label, code: #k::Error::custom(#en::#vn as u16).code() }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let arms = ixs.iter().map(|ix| {
+        let Ix { tag, name, accounts, args } = ix;
+        let ids: Vec<_> = args.iter().map(|(i, _)| format_ident!("__{}", i)).collect();
+        let tys = args.iter().map(|(_, t)| t);
+        let call = match accounts {
+            Some(t) => quote! {
+                let mut __accounts = ::core::mem::MaybeUninit::<#t>::uninit();
+                // SAFETY: `load_into` initializes the accounts when it succeeds; they are dropped once, after the handler.
+                unsafe {
+                    <#t as #k::Accounts>::load_into(__ctx, __accounts.as_mut_ptr())?;
+                    let __res = #name(__ctx, __accounts.assume_init_mut() #( , #ids )*);
+                    __accounts.assume_init_drop();
+                    __res
+                }
+            },
+            None => quote! {
+                #name(__ctx #( , #ids )*)
+            },
+        };
+        quote! {
+            #tag => {
+                #(
+                    let mut #ids = ::core::mem::MaybeUninit::<#tys>::uninit();
+                    // SAFETY: `decode_into` initializes the value when it succeeds.
+                    let #ids = unsafe {
+                        <#tys as #k::Field>::decode_into(&mut __r, #ids.as_mut_ptr())?;
+                        #ids.assume_init()
+                    };
+                )*
+                __r.finish()?;
+                #call
+            }
+        }
+    });
+    let specs = ixs.iter().map(|ix| {
+        let Ix { tag, name, accounts, args } = ix;
+        let label = name.to_string();
+        let specs_of = match accounts {
+            Some(t) => quote!(<#t as #k::Accounts>::SPECS),
+            None => quote!(&[]),
+        };
+        let fields = args.iter().map(|(i, t)| {
+            let n = i.to_string();
+            let ty = idl_ty(t);
+            quote!(#k::idl::Field { name: #n, ty: #ty })
+        });
+        quote! {
+            #k::idl::InstructionSpec {
+                tag: #tag,
+                name: #label,
+                accounts: #specs_of,
+                args: &[ #( #fields ),* ],
+            }
+        }
+    });
+
+    let generated: Tokens = quote! {
+        #[doc(hidden)]
+        #[allow(unused_mut)]
+        pub fn __bombyx_dispatch(__ctx: &#k::Ctx, __input: &[u8]) -> #k::Result {
+            let mut __r = #k::Reader::new(__input);
+            match __r.u8()? {
+                #( #arms )*
+                _ => ::core::result::Result::Err(#k::Error::BAD_INSTRUCTION),
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #k::entrypoint!(__bombyx_dispatch);
+
+        const __BOMBYX_IDL_DESC: #k::idl::Idl = #k::idl::Idl {
+            name: ::core::env!("CARGO_PKG_NAME"),
+            version: ::core::env!("CARGO_PKG_VERSION"),
+            instructions: &[ #( #specs ),* ],
+            events: &[ #( #events ),* ],
+            errors: &[ #( #errors ),* ],
+        };
+        const __BOMBYX_IDL_LEN: usize = #k::idl::checked_len(&__BOMBYX_IDL_DESC);
+        const __BOMBYX_IDL_BYTES: [u8; __BOMBYX_IDL_LEN] = #k::idl::json(&__BOMBYX_IDL_DESC);
+
+        /// This contract's IDL (canonical JSON).
+        pub const IDL: &str = match ::core::str::from_utf8(&__BOMBYX_IDL_BYTES) {
+            ::core::result::Result::Ok(s) => s,
+            ::core::result::Result::Err(_) => ::core::panic!("IDL is not UTF-8"),
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(link_section = "bombyx.idl")]
+        static __BOMBYX_IDL_SECTION: [u8; __BOMBYX_IDL_LEN] = __BOMBYX_IDL_BYTES;
+    };
+    items.push(Item::Verbatim(generated));
+    Ok(quote!(#item))
+}

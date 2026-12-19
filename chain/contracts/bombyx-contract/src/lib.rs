@@ -1,33 +1,40 @@
 //! Bombyx contract SDK.
 //!
-//! A contract is a `no_std` `cdylib` built for `wasm32v1-none` that exports `memory` and `entrypoint`.
-//! Declare the handler with [`entrypoint!`]:
+//! A contract is a `no_std` `cdylib` built for `wasm32v1-none`. Write it with the macros in [`prelude`]:
 //!
 //! ```ignore
-//! #![no_std]
-//! use bombyx_contract::{Ctx, Error, Reader, Result, entrypoint};
-//! entrypoint!(process);
-//! fn process(ctx: &Ctx, input: &[u8]) -> Result {
-//!     let mut r = Reader::new(input);
-//!     match r.u8()? {
-//!         0 => { /* … */ Ok(()) }
-//!         _ => Err(Error::BAD_INSTRUCTION),
+//! #![cfg_attr(target_arch = "wasm32", no_std)]
+//! use bombyx_contract::prelude::*;
+//!
+//! #[program]
+//! pub mod counter {
+//!     use super::*;
+//!
+//!     pub fn bump(_ctx: &Ctx, accounts: &mut Bump, by: u64) -> Result {
+//!         let c = &mut accounts.counter;
+//!         c.value = c.value.checked_add(by).ok_or(Error::OVERFLOW)?;
+//!         Ok(())
 //!     }
+//! }
+//!
+//! #[state(tag = b'C')]
+//! pub struct Counter { pub owner: Id, pub value: u64 }
+//!
+//! #[derive(Accounts)]
+//! pub struct Bump {
+//!     #[account(mut, signed_by = owner)]
+//!     pub counter: Account<Counter>,
 //! }
 //! ```
 //!
-//! Conventions:
-//! - Instructions are dispatched on a leading tag byte followed by little-endian fields ([`Reader`]); there are no
-//!   procedural macros. The declarative macro [`instructions!`] is recommended: it generates dispatch, account
-//!   annotation checks, events and error codes, and writes the IDL to a wasm custom section (`docs/specs/contract-idl.md`).
-//! - **Only trust data in accounts owned by this program**: call [`Acc::expect_owned`] before reading any account's data.
+//! - Every `pub fn` in the `#[program]` module is an instruction; other functions are private.
+//! - The lower-level [`instructions!`] macro and [`entrypoint!`] produce the same instruction encoding and IDL.
 //! - Host functions fail the whole call (trap) on permission violations, out-of-bounds access or insufficient
-//!   balance; the SDK does not repeat these checks. Program logic errors return a nonzero code via [`Error`], which
-//!   also fails the call and discards all changes.
-//! - No heap allocator by default: accounts and instructions use fixed layouts, so stack arrays suffice. If you need
-//!   `alloc` (`Vec` etc.), enable the `alloc` feature and the SDK registers a grow-only bump allocator ([`bump`]).
+//!   balance. Program logic errors return a nonzero code via [`Error`], which also fails the call and discards all changes.
+//! - No heap allocator by default. If you need `alloc` (`Vec` etc.), enable the `alloc` feature ([`bump`]).
+//! - Only trust data in accounts owned by this program: [`Account`] checks it; with a raw [`Acc`], call [`Acc::expect_owned`].
 //! - Encode return data and CPI input with [`Writer`], the counterpart of [`Reader`].
-//! - Emit events with [`Ctx::emit`]: one log entry `EVT ‖ topic:8 ‖ data` ([`EVENT_PREFIX`]), which indexers recognize by prefix.
+//! - Events are one log entry `EVT ‖ topic:8 ‖ data` ([`EVENT_PREFIX`]), which indexers recognize by prefix.
 
 #![no_std]
 
@@ -35,6 +42,20 @@
 pub mod bump;
 pub mod idl;
 pub mod sys;
+mod typed;
+
+extern crate self as bombyx_contract;
+
+pub use bombyx_contract_macros::{Accounts, error_code, event, program, state};
+pub use typed::*;
+
+/// Everything a contract usually needs.
+pub mod prelude {
+    pub use crate::{
+        Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, Result, State, Uninit, emit, error_code, event, program,
+        require, state,
+    };
+}
 
 use core::fmt;
 
@@ -61,41 +82,53 @@ pub const MLDSA_SIG_LEN: usize = 4627;
 
 /// Program error code (nonzero). Returning it from `entrypoint` fails the call.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Error(pub i32);
+pub struct Error(core::num::NonZeroI32);
 
 impl Error {
     /// The instruction cannot be parsed (unknown tag, wrong length, trailing bytes).
-    pub const BAD_INSTRUCTION: Error = Error(1);
+    pub const BAD_INSTRUCTION: Error = Error::new(1);
     /// A required signer is missing.
-    pub const MISSING_SIGNER: Error = Error(2);
+    pub const MISSING_SIGNER: Error = Error::new(2);
     /// The account is not owned by this program, or is not the expected account (ID / type mismatch).
-    pub const WRONG_ACCOUNT: Error = Error(3);
+    pub const WRONG_ACCOUNT: Error = Error::new(3);
     /// The account is already initialized.
-    pub const ALREADY_INITIALIZED: Error = Error(4);
+    pub const ALREADY_INITIALIZED: Error = Error::new(4);
     /// Insufficient balance or quantity.
-    pub const INSUFFICIENT: Error = Error(5);
+    pub const INSUFFICIENT: Error = Error::new(5);
     /// Arithmetic overflow.
-    pub const OVERFLOW: Error = Error(6);
+    pub const OVERFLOW: Error = Error::new(6);
     /// The account is not writable.
-    pub const NOT_WRITABLE: Error = Error(7);
+    pub const NOT_WRITABLE: Error = Error::new(7);
     /// Wrong timing (e.g. before or after a deadline height).
-    pub const BAD_TIMING: Error = Error(8);
+    pub const BAD_TIMING: Error = Error::new(8);
     /// Invalid argument value.
-    pub const BAD_ARGUMENT: Error = Error(9);
+    pub const BAD_ARGUMENT: Error = Error::new(9);
     /// The [`Writer`] buffer is full, or event data exceeds [`MAX_EVENT_DATA`].
-    pub const BUFFER_FULL: Error = Error(10);
+    pub const BUFFER_FULL: Error = Error::new(10);
     /// Program-defined error codes start here.
     pub const CUSTOM_BASE: i32 = 100;
 
     /// Custom error: `CUSTOM_BASE + n`.
     pub const fn custom(n: u16) -> Error {
-        Error(Self::CUSTOM_BASE + n as i32)
+        Error::new(Self::CUSTOM_BASE + n as i32)
+    }
+
+    /// An error with code `code`, which must not be 0.
+    pub const fn new(code: i32) -> Error {
+        match core::num::NonZeroI32::new(code) {
+            Some(c) => Error(c),
+            None => panic!("error code 0 means success"),
+        }
+    }
+
+    pub const fn code(self) -> i32 {
+        self.0.get()
     }
 }
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Error({})", self.0)
+        write!(f, "Error({})", self.code())
     }
 }
 
@@ -106,12 +139,13 @@ pub fn require(cond: bool, err: Error) -> Result {
     if cond { Ok(()) } else { Err(err) }
 }
 
-/// `require!(cond, err)`: `return Err(err)` if the condition is false (like [`require`], but without `?`).
+/// `require!(cond, err)`: `return Err(err.into())` if the condition is false (like [`require`], but without `?`).
+/// `err` is an [`Error`] or an `#[error_code]` variant.
 #[macro_export]
 macro_rules! require {
     ($cond:expr, $err:expr $(,)?) => {
         if !$cond {
-            return ::core::result::Result::Err($err);
+            return ::core::result::Result::Err(::core::convert::Into::into($err));
         }
     };
 }
@@ -127,7 +161,7 @@ macro_rules! entrypoint {
             let input = $crate::read_input(&mut buf);
             match $f(&$crate::Ctx::new(), input) {
                 Ok(()) => 0,
-                Err(e) => if e.0 == 0 { -1 } else { e.0 },
+                Err(e) => e.code(),
             }
         }
     };
@@ -229,7 +263,7 @@ macro_rules! instructions {
             } ),* )? ],
             errors: &[ $( $( $crate::idl::ErrorSpec {
                 name: ::core::stringify!($err),
-                code: $crate::Error::custom($code).0,
+                code: $crate::Error::custom($code).code(),
             } ),* )? ],
         };
         const __BOMBYX_IDL_LEN: usize = $crate::idl::checked_len(&__BOMBYX_IDL_DESC);
@@ -399,7 +433,9 @@ impl Ctx {
     pub fn sha384(&self, domain: &[u8], data: &[u8]) -> Hash {
         let mut out = [0u8; 48];
         // SAFETY: the host traps if lengths exceed limits; writes 48 bytes.
-        unsafe { sys::sha384(domain.as_ptr(), domain.len() as i32, data.as_ptr(), data.len() as i32, out.as_mut_ptr()) };
+        unsafe {
+            sys::sha384(domain.as_ptr(), domain.len() as i32, data.as_ptr(), data.len() as i32, out.as_mut_ptr())
+        };
         out
     }
 
@@ -536,6 +572,14 @@ impl Acc {
     }
 
     /// Reads data `[off, off + buf.len())`; the call fails if out of bounds.
+    #[doc(hidden)]
+    /// # Safety
+    /// `p` points to `len` writable bytes.
+    pub unsafe fn read_raw(self, off: usize, p: *mut u8, len: usize) {
+        // SAFETY: the host checks bounds; the caller guarantees the destination.
+        unsafe { sys::account_read(self.i(), off as i32, p, len as i32) }
+    }
+
     pub fn read(self, off: usize, buf: &mut [u8]) {
         // SAFETY: the host checks bounds; writes buf.len() bytes.
         unsafe { sys::account_read(self.i(), off as i32, buf.as_mut_ptr(), buf.len() as i32) }
@@ -762,7 +806,7 @@ impl<'a> Reader<'a> {
 ///
 /// # Safety
 /// The `src.len()` bytes starting at `dst` must be writable.
-unsafe fn copy_bytes(dst: *mut u8, src: &[u8]) {
+pub(crate) unsafe fn copy_bytes(dst: *mut u8, src: &[u8]) {
     for (k, x) in src.iter().enumerate() {
         // SAFETY: the caller guarantees the range is writable.
         unsafe { dst.add(k).write_volatile(*x) }
@@ -942,7 +986,112 @@ mod tests {
             r#""errors":[{"name":"NOT_OWNER","code":100},{"name":"TOO_LATE","code":107}]}"#,
         );
         assert_eq!(idl_demo::IDL, expect);
-        assert_eq!((idl_demo::NOT_OWNER, idl_demo::TOO_LATE), (Error(100), Error(107)));
+        assert_eq!((idl_demo::NOT_OWNER, idl_demo::TOO_LATE), (Error::new(100), Error::new(107)));
+    }
+
+    mod program_demo {
+        #![allow(dead_code)]
+        use crate::prelude::*;
+
+        #[crate::program]
+        pub mod demo {
+            use super::*;
+
+            #[ix(7)]
+            pub fn init(_: &Ctx, _: &mut Init, label: Bytes<32>, owner: Id, on: bool) -> Result {
+                let _ = (label, owner, on);
+                Ok(())
+            }
+
+            #[ix(0)]
+            pub fn poke(_: &Ctx) -> Result {
+                Ok(())
+            }
+
+            #[ix(1)]
+            pub fn tick(_: &Ctx, n: u16, salt: [u8; 4]) -> Result {
+                let _ = (n, salt);
+                Ok(())
+            }
+
+            #[ix(2)]
+            pub fn peek(_: &Ctx, _: &mut Peek) -> Result {
+                helper()
+            }
+
+            fn helper() -> Result {
+                Ok(())
+            }
+
+            #[event]
+            pub struct MovedEvent {
+                pub from: Id,
+                pub amount: u64,
+                pub ok: bool,
+                pub tag: [u8; 2],
+            }
+
+            #[event(name = "empty")]
+            pub struct Nothing {}
+
+            #[error_code]
+            pub enum DemoError {
+                NotOwner = 0,
+                TooLate = 7,
+            }
+        }
+
+        #[derive(Accounts)]
+        pub struct Init {
+            #[account(mut, signer)]
+            pub state: Acc,
+            pub cfg: Acc,
+        }
+
+        #[derive(Accounts)]
+        pub struct Peek {
+            pub state: Acc,
+        }
+
+        #[state(tag = b'S')]
+        pub struct Sample {
+            pub owner: Id,
+            pub amount: u64,
+            pub flag: bool,
+            pub note: Bytes<3>,
+            pub small: u16,
+        }
+    }
+
+    #[test]
+    fn program_macro_matches_instructions_macro() {
+        assert_eq!(program_demo::demo::IDL, idl_demo::IDL);
+        let e: Error = program_demo::demo::DemoError::TooLate.into();
+        assert_eq!(e, Error::new(107));
+        assert_eq!(<program_demo::demo::MovedEvent as Event>::TOPIC, *b"moved\0\0\0");
+    }
+
+    #[test]
+    fn state_layout() {
+        use program_demo::Sample;
+        assert_eq!(Sample::LEN, 1 + 32 + 8 + 1 + 4 + 2);
+        let s = Sample { owner: [7; 32], amount: 0x0102, flag: true, note: Bytes::new(b"ab").unwrap(), small: 0x0304 };
+        let mut want = [7u8; 32].to_vec();
+        want.extend_from_slice(&0x0102u64.to_le_bytes());
+        want.extend_from_slice(&[1, 2, b'a', b'b', 0, 4, 3]);
+        assert_eq!(bytes_of(&s), &want[..]);
+        let ok = |b: &[u8]| unsafe { Sample::check(b.as_ptr()) };
+        assert_eq!(ok(&want), Ok(()));
+        let mut bad = want.clone();
+        bad[40] = 2;
+        assert_eq!(ok(&bad), Err(Error::WRONG_ACCOUNT), "bool must be 0 or 1");
+        let mut bad = want.clone();
+        bad[41] = 4;
+        assert_eq!(ok(&bad), Err(Error::WRONG_ACCOUNT), "Bytes length above N");
+        assert_eq!(Bytes::<3>::new(b"abcd").err(), Some(Error::BAD_ARGUMENT));
+        let mut r = Reader::new(&[2, b'x', b'y']);
+        let b = <Bytes<3> as Field>::decode(&mut r).unwrap();
+        assert_eq!((&*b, bytes_of(&b)), (&b"xy"[..], &[2, b'x', b'y', 0][..]));
     }
 
     #[test]

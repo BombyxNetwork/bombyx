@@ -14,7 +14,7 @@ Bombyx is a post-quantum blockchain (ML-DSA-87 signatures, ML-KEM-768 transport)
 | Buy AI inference | [AI service: customer](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/ai-service-customer.md) |
 | Sell AI inference | [AI service: provider](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/ai-service-provider.md) |
 | Arbitrate disputes | [Arbitrator](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/arbitrator.md) |
-| Use the TypeScript or Python SDK | [SDK](https://github.com/BombyxNetwork/docs/blob/main/docs/en/guides/sdk.md) |
+| Use the TypeScript or Python SDK | [SDK](../docs/en/guides/sdk.md) |
 | Interface specifications | [`docs/en/specs/`](../docs/en/specs/) |
 
 ## Repository layout

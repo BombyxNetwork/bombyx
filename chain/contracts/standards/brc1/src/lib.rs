@@ -1,273 +1,334 @@
 #![no_std]
 
-use bombyx_contract::{Acc, Ctx, Error, Id, Result, instructions, require};
-
-instructions! {
-    instructions {
-        0 => init_mint(mint: mut; tag: bytes(32), authority: id, decimals: u8);
-        1 => init_account(mint, account: mut; owner: id);
-        2 => mint_to(mint: mut, to: mut; amount: u64);
-        3 => transfer(from: mut, to: mut; amount: u64);
-        4 => burn(mint: mut, from: mut; amount: u64);
-        5 => set_mint_authority(mint: mut; new_authority: id);
-        6 => init_metadata(mint, meta: mut; name: bytes(32), symbol: bytes(10), uri: bytes(200));
-        7 => update_metadata(meta: mut; name: bytes(32), symbol: bytes(10), uri: bytes(200));
-        8 => set_metadata_authority(meta: mut; new_authority: id);
-        9 => approve(account, allowance: mut; spender: id, expected: u64, amount: u64);
-        10 => revoke(allowance: mut; refund_to: id);
-        11 => transfer_from(allowance: mut, from: mut, to: mut; amount: u64);
-        12 => burn_from(allowance: mut, mint: mut, from: mut; amount: u64);
-        13 => close_account(account: mut; refund_to: id);
-    }
-    events {
-        mint(mint: id, to: id, amount: u64);
-        transfer(from: id, to: id, amount: u64);
-        burn(mint: id, from: id, amount: u64);
-        approve(account: id, spender: id, amount: u64);
-        set_auth(target: id, new_authority: id);
-        metadata(mint: id);
-        close(account: id);
-    }
-    errors {
-        RENOUNCED = 0;
-        ALLOWANCE_CHANGED = 1;
-        NOT_EMPTY = 2;
-    }
-}
+use bombyx_contract::prelude::*;
 
 const NONE: Id = [0; 32];
 
-const MINT_LEN: usize = 42;
-const M_AUTH: usize = 1;
-const M_SUPPLY: usize = 33;
-const M_DECIMALS: usize = 41;
+#[program]
+pub mod brc1 {
+    use super::*;
 
-const ACCT_LEN: usize = 73;
-const A_MINT: usize = 1;
-const A_OWNER: usize = 33;
-const A_AMOUNT: usize = 65;
-
-const META_LEN: usize = 310;
-const D_MINT: usize = 1;
-const D_AUTH: usize = 33;
-const D_NAME: usize = 65;
-const D_SYMBOL: usize = 98;
-const D_URI: usize = 109;
-
-const ALLOW_LEN: usize = 105;
-const L_ACCT: usize = 1;
-const L_OWNER: usize = 33;
-const L_SPENDER: usize = 65;
-const L_AMOUNT: usize = 97;
-
-fn init_mint(ctx: &Ctx, mint: Acc, tag: &[u8], authority: Id, decimals: u8) -> Result {
-    require!(decimals <= 18 && authority != NONE, Error::BAD_ARGUMENT);
-    ctx.require_signer(&authority)?;
-    mint.create_pda(&[b"mint", &authority, tag], MINT_LEN)?;
-    mint.write_u8(0, b'M');
-    mint.write(M_AUTH, &authority);
-    mint.write_u8(M_DECIMALS, decimals);
-    Ok(())
-}
-
-fn init_account(ctx: &Ctx, mint: Acc, acct: Acc, owner: Id) -> Result {
-    let id = load_mint(ctx, mint)?.id();
-    acct.create_pda(&[b"acct", &id, &owner], ACCT_LEN)?;
-    acct.write_u8(0, b'A');
-    acct.write(A_MINT, &id);
-    acct.write(A_OWNER, &owner);
-    Ok(())
-}
-
-fn mint_to(ctx: &Ctx, mint: Acc, to: Acc, amount: u64) -> Result {
-    require!(amount > 0, Error::BAD_ARGUMENT);
-    let mint = load_mint(ctx, mint)?;
-    require_authority(ctx, &mint.read_id(M_AUTH))?;
-    let dst = load_acct_of(ctx, to, &mint.id())?;
-    add(mint, M_SUPPLY, amount)?;
-    add(dst, A_AMOUNT, amount)?;
-    events::mint(ctx, &mint.id(), &dst.id(), amount)
-}
-
-fn transfer(ctx: &Ctx, from: Acc, to: Acc, amount: u64) -> Result {
-    let src = load_acct(ctx, from)?;
-    ctx.require_signer(&src.read_id(A_OWNER))?;
-    move_tokens(ctx, src, to, amount)
-}
-
-fn burn(ctx: &Ctx, mint: Acc, from: Acc, amount: u64) -> Result {
-    let mint = load_mint(ctx, mint)?;
-    let src = load_acct_of(ctx, from, &mint.id())?;
-    ctx.require_signer(&src.read_id(A_OWNER))?;
-    burn_tokens(ctx, mint, src, amount)
-}
-
-fn set_mint_authority(ctx: &Ctx, mint: Acc, new_authority: Id) -> Result {
-    let mint = load_mint(ctx, mint)?;
-    require_authority(ctx, &mint.read_id(M_AUTH))?;
-    mint.write(M_AUTH, &new_authority);
-    events::set_auth(ctx, &mint.id(), &new_authority)
-}
-
-fn close_account(ctx: &Ctx, account: Acc, refund_to: Id) -> Result {
-    let acct = load_acct(ctx, account)?;
-    ctx.require_signer(&acct.read_id(A_OWNER))?;
-    require!(acct.read_u64(A_AMOUNT) == 0, NOT_EMPTY);
-    let id = acct.id();
-    acct.close_withdraw(&refund_to)?;
-    events::close(ctx, &id)
-}
-
-fn init_metadata(ctx: &Ctx, mint: Acc, meta: Acc, name: &[u8], symbol: &[u8], uri: &[u8]) -> Result {
-    let mint = load_mint(ctx, mint)?;
-    let authority = mint.read_id(M_AUTH);
-    require_authority(ctx, &authority)?;
-    let id = mint.id();
-    meta.create_pda(&[b"meta", &id], META_LEN)?;
-    meta.write_u8(0, b'D');
-    meta.write(D_MINT, &id);
-    meta.write(D_AUTH, &authority);
-    write_strings(meta, name, symbol, uri);
-    events::metadata(ctx, &id)
-}
-
-fn update_metadata(ctx: &Ctx, meta: Acc, name: &[u8], symbol: &[u8], uri: &[u8]) -> Result {
-    let meta = load_meta(ctx, meta)?;
-    require_authority(ctx, &meta.read_id(D_AUTH))?;
-    write_strings(meta, name, symbol, uri);
-    events::metadata(ctx, &meta.read_id(D_MINT))
-}
-
-fn set_metadata_authority(ctx: &Ctx, meta: Acc, new_authority: Id) -> Result {
-    let meta = load_meta(ctx, meta)?;
-    require_authority(ctx, &meta.read_id(D_AUTH))?;
-    meta.write(D_AUTH, &new_authority);
-    events::set_auth(ctx, &meta.id(), &new_authority)
-}
-
-fn write_strings(meta: Acc, name: &[u8], symbol: &[u8], uri: &[u8]) {
-    write_str::<32>(meta, D_NAME, name);
-    write_str::<10>(meta, D_SYMBOL, symbol);
-    write_str::<200>(meta, D_URI, uri);
-}
-
-fn write_str<const N: usize>(a: Acc, off: usize, s: &[u8]) {
-    let mut field = [0u8; N];
-    for (d, b) in field.iter_mut().zip(s) {
-        *d = *b;
+    pub fn init_mint(ctx: &Ctx, accounts: &mut InitMint, tag: Bytes<32>, authority: Id, decimals: u8) -> Result {
+        require!(decimals <= 18 && authority != NONE, Error::BAD_ARGUMENT);
+        ctx.require_signer(&authority)?;
+        accounts.mint.init(&[b"mint", &authority, &tag], Mint { authority, supply: 0, decimals })?;
+        Ok(())
     }
-    a.write_u8(off, s.len() as u8);
-    a.write(off + 1, &field);
-}
 
-fn approve(ctx: &Ctx, account: Acc, allowance: Acc, spender: Id, expected: u64, amount: u64) -> Result {
-    let acct = load_acct(ctx, account)?;
-    let owner = acct.read_id(A_OWNER);
-    ctx.require_signer(&owner)?;
-    let id = acct.id();
-    if allowance.owner().as_ref() == Some(ctx.program_id()) {
-        let al = load_allowance(ctx, allowance)?;
-        require!(al.read_id(L_ACCT) == id && al.read_id(L_SPENDER) == spender, Error::WRONG_ACCOUNT);
-        require!(al.read_u64(L_AMOUNT) == expected, ALLOWANCE_CHANGED);
-    } else {
-        require!(expected == 0, ALLOWANCE_CHANGED);
-        allowance.create_pda(&[b"allow", &id, &spender], ALLOW_LEN)?;
-        allowance.write_u8(0, b'L');
-        allowance.write(L_ACCT, &id);
-        allowance.write(L_OWNER, &owner);
-        allowance.write(L_SPENDER, &spender);
+    pub fn init_account(_ctx: &Ctx, accounts: &mut InitAccount, owner: Id) -> Result {
+        let mint = accounts.mint.id();
+        accounts.account.init(&[b"acct", &mint, &owner], TokenAccount { mint, owner, amount: 0 })?;
+        Ok(())
     }
-    allowance.write_u64(L_AMOUNT, amount);
-    events::approve(ctx, &id, &spender, amount)
+
+    pub fn mint_to(ctx: &Ctx, accounts: &mut MintTo, amount: u64) -> Result {
+        require!(amount > 0, Error::BAD_ARGUMENT);
+        let MintTo { mint, to } = accounts;
+        require_authority(ctx, &mint.authority)?;
+        mint.supply = mint.supply.checked_add(amount).ok_or(Error::OVERFLOW)?;
+        to.amount = to.amount.checked_add(amount).ok_or(Error::OVERFLOW)?;
+        emit!(ctx, MintEvent { mint: mint.id(), to: to.id(), amount })
+    }
+
+    pub fn transfer(ctx: &Ctx, accounts: &mut Transfer, amount: u64) -> Result {
+        move_tokens(ctx, &mut accounts.from, &mut accounts.to, amount)
+    }
+
+    pub fn burn(ctx: &Ctx, accounts: &mut Burn, amount: u64) -> Result {
+        burn_tokens(ctx, &mut accounts.mint, &mut accounts.from, amount)
+    }
+
+    pub fn set_mint_authority(ctx: &Ctx, accounts: &mut SetMintAuthority, new_authority: Id) -> Result {
+        let mint = &mut accounts.mint;
+        require_authority(ctx, &mint.authority)?;
+        mint.authority = new_authority;
+        emit!(ctx, SetAuthEvent { target: mint.id(), new_authority })
+    }
+
+    pub fn init_metadata(
+        ctx: &Ctx,
+        accounts: &mut InitMetadata,
+        name: Bytes<32>,
+        symbol: Bytes<10>,
+        uri: Bytes<200>,
+    ) -> Result {
+        let authority = accounts.mint.authority;
+        require_authority(ctx, &authority)?;
+        let mint = accounts.mint.id();
+        accounts.meta.init(&[b"meta", &mint], Metadata { mint, authority, name, symbol, uri })?;
+        emit!(ctx, MetadataEvent { mint })
+    }
+
+    pub fn update_metadata(
+        ctx: &Ctx,
+        accounts: &mut UpdateMetadata,
+        name: Bytes<32>,
+        symbol: Bytes<10>,
+        uri: Bytes<200>,
+    ) -> Result {
+        let meta = &mut accounts.meta;
+        require_authority(ctx, &meta.authority)?;
+        meta.name = name;
+        meta.symbol = symbol;
+        meta.uri = uri;
+        emit!(ctx, MetadataEvent { mint: meta.mint })
+    }
+
+    pub fn set_metadata_authority(ctx: &Ctx, accounts: &mut SetMetadataAuthority, new_authority: Id) -> Result {
+        let meta = &mut accounts.meta;
+        require_authority(ctx, &meta.authority)?;
+        meta.authority = new_authority;
+        emit!(ctx, SetAuthEvent { target: meta.id(), new_authority })
+    }
+
+    pub fn approve(ctx: &Ctx, accounts: &mut Approve, spender: Id, expected: u64, amount: u64) -> Result {
+        let Approve { account, allowance } = accounts;
+        let id = account.id();
+        let mut al = match Account::<Allowance>::try_load(ctx, *allowance)? {
+            Some(al) => {
+                require!(al.account == id && al.spender == spender, Error::WRONG_ACCOUNT);
+                require!(al.amount == expected, Brc1Error::AllowanceChanged);
+                al
+            }
+            None => {
+                require!(expected == 0, Brc1Error::AllowanceChanged);
+                let al = Allowance { account: id, owner: account.owner, spender, amount: 0 };
+                Account::create(*allowance, &[b"allow", &id, &spender], al)?
+            }
+        };
+        al.amount = amount;
+        emit!(ctx, ApproveEvent { account: id, spender, amount })
+    }
+
+    pub fn revoke(ctx: &Ctx, accounts: &mut Revoke, refund_to: Id) -> Result {
+        let al = &mut accounts.allowance;
+        al.close_withdraw(&refund_to)?;
+        emit!(ctx, ApproveEvent { account: al.account, spender: al.spender, amount: 0 })
+    }
+
+    pub fn transfer_from(ctx: &Ctx, accounts: &mut TransferFrom, amount: u64) -> Result {
+        let TransferFrom { allowance, from, to } = accounts;
+        spend_allowance(ctx, allowance, from, amount)?;
+        move_tokens(ctx, from, to, amount)
+    }
+
+    pub fn burn_from(ctx: &Ctx, accounts: &mut BurnFrom, amount: u64) -> Result {
+        let BurnFrom { allowance, mint, from } = accounts;
+        spend_allowance(ctx, allowance, from, amount)?;
+        burn_tokens(ctx, mint, from, amount)
+    }
+
+    pub fn close_account(ctx: &Ctx, accounts: &mut CloseAccount, refund_to: Id) -> Result {
+        let account = &mut accounts.account;
+        require!(account.amount == 0, Brc1Error::NotEmpty);
+        let id = account.id();
+        account.close_withdraw(&refund_to)?;
+        emit!(ctx, CloseEvent { account: id })
+    }
+
+    fn spend_allowance(ctx: &Ctx, al: &mut Account<Allowance>, from: &Account<TokenAccount>, amount: u64) -> Result {
+        require!(amount > 0, Error::BAD_ARGUMENT);
+        al.amount = al.amount.checked_sub(amount).ok_or(Error::INSUFFICIENT)?;
+        emit!(ctx, ApproveEvent { account: from.id(), spender: al.spender, amount: al.amount })
+    }
+
+    fn move_tokens(ctx: &Ctx, from: &mut Account<TokenAccount>, to: &mut Account<TokenAccount>, amount: u64) -> Result {
+        require!(amount > 0, Error::BAD_ARGUMENT);
+        from.amount = from.amount.checked_sub(amount).ok_or(Error::INSUFFICIENT)?;
+        to.amount = to.amount.checked_add(amount).ok_or(Error::OVERFLOW)?;
+        emit!(ctx, TransferEvent { from: from.id(), to: to.id(), amount })
+    }
+
+    fn burn_tokens(ctx: &Ctx, mint: &mut Account<Mint>, from: &mut Account<TokenAccount>, amount: u64) -> Result {
+        require!(amount > 0, Error::BAD_ARGUMENT);
+        from.amount = from.amount.checked_sub(amount).ok_or(Error::INSUFFICIENT)?;
+        mint.supply = mint.supply.checked_sub(amount).ok_or(Error::OVERFLOW)?;
+        emit!(ctx, BurnEvent { mint: mint.id(), from: from.id(), amount })
+    }
+
+    fn require_authority(ctx: &Ctx, authority: &Id) -> Result {
+        require!(*authority != NONE, Brc1Error::Renounced);
+        ctx.require_signer(authority)
+    }
+
+    #[event]
+    pub struct MintEvent {
+        pub mint: Id,
+        pub to: Id,
+        pub amount: u64,
+    }
+
+    #[event]
+    pub struct TransferEvent {
+        pub from: Id,
+        pub to: Id,
+        pub amount: u64,
+    }
+
+    #[event]
+    pub struct BurnEvent {
+        pub mint: Id,
+        pub from: Id,
+        pub amount: u64,
+    }
+
+    #[event]
+    pub struct ApproveEvent {
+        pub account: Id,
+        pub spender: Id,
+        pub amount: u64,
+    }
+
+    #[event]
+    pub struct SetAuthEvent {
+        pub target: Id,
+        pub new_authority: Id,
+    }
+
+    #[event]
+    pub struct MetadataEvent {
+        pub mint: Id,
+    }
+
+    #[event]
+    pub struct CloseEvent {
+        pub account: Id,
+    }
+
+    #[error_code]
+    pub enum Brc1Error {
+        Renounced,
+        AllowanceChanged,
+        NotEmpty,
+    }
 }
 
-fn revoke(ctx: &Ctx, allowance: Acc, refund_to: Id) -> Result {
-    let al = load_allowance(ctx, allowance)?;
-    ctx.require_signer(&al.read_id(L_OWNER))?;
-    let (acct, spender) = (al.read_id(L_ACCT), al.read_id(L_SPENDER));
-    al.close_withdraw(&refund_to)?;
-    events::approve(ctx, &acct, &spender, 0)
+#[state(tag = b'M')]
+pub struct Mint {
+    pub authority: Id,
+    pub supply: u64,
+    pub decimals: u8,
 }
 
-fn transfer_from(ctx: &Ctx, allowance: Acc, from: Acc, to: Acc, amount: u64) -> Result {
-    let src = spend_allowance(ctx, allowance, from, amount)?;
-    move_tokens(ctx, src, to, amount)
+#[state(tag = b'A')]
+pub struct TokenAccount {
+    pub mint: Id,
+    pub owner: Id,
+    pub amount: u64,
 }
 
-fn burn_from(ctx: &Ctx, allowance: Acc, mint: Acc, from: Acc, amount: u64) -> Result {
-    let mint = load_mint(ctx, mint)?;
-    let src = spend_allowance(ctx, allowance, from, amount)?;
-    require!(src.read_id(A_MINT) == mint.id(), Error::WRONG_ACCOUNT);
-    burn_tokens(ctx, mint, src, amount)
+#[state(tag = b'D')]
+pub struct Metadata {
+    pub mint: Id,
+    pub authority: Id,
+    pub name: Bytes<32>,
+    pub symbol: Bytes<10>,
+    pub uri: Bytes<200>,
 }
 
-fn spend_allowance(ctx: &Ctx, allowance: Acc, from: Acc, amount: u64) -> Result<Acc> {
-    require!(amount > 0, Error::BAD_ARGUMENT);
-    let al = load_allowance(ctx, allowance)?;
-    let src = load_acct(ctx, from)?;
-    require!(al.read_id(L_ACCT) == src.id(), Error::WRONG_ACCOUNT);
-    let spender = al.read_id(L_SPENDER);
-    ctx.require_signer(&spender)?;
-    let left = al.read_u64(L_AMOUNT).checked_sub(amount).ok_or(Error::INSUFFICIENT)?;
-    al.write_u64(L_AMOUNT, left);
-    events::approve(ctx, &src.id(), &spender, left)?;
-    Ok(src)
+#[state(tag = b'L')]
+pub struct Allowance {
+    pub account: Id,
+    pub owner: Id,
+    pub spender: Id,
+    pub amount: u64,
 }
 
-fn move_tokens(ctx: &Ctx, src: Acc, to: Acc, amount: u64) -> Result {
-    require!(amount > 0, Error::BAD_ARGUMENT);
-    let dst = load_acct_of(ctx, to, &src.read_id(A_MINT))?;
-    sub(src, A_AMOUNT, amount)?;
-    add(dst, A_AMOUNT, amount)?;
-    events::transfer(ctx, &src.id(), &dst.id(), amount)
+#[derive(Accounts)]
+pub struct InitMint {
+    pub mint: Uninit<Mint>,
 }
 
-fn burn_tokens(ctx: &Ctx, mint: Acc, src: Acc, amount: u64) -> Result {
-    require!(amount > 0, Error::BAD_ARGUMENT);
-    sub(src, A_AMOUNT, amount)?;
-    sub(mint, M_SUPPLY, amount).map_err(|_| Error::OVERFLOW)?;
-    events::burn(ctx, &mint.id(), &src.id(), amount)
+#[derive(Accounts)]
+pub struct InitAccount {
+    pub mint: Account<Mint>,
+    pub account: Uninit<TokenAccount>,
 }
 
-fn add(a: Acc, off: usize, x: u64) -> Result {
-    a.write_u64(off, a.read_u64(off).checked_add(x).ok_or(Error::OVERFLOW)?);
-    Ok(())
+#[derive(Accounts)]
+pub struct MintTo {
+    #[account(mut)]
+    pub mint: Account<Mint>,
+    #[account(mut, has_one = mint)]
+    pub to: Account<TokenAccount>,
 }
 
-fn sub(a: Acc, off: usize, x: u64) -> Result {
-    a.write_u64(off, a.read_u64(off).checked_sub(x).ok_or(Error::INSUFFICIENT)?);
-    Ok(())
+#[derive(Accounts)]
+pub struct Transfer {
+    #[account(mut, signed_by = owner)]
+    pub from: Account<TokenAccount>,
+    #[account(mut, constraint = to.mint == from.mint)]
+    pub to: Account<TokenAccount>,
 }
 
-fn require_authority(ctx: &Ctx, authority: &Id) -> Result {
-    require!(*authority != NONE, RENOUNCED);
-    ctx.require_signer(authority)
+#[derive(Accounts)]
+pub struct Burn {
+    #[account(mut)]
+    pub mint: Account<Mint>,
+    #[account(mut, has_one = mint, signed_by = owner)]
+    pub from: Account<TokenAccount>,
 }
 
-fn load(ctx: &Ctx, a: Acc, len: usize, tag: u8) -> Result<Acc> {
-    a.expect_owned(ctx)?;
-    require!(a.len() == len && a.read_u8(0) == tag, Error::WRONG_ACCOUNT);
-    Ok(a)
+#[derive(Accounts)]
+pub struct SetMintAuthority {
+    #[account(mut)]
+    pub mint: Account<Mint>,
 }
 
-fn load_mint(ctx: &Ctx, a: Acc) -> Result<Acc> {
-    load(ctx, a, MINT_LEN, b'M')
+#[derive(Accounts)]
+pub struct InitMetadata {
+    pub mint: Account<Mint>,
+    pub meta: Uninit<Metadata>,
 }
 
-fn load_acct(ctx: &Ctx, a: Acc) -> Result<Acc> {
-    load(ctx, a, ACCT_LEN, b'A')
+#[derive(Accounts)]
+pub struct UpdateMetadata {
+    #[account(mut)]
+    pub meta: Account<Metadata>,
 }
 
-fn load_acct_of(ctx: &Ctx, a: Acc, mint: &Id) -> Result<Acc> {
-    let a = load_acct(ctx, a)?;
-    require!(a.read_id(A_MINT) == *mint, Error::WRONG_ACCOUNT);
-    Ok(a)
+#[derive(Accounts)]
+pub struct SetMetadataAuthority {
+    #[account(mut)]
+    pub meta: Account<Metadata>,
 }
 
-fn load_meta(ctx: &Ctx, a: Acc) -> Result<Acc> {
-    load(ctx, a, META_LEN, b'D')
+#[derive(Accounts)]
+pub struct Approve {
+    #[account(signed_by = owner)]
+    pub account: Account<TokenAccount>,
+    #[account(mut)]
+    pub allowance: Acc,
 }
 
-fn load_allowance(ctx: &Ctx, a: Acc) -> Result<Acc> {
-    load(ctx, a, ALLOW_LEN, b'L')
+#[derive(Accounts)]
+pub struct Revoke {
+    #[account(mut, signed_by = owner)]
+    pub allowance: Account<Allowance>,
+}
+
+#[derive(Accounts)]
+pub struct TransferFrom {
+    #[account(mut, signed_by = spender, constraint = allowance.account == from.id())]
+    pub allowance: Account<Allowance>,
+    #[account(mut)]
+    pub from: Account<TokenAccount>,
+    #[account(mut, constraint = to.mint == from.mint)]
+    pub to: Account<TokenAccount>,
+}
+
+#[derive(Accounts)]
+pub struct BurnFrom {
+    #[account(mut, signed_by = spender, constraint = allowance.account == from.id())]
+    pub allowance: Account<Allowance>,
+    #[account(mut)]
+    pub mint: Account<Mint>,
+    #[account(mut, has_one = mint)]
+    pub from: Account<TokenAccount>,
+}
+
+#[derive(Accounts)]
+pub struct CloseAccount {
+    #[account(mut, signed_by = owner)]
+    pub account: Account<TokenAccount>,
 }

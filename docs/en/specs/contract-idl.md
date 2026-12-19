@@ -1,6 +1,6 @@
 # Contract IDL
 
-The SDK macro `bombyx_contract::instructions!` generates this format. `bombyxd contract idl / encode / gen` reads it.
+The SDK macros `#[program]` and `instructions!` generate this format. `bombyxd contract idl / encode / gen` reads it.
 
 IDL describes **off-chain** conventions: how clients encode instructions, which accounts they pass, and how they decode events and error codes. It is not part of consensus. The executor ignores wasm custom sections, so changing the IDL does not affect the execution of any deployed program.
 
@@ -11,12 +11,14 @@ IDL describes **off-chain** conventions: how clients encode instructions, which 
 | Location | A wasm custom section named `bombyx.idl`. Its contents are the UTF-8 JSON specified in §3, without a BOM or trailing newline |
 | Count | At most 1 section. More than 1 makes the IDL invalid |
 | Length | At most 16 KiB of content |
-| Generation | `instructions!` writes the section at compile time and exports `pub const IDL: &str` with the same contents |
+| Generation | `#[program]` or `instructions!` writes the section at compile time and exports `pub const IDL: &str` with the same contents |
 | Deployment | `bombyxd contract deploy` **strips** this section by default. On each call, the executor charges a loading fee for the total code size (28 fuel/byte). The deployment deposit also depends on the byte count. `--keep-idl` preserves the section so the explorer can read the IDL directly from the program account. An IDL can also be registered after deployment (§8) |
 
 Stripping removes only sections with id = 0 and the name `bombyx.idl`. All other bytes remain unchanged.
 
 ## 2. Macro syntax
+
+`#[program]` produces the same IDL as the `instructions!` declaration below: one instruction per `pub fn`, accounts from its `#[derive(Accounts)]` struct (`mut` and `signer` as annotations), arguments from its parameters, events from `#[event]` structs and errors from `#[error_code]` variants, named in SCREAMING_SNAKE_CASE. See [Macros and types](https://github.com/BombyxNetwork/docs/blob/main/docs/en/developers/syntax.md).
 
 ```rust
 bombyx_contract::instructions! {
