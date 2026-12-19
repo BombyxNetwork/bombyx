@@ -233,6 +233,7 @@ enum Burns {
 
 fn real_ratio() -> ConsensusParams {
     let mut p = params(64);
+    p.ledger.epoch_len = 4;
     p.coinbase_maturity = 80;
     p.ledger.relaxed_depth = 10;
     p.ledger.final_depth = 116;

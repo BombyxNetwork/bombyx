@@ -297,10 +297,13 @@ fn justification_proofs_carry_certifications_between_nodes() {
     let late = n.now(s + 100);
     let other = VotePool::new();
     assert_eq!(other.missing_source(&n.c, &second).unwrap(), Some((2, end, s)));
-    assert_eq!(other.add_justification(&n.c, p2.clone()).unwrap(), JustifyOutcome::NeedSource { epoch: 2, block: end, slot: s });
+    let mut relaxed = p2.clone();
+    relaxed.sigs.truncate(2);
+    assert_eq!(other.add_justification(&n.c, relaxed).unwrap(), JustifyOutcome::NeedSource { epoch: 2, block: end, slot: s });
     other.tick(&n.c, late).unwrap();
     assert_eq!(other.add_justification(&n.c, p1.clone()).unwrap(), JustifyOutcome::Justified);
-    assert!(other.is_justified(2, &end, s + 2).unwrap());
+    assert!(!other.is_justified(2, &end, s + 2).unwrap());
+    assert_eq!(other.add_justification(&n.c, p2.clone()).unwrap(), JustifyOutcome::Justified);
     assert_eq!(other.missing_source(&n.c, &second).unwrap(), None);
     assert_eq!(other.add_justification(&n.c, p2.clone()).unwrap(), JustifyOutcome::Known);
     assert_eq!(other.justification(2, &end, s + 2).unwrap().map(|p| p.sigs.len()), Some(3));
@@ -377,4 +380,47 @@ fn own_last_vote_restores_its_source_after_restart() {
     assert!(!fresh.restore_own_source(&n.c, &stale).unwrap());
     let unknown = Link { source: Hash48([9; 48]), ..inner };
     assert!(!fresh.restore_own_source(&n.c, &unknown).unwrap());
+}
+
+#[test]
+fn full_threshold_certifies_an_unknown_source() {
+    let n = Net::new();
+    n.until(6);
+    let (end, end_slot) = n.at_mh(6);
+    let s = end_slot + 40;
+    let l = n.link((end, s), end, s + 1);
+    n.cast(&[0, 1], l);
+    assert!(!n.pool.is_justified(2, &end, s).unwrap());
+    n.until(10);
+    let b = n.c.block(&n.c.tip().unwrap().0).unwrap().unwrap();
+    n.pool.on_block(&n.c, &b, n.now(s + 1)).unwrap();
+    assert!(!n.pool.is_justified(2, &end, s + 1).unwrap());
+    assert_eq!(n.c.final_block().unwrap().0, n.c.genesis_id());
+    n.cast(&[2], l);
+    assert!(n.pool.is_justified(2, &end, s).unwrap());
+    assert!(n.pool.is_justified(2, &end, s + 1).unwrap());
+    assert_eq!(n.c.final_block().unwrap().0, end);
+}
+
+#[test]
+fn full_threshold_does_not_certify_a_source_off_the_root() {
+    let n = Net::new();
+    n.until(8);
+    let side = side_branch(&n.c, &n.at_mh(5).0, 2, &payee(9));
+    for b in &side {
+        n.c.accept_tblock(b, NOW).unwrap();
+    }
+    let (end, end_slot) = n.at_mh(6);
+    let s = end_slot + 1;
+    n.cast(&[0, 1, 2], n.link((n.c.genesis_id(), 0), end, s));
+    n.cast(&[0, 1, 2], n.link((end, s), end, s + 1));
+    assert_eq!(n.c.final_block().unwrap().0, end);
+    let x = side[1].id();
+    let t = side[1].header.slot + 5;
+    let l = Link { epoch: 3, committee: side[0].mined[0].id(), source: x, source_slot: t, target: x, target_slot: t + 1 };
+    assert_eq!(n.cast(&[3, 0, 1], l), vec![VoteOutcome::Counted; 3]);
+    assert!(!n.pool.is_justified(3, &x, t).unwrap());
+    assert!(!n.pool.is_justified(3, &x, t + 1).unwrap());
+    assert_eq!(n.c.final_block().unwrap().0, end);
+    assert_eq!(n.c.conflict().unwrap(), None);
 }

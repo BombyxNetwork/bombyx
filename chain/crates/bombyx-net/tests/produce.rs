@@ -96,6 +96,22 @@ fn committee_votes_finalize_and_proof_lands_in_block() {
 }
 
 #[test]
+fn node_joining_mid_epoch_follows_vote_finality() {
+    let p = testkit::committee_params();
+    let c = testkit::chain_with(p.clone());
+    for _ in 0..7 {
+        testkit::extend(&c, &payee(), vec![]);
+    }
+    let a = node(c, vec![], Some(voter(&p, 0xa5)));
+    let h0 = a.info().unwrap().height;
+    wait("finality inside epoch 3", 90, || a.info().unwrap().final_height >= h0 + 8);
+    let b = node(testkit::chain_with(p), vec![a.local_addr().unwrap()], None);
+    let h1 = a.info().unwrap().height;
+    wait("the late node finalizes new blocks", 30, || b.info().unwrap().final_height > h1);
+    assert_eq!(a.info().unwrap().mining_height, 7);
+}
+
+#[test]
 #[ignore]
 fn sync_throughput() {
     let p = testkit::params();

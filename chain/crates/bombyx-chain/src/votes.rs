@@ -269,7 +269,10 @@ impl VotePool {
                 let from_root = l.source == root.block && l.source_slot >= root.block_slot;
                 let from_justified = st.justified.get(&l.epoch).and_then(|m| m.get(&l.source)).is_some_and(|s| s.contains(&l.source_slot));
                 if !from_root && !from_justified {
-                    continue;
+                    if weight < lp.final_threshold || !chain.is_descendant(&root.block, &l.source)? {
+                        continue;
+                    }
+                    st.justified.entry(l.epoch).or_default().entry(l.source).or_default().insert(l.source_slot);
                 }
                 if weight < lp.final_threshold && !chain.reaches_depth(&l.target, lp.relaxed_depth)? {
                     continue;
