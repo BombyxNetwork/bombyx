@@ -9,7 +9,7 @@ use bombyx_chain::{Chain, guard::VoteGuard};
 use bombyx_consensus::{ConsensusParams, DevHashWork, genesis_tblock};
 use bombyx_crypto::{Address, Keypair, NetClass};
 use bombyx_net::{Config, Voter};
-use bombyx_primitives::{Amount, TaggedHasher32, tagged_hash32};
+use bombyx_primitives::{Amount, TaggedHasher32};
 use bombyx_wallet::hd::MasterSeed;
 use bombyx_wallet::rpc::{Rpc, RpcArgs, spendable};
 use bombyx_wallet::{Result, address_of};
@@ -19,7 +19,6 @@ use bombyxd::rpc::{self, Credentials, RpcConfig};
 use bombyxd::{Service, Stop};
 use serde_json::json;
 
-const DOMAIN: &[u8] = b"bombyx/reel/v1/accounts";
 const REWARDS: u64 = 100;
 const DB: &str = "chain.redb";
 const GUARD: &str = "vote.redb";
@@ -30,7 +29,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 fn seed() -> MasterSeed {
-    MasterSeed::from_entropy(&tagged_hash32(DOMAIN, b"devnet").0, "")
+    MasterSeed::dev()
 }
 
 fn addresses() -> Vec<Address> {

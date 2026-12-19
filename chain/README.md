@@ -50,6 +50,7 @@ The PoUW node, miner and inference worker are in [mining](https://github.com/Bom
 | `bombyx-gateway` | Task gateway and provider tools, binary `bombyx-gw` (`serve`, `provider work`, `provider status-serve`) |
 | `bombyx-client` | Client bridge `bombyx-client`: local OpenAI Batch compatible API |
 | `bombyx-reel` | Contract tool `reel`: create, test, deploy and call contracts |
+| `bombyx` / `bombyx-sdk` | Rust SDK: keys, payments, contract deployment and calls, receipts and events, explorer API |
 | `bombyx-contract-test` | Contract test framework (`Sandbox`, running the same executor as the node) |
 | `bombyx-contract-tests` | Tests for the example contracts |
 

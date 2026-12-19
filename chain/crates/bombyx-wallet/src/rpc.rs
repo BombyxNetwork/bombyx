@@ -85,9 +85,8 @@ impl Rpc {
         matches!(self.target, Target::Public(..))
     }
 
-    #[cfg(feature = "clap")]
-    fn public(input: &str) -> Result<Self> {
-        let invalid = "--rpc expects IP:PORT or an HTTP(S) URL without credentials or fragment";
+    pub fn public(input: &str) -> Result<Self> {
+        let invalid = "RPC URL must be HTTP(S) without credentials or fragment";
         let uri = input.parse::<ureq::http::Uri>().map_err(|_| invalid)?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || input.contains('#')
             || uri.authority().is_none_or(|a| a.as_str().contains('@') || a.host().is_empty()
@@ -831,7 +830,7 @@ impl RpcArgs {
             if self.rpc_cookie.is_some() || self.rpc_user.is_some() || self.rpc_password_file.is_some() {
                 return Err("--rpc URL cannot be combined with --rpc-cookie, --rpc-user or --rpc-password-file".into());
             }
-            return Rpc::public(input).map(Some);
+            return Rpc::public(input).map(Some).map_err(|_| "--rpc expects IP:PORT or an HTTP(S) URL without credentials or fragment".into());
         };
         rpc_from(addr, self.rpc_cookie.as_deref(), self.rpc_user.as_deref(), self.rpc_password_file.as_deref()).map(Some)
     }

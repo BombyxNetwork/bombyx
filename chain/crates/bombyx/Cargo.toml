@@ -1,0 +1,28 @@
+[package]
+name = "bombyx"
+description = "Rust SDK for Bombyx: keys, payments, contract deployment and calls, receipts and events, node RPC and the explorer API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bombyx"
+readme = "README.md"
+keywords = ["bombyx", "blockchain", "sdk", "smart-contracts", "post-quantum"]
+categories = ["api-bindings", "cryptography::cryptocurrencies"]
+
+[dependencies]
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-vm = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-wallet = { workspace = true }
+serde_json = "1"
+hex.workspace = true
+thiserror.workspace = true
+zeroize = "1"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true

@@ -4,7 +4,9 @@ description = "Bombyx node and command-line tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
 
 [features]
 default = ["dev-work"]
@@ -17,15 +19,15 @@ path = "src/main.rs"
 required-features = ["dev-work"]
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-consensus = { path = "../bombyx-consensus" }
-bombyx-chain = { path = "../bombyx-chain" }
-bombyx-net = { path = "../bombyx-net" }
-bombyx-orders = { path = "../bombyx-orders" }
-bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
-bombyx-vm = { path = "../bombyx-vm" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-chain = { workspace = true }
+bombyx-net = { workspace = true }
+bombyx-orders = { workspace = true }
+bombyx-wallet = { workspace = true, features = ["clap"] }
+bombyx-vm = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 hex.workspace = true
@@ -40,8 +42,8 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 
 [dev-dependencies]
-bombyx-chain = { path = "../bombyx-chain", features = ["testkit"] }
-bombyx-gateway = { path = "../bombyx-gateway" }
+bombyx-chain = { workspace = true, features = ["testkit"] }
+bombyx-gateway = { workspace = true }
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 

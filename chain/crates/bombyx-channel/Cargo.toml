@@ -4,15 +4,16 @@ description = "Bombyx ML-KEM-768 encrypted transport: P2P handshake and frames, 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [features]
 server = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:axum"]
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
 ml-kem = "=0.3.4"
 chacha20poly1305 = "=0.11.0"
 chacha20 = "=0.10.2"

@@ -4,7 +4,8 @@ description = "Bombyx consensus primitives: domain-separated hashes, amounts, em
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 sha2.workspace = true

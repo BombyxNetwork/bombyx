@@ -1,0 +1,15 @@
+[package]
+name = "bombyx-sdk"
+description = "Rust SDK for Bombyx, published under a second name; re-exports the bombyx crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bombyx"
+readme = "README.md"
+keywords = ["bombyx", "blockchain", "sdk", "smart-contracts", "post-quantum"]
+categories = ["api-bindings", "cryptography::cryptocurrencies"]
+
+[dependencies]
+bombyx = { workspace = true }

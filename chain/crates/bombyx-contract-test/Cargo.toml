@@ -4,14 +4,16 @@ description = "Contract test framework: Sandbox (the same deploy/call code as a 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-vm = { path = "../bombyx-vm" }
-bombyx-chain = { path = "../bombyx-chain" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-vm = { workspace = true }
+bombyx-chain = { workspace = true }
 
 [lints]
 workspace = true

@@ -4,15 +4,16 @@ description = "Bombyx wallet library: keys, node RPC client, order drafts, off-c
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-vm = { path = "../bombyx-vm" }
-bombyx-orders = { path = "../bombyx-orders" }
-bombyx-channel = { path = "../bombyx-channel" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-vm = { workspace = true }
+bombyx-orders = { workspace = true }
+bombyx-channel = { workspace = true }
 hex.workspace = true
 serde_json = "1"
 base64 = "0.22"

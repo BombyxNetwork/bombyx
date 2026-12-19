@@ -130,12 +130,8 @@ fn package_name(dir: &Path) -> Result<&str> {
 pub fn new_project(dir: &Path, chain_dir: Option<PathBuf>) -> Result<String> {
     let name = package_name(dir)?;
     let Some(chain_dir) = chain_dir else {
-        let git = concat!(
-            "git = \"https://github.com/BombyxNetwork/bombyx\", tag = \"v",
-            env!("CARGO_PKG_VERSION"),
-            "\""
-        );
-        return write_project(dir, name, git, git);
+        let version = concat!("version = \"", env!("CARGO_PKG_VERSION"), "\"");
+        return write_project(dir, name, version, version);
     };
     let path_of = |rel: &str| -> Result<String> {
         let p = chain_dir.join(rel);
@@ -254,13 +250,10 @@ mod tests {
         );
         assert!(!root.join("other").exists());
         assert!(new_project(&root.join("Bad"), None).is_err());
-        new_project(&root.join("tagged"), None).unwrap();
-        let cargo = std::fs::read_to_string(root.join("tagged/Cargo.toml")).unwrap();
-        let git = format!(
-            "{{ git = \"https://github.com/BombyxNetwork/bombyx\", tag = \"v{}\" }}",
-            env!("CARGO_PKG_VERSION")
-        );
-        assert_eq!(cargo.matches(&git).count(), 2);
+        new_project(&root.join("released"), None).unwrap();
+        let cargo = std::fs::read_to_string(root.join("released/Cargo.toml")).unwrap();
+        let version = format!("{{ version = \"{}\" }}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(cargo.matches(&version).count(), 2);
         assert!(!cargo.contains("path = \""));
         std::fs::remove_dir_all(&root).unwrap();
     }

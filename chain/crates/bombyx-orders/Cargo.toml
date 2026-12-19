@@ -4,12 +4,13 @@ description = "Bombyx native order consensus rules: OrderEscrow / BondSlice stat
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
 thiserror.workspace = true
 
 [lints]

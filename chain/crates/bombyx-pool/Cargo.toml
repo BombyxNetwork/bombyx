@@ -4,7 +4,8 @@ description = "Bombyx mining pool: job distribution, share validation and dedupl
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [features]
 default = ["dev-work"]
@@ -16,14 +17,14 @@ path = "src/main.rs"
 required-features = ["dev-work"]
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-consensus = { path = "../bombyx-consensus" }
-bombyx-pouw = { path = "../bombyx-pouw" }
-bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
-bombyx-channel = { path = "../bombyx-channel", features = ["server"] }
-bombyx-prover = { path = "../bombyx-prover", default-features = false }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-pouw = { workspace = true }
+bombyx-wallet = { workspace = true, features = ["clap"] }
+bombyx-channel = { workspace = true, features = ["server"] }
+bombyx-prover = { path = "../bombyx-prover", version = "0.1.1", default-features = false }
 primitive-types.workspace = true
 redb = "=5.0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -33,9 +34,9 @@ hex.workspace = true
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
-bombyx-chain = { path = "../bombyx-chain", features = ["testkit"] }
-bombyx-net = { path = "../bombyx-net" }
-bombyxd = { path = "../bombyxd" }
+bombyx-chain = { workspace = true, features = ["testkit"] }
+bombyx-net = { workspace = true }
+bombyxd = { workspace = true }
 
 [lints]
 workspace = true

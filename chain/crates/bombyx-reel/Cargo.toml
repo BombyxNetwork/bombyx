@@ -4,27 +4,29 @@ description = "Build, test and deploy Bombyx contracts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
 
 [[bin]]
 name = "reel"
 path = "src/main.rs"
 
 [dependencies]
-bombyxd = { path = "../bombyxd" }
-bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
+bombyxd = { workspace = true }
+bombyx-wallet = { workspace = true, features = ["clap"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-vm = { path = "../bombyx-vm" }
-bombyx-consensus = { path = "../bombyx-consensus" }
-bombyx-net = { path = "../bombyx-net" }
-bombyx-chain = { path = "../bombyx-chain" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-primitives = { path = "../bombyx-primitives" }
+bombyx-tx = { workspace = true }
+bombyx-vm = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-net = { workspace = true }
+bombyx-chain = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-primitives = { workspace = true }
 getrandom = "0.4"
 hex.workspace = true
 tokio = { version = "1.54", features = ["rt-multi-thread", "signal", "net"] }

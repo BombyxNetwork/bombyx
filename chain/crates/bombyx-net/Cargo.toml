@@ -4,26 +4,27 @@ description = "Bombyx P2P: ML-KEM encrypted transport, message codecs, mempool, 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [features]
 faults = []
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-consensus = { path = "../bombyx-consensus" }
-bombyx-chain = { path = "../bombyx-chain" }
-bombyx-vm = { path = "../bombyx-vm" }
-bombyx-channel = { path = "../bombyx-channel" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-chain = { workspace = true }
+bombyx-vm = { workspace = true }
+bombyx-channel = { workspace = true }
 tokio = { version = "1.54", features = ["net", "io-util", "rt-multi-thread", "sync", "time", "macros"] }
 thiserror.workspace = true
 
 [dev-dependencies]
-bombyx-orders = { path = "../bombyx-orders" }
-bombyx-consensus = { path = "../bombyx-consensus", features = ["dev-work"] }
-bombyx-chain = { path = "../bombyx-chain", features = ["testkit"] }
+bombyx-orders = { workspace = true }
+bombyx-consensus = { workspace = true, features = ["dev-work"] }
+bombyx-chain = { workspace = true, features = ["testkit"] }
 
 [[test]]
 name = "faults"

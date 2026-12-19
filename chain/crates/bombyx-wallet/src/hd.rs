@@ -90,7 +90,14 @@ impl MasterSeed {
     pub fn keypair(&self, net: NetClass, account: u32, index: u32) -> Keypair {
         Keypair::from_seed(&self.key_seed(net, account, index))
     }
+
+    pub fn dev() -> Self {
+        Self::from_entropy(&bombyx_primitives::tagged_hash32(DEV_DOMAIN, b"devnet").0, "")
+    }
 }
+
+pub const DEV_DOMAIN: &[u8] = b"bombyx/reel/v1/accounts";
+pub const DEV_ACCOUNTS: u32 = 10;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

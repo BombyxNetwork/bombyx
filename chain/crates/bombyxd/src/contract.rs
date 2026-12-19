@@ -3,17 +3,17 @@ use std::path::{Path, PathBuf};
 use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::{Keypair, NetClass};
 use bombyx_primitives::{Amount, Hash32, Hash48};
-use bombyx_tx::{AccountMeta, CallBody, ChainId, Deposit, Transaction};
+use bombyx_tx::{AccountMeta, CallBody, Deposit, Transaction};
 use bombyx_vm::{Account, LoaderIx, META_HEADER, Meta, encode_seeds, loader_id, min_balance, pda, program_id, program_meta_id};
-use bombyx_wallet::contract as wc;
 use bombyx_wallet::idl;
-use bombyx_wallet::rpc::{Rpc, RpcArgs, spendable, submit_tx};
+use bombyx_wallet::rpc::{Rpc, RpcArgs, submit_tx};
 use bombyx_wallet::{address_of, hex_bytes, load_key, parse_hash, parse_id, parse_user_address};
 use clap::Subcommand;
 
 use crate::Result;
 
 mod project;
+pub use bombyx_wallet::contract::{Logs, call_tx, deploy_tx, fit_fuel, loader_body, logs, simulate};
 pub use project::{Artifact, build, new_project, test_command};
 
 #[derive(Subcommand)]
@@ -22,7 +22,7 @@ pub(crate) enum ContractCmd {
     New {
         /// Project directory (must not exist); its name becomes the package name
         dir: PathBuf,
-        /// The `chain/` directory of the Bombyx source, used for path dependencies; default is the matching release tag on GitHub
+        /// The `chain/` directory of the Bombyx source, used for path dependencies; default is the matching release on crates.io
         #[arg(long)]
         chain_dir: Option<PathBuf>,
     },
@@ -406,32 +406,6 @@ pub fn idl_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(json)
 }
 
-pub fn deploy_tx(rpc: &Rpc, chain: &ChainId, payer: &Keypair, code: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64)> {
-    let coins = payer_coins(rpc, payer)?;
-    wc::build_deploy(chain, &coins, address_of(payer), code, fee_policy(fee))
-}
-
-pub fn call_tx(
-    rpc: &Rpc,
-    chain: &ChainId,
-    payer: &Keypair,
-    cosigners: &[&Keypair],
-    body: CallBody,
-    fee: Option<u64>,
-) -> Result<(Transaction, u64)> {
-    let coins = payer_coins(rpc, payer)?;
-    let mut cos = Vec::new();
-    for k in cosigners {
-        let a = address_of(k);
-        if a == address_of(payer) {
-            return Err("cosigners must differ from the payer and from each other".into());
-        }
-        let (op, o) = spendable(rpc, a)?.pop().ok_or_else(|| format!("cosigner {} has no spendable coin", a.0))?;
-        cos.push((op, o, *k));
-    }
-    wc::build_call(chain, &coins, &cos, address_of(payer), body, fee_policy(fee))
-}
-
 pub fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair], max: u64) -> Result<()> {
     let signers: Vec<_> = std::iter::once(payer).chain(cos.iter().copied()).map(address_of).collect();
     let sim = fit_fuel(rpc, body, &signers, max)?;
@@ -441,17 +415,6 @@ pub fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Key
     let e = sim.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown");
     let code = sim.get("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(0);
     Err(format!("simulation failed: {e} (exit code {code}); pass --fuel to submit anyway"))
-}
-
-pub fn loader_body(ix: &LoaderIx, deposit: u64) -> Result<CallBody> {
-    Ok(CallBody {
-        program: loader_id(),
-        accounts: vec![AccountMeta { id: program_meta_id(ix.program()), writable: true }],
-        data: ix.encode(),
-        deposit: (deposit > 0).then(|| Amount::from_atoms(deposit).map(|amount| Deposit { account: 0, amount })).transpose().map_err(|e| e.to_string())?,
-        fuel_limit: 0,
-        fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE,
-    })
 }
 
 pub fn set_idl_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, program: Hash32, idl: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64, u64)> {
@@ -466,38 +429,6 @@ fn loader_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, ix: LoaderIx, d
     checked_fuel(rpc, &mut body, key, &[], params.max_block_fuel).map_err(|e| e.replace("; pass --fuel to submit anyway", ""))?;
     body.check()?;
     call_tx(rpc, &params.chain_id, key, &[], body, fee)
-}
-
-fn payer_coins<'a>(rpc: &Rpc, payer: &'a Keypair) -> Result<Vec<wc::Coin<'a>>> {
-    Ok(spendable(rpc, address_of(payer))?.into_iter().map(|(op, o)| (op, o, payer)).collect())
-}
-
-fn fee_policy(fee: Option<u64>) -> wc::FeePolicy {
-    fee.map_or(wc::FeePolicy::default(), wc::FeePolicy::Fixed)
-}
-
-pub fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) -> Result<serde_json::Value> {
-    use serde_json::json;
-    let accounts: Vec<_> = body.accounts.iter().map(|m| json!({ "id": m.id.to_string(), "writable": m.writable })).collect();
-    let mut p = json!({
-        "program": body.program.to_string(),
-        "accounts": accounts,
-        "data_hex": hex::encode(&body.data),
-        "fuel": body.fuel_limit,
-        "signers": signers.iter().map(|a| a.0.to_string()).collect::<Vec<_>>(),
-    });
-    if let Some(d) = &body.deposit {
-        p["deposit"] = json!({ "account": d.account, "amount": d.amount.atoms().to_string() });
-    }
-    rpc.call("simulatecall", p)
-}
-
-pub fn fit_fuel(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
-    body.fuel_limit = max;
-    let sim = simulate(rpc, body, signers)?;
-    let used = sim.get("fuel_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
-    body.fuel_limit = used.saturating_mul(3).div_ceil(2).saturating_add(10_000).min(max);
-    Ok(sim)
 }
 
 pub fn account(rpc: &Rpc, id: &Hash32) -> Result<Option<Account>> {
@@ -517,30 +448,6 @@ pub fn show(rpc: &Rpc, id: &Hash32) -> Result<Option<AccountView>> {
     let Some(account_data) = account(rpc, id)? else { return Ok(None) };
     let metadata = if account_data.executable { account(rpc, &program_meta_id(id))? } else { None };
     Ok(Some(AccountView { account: account_data, metadata }))
-}
-
-pub struct Logs {
-    pub block: Hash48,
-    pub height: serde_json::Value,
-    pub called: Option<Hash32>,
-    pub receipt: bombyx_wallet::rpc::Receipt,
-}
-
-pub fn logs(rpc: &Rpc, txid: &Hash48) -> Result<Logs> {
-    let t = rpc.call("gettx", serde_json::json!([txid.to_string()]))?;
-    if t.is_null() {
-        return Err(format!("tx {txid} is not on the best chain"));
-    }
-    let block = parse_hash(t["block"].as_str().ok_or("gettx: missing block")?)?;
-    let called = match Transaction::decode(&hex::decode(t["hex"].as_str().ok_or("gettx: missing hex")?).map_err(|e| format!("gettx hex: {e}"))?) {
-        Ok(Transaction::Call { call, .. }) => Some(call.program),
-        _ => None,
-    };
-    let index = t["index"].as_u64().ok_or("gettx: missing index")?;
-    let rs = receipts(rpc, &block)?.ok_or_else(|| format!("block {block} left the best chain; retry"))?;
-    let receipt = rs.into_iter().find(|r| u64::from(r.tx) == index).ok_or_else(|| format!("tx {txid} has no contract receipt (not a contract call)"))?;
-    let height = t["height"].clone();
-    Ok(Logs { block, height, called, receipt })
 }
 
 fn print_receipt(r: &bombyx_wallet::rpc::Receipt, net: NetClass, called: Option<&Hash32>, idl: Option<&idl::Idl>) {
@@ -704,7 +611,7 @@ pub(crate) mod tests {
     struct Net {
         node: crate::testnode::TestNode,
         rpc: Rpc,
-        chain: ChainId,
+        chain: bombyx_tx::ChainId,
     }
 
     impl Net {

@@ -4,16 +4,17 @@ description = "Bombyx client bridge: a local OpenAI Batch compatible API that op
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
-bombyx-primitives = { path = "../bombyx-primitives" }
-bombyx-crypto = { path = "../bombyx-crypto" }
-bombyx-tx = { path = "../bombyx-tx" }
-bombyx-consensus = { path = "../bombyx-consensus" }
-bombyx-wallet = { path = "../bombyx-wallet", features = ["clap"] }
-bombyx-gateway = { path = "../bombyx-gateway" }
-bombyx-channel = { path = "../bombyx-channel" }
+bombyx-primitives = { workspace = true }
+bombyx-crypto = { workspace = true }
+bombyx-tx = { workspace = true }
+bombyx-consensus = { workspace = true }
+bombyx-wallet = { workspace = true, features = ["clap"] }
+bombyx-gateway = { workspace = true }
+bombyx-channel = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 redb = "=5.0.1"
@@ -25,10 +26,10 @@ getrandom = "0.4"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
-bombyxd = { path = "../bombyxd", features = ["testnode"] }
-bombyx-chain = { path = "../bombyx-chain" }
-bombyx-net = { path = "../bombyx-net" }
-bombyx-consensus = { path = "../bombyx-consensus", features = ["dev-work"] }
+bombyxd = { workspace = true, features = ["testnode"] }
+bombyx-chain = { workspace = true }
+bombyx-net = { workspace = true }
+bombyx-consensus = { workspace = true, features = ["dev-work"] }
 
 [[bin]]
 name = "bombyx-client"
