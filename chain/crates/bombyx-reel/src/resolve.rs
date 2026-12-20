@@ -2,7 +2,7 @@ use crate::config::Alias;
 use bombyx_crypto::{Address, NetClass};
 use bombyx_primitives::Hash32;
 use bombyx_tx::{AccountMeta, CallBody};
-use bombyx_wallet::{Result, idl::Idl, parse_id, parse_user_address};
+use bombyx_wallet::{Result, address_of, idl::Idl, parse_id, parse_user_address};
 use bombyxd::contract;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -36,6 +36,7 @@ pub struct Names<'a> {
     pub aliases: &'a BTreeMap<String, Alias>,
     pub signer: Address,
     pub net: NetClass,
+    pub local: (&'a str, &'a str),
 }
 
 fn pair(s: &str) -> Result<(&str, &str)> {
@@ -63,6 +64,10 @@ impl Names<'_> {
         if value == "$signer" {
             return Ok(self.signer.0);
         }
+        if value.starts_with("dev:") {
+            let (chain, rpc) = self.local;
+            return Ok(address_of(&crate::node::dev_key(value, chain, rpc)?).0);
+        }
         let name = value.strip_prefix('$').unwrap_or(value);
         if let Some(alias) = self.aliases.get(name) {
             if stack.iter().any(|v| v == name) {
@@ -72,7 +77,7 @@ impl Names<'_> {
             let program = self.program(&alias.program)?;
             let mut seeds = Vec::new();
             for seed in &alias.seeds {
-                if let Some(id) = seed.strip_prefix("id:").filter(|s| s.starts_with('$')) {
+                if let Some(id) = seed.strip_prefix("id:").filter(|s| s.starts_with('$') || s.starts_with("dev:")) {
                     seeds.push(format!("id:{}", self.resolve(id, stack)?));
                 } else {
                     seeds.push(seed.clone())
@@ -167,7 +172,12 @@ mod tests {
             aliases: &BTreeMap::new(),
             signer: Address(Hash32([2; 32])),
             net: NetClass::Dev,
+            local: ("devnet", "http://127.0.0.1:18545"),
         };
+        let dev1 = address_of(&crate::node::dev_key("dev:1", "devnet", "http://127.0.0.1:18545")?).0;
+        assert_eq!(names.account("dev:1")?, dev1);
+        let remote = Names { local: ("devnet-pouw", "https://rpc.devnet.bombyx.network"), ..names };
+        assert!(remote.account("dev:1").is_err());
         let mut call = Call {
             program: "token".into(),
             instruction: "transfer".into(),

@@ -15,7 +15,7 @@ use bombyx_wallet::{
     load_key, parse_bomx, parse_hash, parse_user_address,
     rpc::{self, Receipt, Rpc},
 };
-use bombyxd::contract;
+use bombyxd::{contract, contract_gen};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -60,6 +60,7 @@ impl<'a> Client<'a> {
             aliases: &self.s.accounts,
             net: self.net,
             signer,
+            local: (&self.s.chain, &self.s.rpc),
         }
     }
 
@@ -161,13 +162,19 @@ impl<'a> Client<'a> {
                 contract::fit_fuel(&self.rpc, body, &signers, self.params.max_block_fuel)?
             };
             if v["ok"] != true {
-                let name = v["exit_code"]
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .and_then(|n| idl.error_name(n))
-                    .unwrap_or("");
+                let code = v["exit_code"].as_i64().and_then(|n| i32::try_from(n).ok());
+                let name = code.and_then(|n| {
+                    idl.error_name(n).or_else(|| {
+                        contract_gen::BUILTIN_ERRORS.iter().find(|e| e.0 == n).map(|e| e.1)
+                    })
+                });
+                let what = match (name, code) {
+                    (Some(name), Some(n)) => format!("{name} (exit code {n})"),
+                    (None, Some(n)) => format!("exit code {n}"),
+                    _ => v["error"].as_str().unwrap_or("an error").to_string(),
+                };
                 return Err(format!(
-                    "Simulation rejected {name}: {v}. Check arguments, accounts and signers."
+                    "Simulation failed with {what}. Check arguments, accounts and signers."
                 ));
             }
             Ok(v)
@@ -198,7 +205,10 @@ impl<'a> Client<'a> {
 
     pub fn show(&self, j: &Journal, name: &str) -> Result<Value> {
         let programs = j.programs()?;
-        let id = if let Some(p) = programs.get(name) {
+        let alias = self.s.accounts.contains_key(name.strip_prefix('$').unwrap_or(name));
+        let id = if alias {
+            self.names(&programs, address_of(&self.payer()?)).account(name)?
+        } else if let Some(p) = programs.get(name) {
             *p
         } else if let Ok(p) = bombyx_wallet::parse_id(name) {
             p
