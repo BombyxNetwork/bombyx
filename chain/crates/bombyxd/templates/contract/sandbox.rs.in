@@ -1,53 +1,35 @@
-//! Runs the contract in the Sandbox, which uses the same execution code as a node: `bombyxd contract test` or `cargo test`.
-
 use bombyx_contract_test::*;
+use {{crate}}::{BumpedEvent, Counter, CounterError, ix};
 
-const COUNTER_LEN: usize = 32 + 8;
-/// Return code of `NOT_OWNER = 0`: custom error n returns 100 + n (IDL `errors`).
-const NOT_OWNER: i32 = 100;
-
-fn counter_of(program: &Hash32, owner: &Address) -> Hash32 {
-    pda_of(program, &[b"counter", owner.0.as_bytes()])
-}
-
-fn value(sb: &Sandbox, id: &Hash32) -> u64 {
-    let d = &sb.account(id).expect("counter exists").data;
-    u64::from_le_bytes(d[32..40].try_into().unwrap())
+fn setup() -> (Sandbox, Hash32, Address, Hash32) {
+    let mut sb = Sandbox::new();
+    let program = sb.deploy(&wasm!()).unwrap();
+    let alice = user(1);
+    let counter = pda_of(&program, &[b"counter", alice.0.as_bytes()]);
+    let init = ix::init(counter, alice).deposit(counter, min_balance(Counter::LEN));
+    let rep = sb.send(program, init, &[alice]);
+    assert!(rep.ok(), "{:?}", rep.failure);
+    (sb, program, alice, counter)
 }
 
 #[test]
-fn init_and_bump() {
-    let mut sb = Sandbox::new();
-    let program = sb.deploy(&wasm!()).expect("deploy");
-    let alice = user(1);
-    let counter = counter_of(&program, &alice);
-
-    // Create the account, depositing the minimum balance into it (account index 0).
-    let rep = sb.call(&call(program, vec![w(counter)], Ix::op(0).id(&alice.0).0, Some((0, min_balance(COUNTER_LEN)))), &[alice]);
-    assert!(rep.ok(), "init: {:?}", rep.failure);
-    assert_eq!(sb.account(&counter).unwrap().owner, program);
-
-    for (by, want) in [(5, 5), (7, 12)] {
-        let rep = sb.call(&call(program, vec![w(counter)], Ix::op(1).u64(by).0, None), &[alice]);
-        assert!(rep.ok(), "bump: {:?}", rep.failure);
-        assert_eq!(value(&sb, &counter), want);
-        // Event bumped: counter ID ‖ new value.
-        let mut ev = counter.as_bytes().to_vec();
-        ev.extend_from_slice(&want.to_le_bytes());
-        assert_eq!(events(&rep, "bumped"), vec![ev.as_slice()]);
+fn bump_adds_and_emits() {
+    let (mut sb, program, alice, counter) = setup();
+    for (by, value) in [(5, 5), (7, 12)] {
+        let rep = sb.send(program, ix::bump(counter, by), &[alice]);
+        assert!(rep.ok(), "{:?}", rep.failure);
+        assert_eq!(sb.state::<Counter>(counter), Some(Counter { owner: alice.into(), value }));
+        assert_eq!(rep.events::<BumpedEvent>(), [BumpedEvent { counter: counter.into(), value }]);
     }
 }
 
 #[test]
 fn only_owner_can_bump() {
-    let mut sb = Sandbox::new();
-    let program = sb.deploy(&wasm!()).expect("deploy");
-    let (alice, mallory) = (user(1), user(2));
-    let counter = counter_of(&program, &alice);
-    let rep = sb.call(&call(program, vec![w(counter)], Ix::op(0).id(&alice.0).0, Some((0, min_balance(COUNTER_LEN)))), &[alice]);
-    assert!(rep.ok(), "init: {:?}", rep.failure);
+    let (mut sb, program, _, counter) = setup();
+    let before = sb.state::<Counter>(counter);
 
-    let rep = sb.call(&call(program, vec![w(counter)], Ix::op(1).u64(1).0, None), &[mallory]);
-    assert_eq!(rep.failure, Some(Failure::Exit(NOT_OWNER)));
-    assert_eq!(value(&sb, &counter), 0, "failed calls do not change state");
+    let rep = sb.send(program, ix::bump(counter, 1), &[user(2)]);
+
+    assert_eq!(rep.failure, fail(CounterError::NotOwner));
+    assert_eq!(sb.state::<Counter>(counter), before);
 }

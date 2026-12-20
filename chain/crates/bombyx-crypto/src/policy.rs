@@ -12,6 +12,12 @@ pub const MAX_POLICY_LEN: usize = 4 + MAX_KEYS * PUBLIC_KEY_LEN;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Address(pub Hash32);
 
+impl From<Address> for [u8; 32] {
+    fn from(a: Address) -> Self {
+        a.0.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
     #[error("empty policy")]

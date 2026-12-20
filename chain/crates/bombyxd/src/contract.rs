@@ -350,10 +350,12 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
 }
 
 fn print_build(dir: &Path) -> Result<()> {
-    let (mut command, out) = project::build_command(dir)?;
-    let status = command.status().map_err(|e| format!("run cargo: {e}"))?;
-    if !status.success() {
-        return Err(project::BUILD_ERROR.into());
+    let (commands, out) = project::build_commands(dir)?;
+    for mut command in commands {
+        let status = command.status().map_err(|e| format!("run cargo: {e}"))?;
+        if !status.success() {
+            return Err(project::BUILD_ERROR.into());
+        }
     }
     project::validate_build(&out, |module, error| {
         let path = module.path.display();
@@ -514,11 +516,12 @@ fn parse_meta(s: &str) -> Result<AccountMeta> {
 }
 
 pub fn parse_deposit(s: &str) -> Result<Deposit> {
-    let (i, rest) = s.split_once(':').ok_or("deposit: expected <index>:<atoms> or <index>:min:<len>")?;
+    let (i, rest) = s.split_once(':').ok_or("deposit: expected <index>:<atoms>, <index>:<amount>bomx or <index>:min:<len>")?;
     let account = i.parse::<u8>().map_err(|e| format!("deposit index: {e}"))?;
-    let atoms = match rest.strip_prefix("min:") {
-        Some(len) => min_balance(len.parse::<usize>().map_err(|e| format!("deposit len: {e}"))?),
-        None => rest.parse::<u64>().map_err(|e| format!("deposit atoms: {e}"))?,
+    let atoms = match (rest.strip_prefix("min:"), rest.strip_suffix("bomx")) {
+        (Some(len), _) => min_balance(len.parse::<usize>().map_err(|e| format!("deposit len: {e}"))?),
+        (None, Some(bomx)) => bombyx_wallet::parse_bomx(bomx)?.atoms(),
+        (None, None) => rest.parse::<u64>().map_err(|e| format!("deposit atoms: {e}"))?,
     };
     if atoms == 0 {
         return Err("deposit must be at least 1 atom".into());
@@ -804,6 +807,13 @@ pub(crate) mod tests {
         assert!(parse_meta("zz").is_err());
         assert_eq!(parse_deposit("2:min:0").unwrap().amount.atoms(), min_balance(0));
         assert!(parse_deposit("2:0").is_err());
+        assert_eq!(parse_deposit("1:0.5bomx").unwrap(), Deposit { account: 1, amount: Amount::from_atoms(50_000_000).unwrap() });
+        assert_eq!(parse_deposit("1:2bomx").unwrap().amount.atoms(), 200_000_000);
+        assert_eq!(parse_deposit("1:0.00000001bomx").unwrap().amount.atoms(), 1);
+        assert_eq!(parse_deposit("1:440000").unwrap().amount.atoms(), 440_000);
+        for bad in ["1:0bomx", "1:0.000000001bomx", "1:bomx", "1:0.5", "1:0.5BOMX", "1:-1bomx"] {
+            assert!(parse_deposit(bad).is_err(), "{bad}");
+        }
         let p = Hash32([7; 32]);
         let id = Hash32([9; 32]);
         let a = pda_of(&p, &s(&["text:x", &format!("id:{id}")]), dev).unwrap();

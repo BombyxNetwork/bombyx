@@ -42,6 +42,12 @@ impl Hash32 {
     }
 }
 
+impl From<Hash32> for [u8; ID_LEN] {
+    fn from(h: Hash32) -> Self {
+        h.0
+    }
+}
+
 impl fmt::Debug for Hash32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Hash32({self})")

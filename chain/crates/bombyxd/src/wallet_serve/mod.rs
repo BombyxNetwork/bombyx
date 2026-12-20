@@ -443,6 +443,11 @@ impl WalletServer {
                 _ => return err(400, "fee_atoms must be a decimal string"),
             },
         };
+        match bombyx_wallet::rpc::account(&self.rpc, to.0) {
+            Ok(None) => {}
+            Ok(Some(a)) => return err(400, bombyx_wallet::rpc::payee_error(a.executable)),
+            Err(e) => return err(502, e),
+        }
         let g = match self.seed() {
             Ok(g) => g,
             Err(r) => return r,
@@ -1130,6 +1135,10 @@ mod tests {
         t.mine_to(me);
         let prog = bombyx_wallet::parse_id(d2["program_id"].as_str().unwrap()).unwrap();
         assert!(bombyx_wallet::rpc::account(&t.rpc, prog).unwrap().unwrap().executable);
+        let (st, e) = t.call("POST", "/api/send/prepare", Some(json!({"to": bombyx_crypto::Address(prog).to_text(NetClass::Dev), "amount": "1"})));
+        assert_eq!(st, 400);
+        assert!(e["error"].as_str().unwrap().contains("a program"), "{e}");
+        assert!(bombyx_wallet::rpc::check_payee(&t.rpc, me).is_ok());
 
         let dev = NetClass::Dev;
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();

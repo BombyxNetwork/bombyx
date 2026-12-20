@@ -22,30 +22,70 @@ pub fn test_command(dir: &Path, args: &[String]) -> Command {
     cmd
 }
 
-pub(super) fn build_command(dir: &Path) -> Result<(Command, PathBuf)> {
-    let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "build",
-        "--release",
-        "--target",
-        "wasm32v1-none",
-        "--target-dir",
-    ])
-    .arg(dir.join("target"))
-    .current_dir(&dir)
-    .env_remove("RUSTFLAGS");
-    Ok((cmd, dir.join("target/wasm32v1-none/release")))
-}
-
-pub fn build(dir: &Path) -> Result<Vec<Artifact>> {
-    let (mut cmd, out) = build_command(dir)?;
-    let output = cmd.output().map_err(|e| format!("run cargo: {e}"))?;
+fn contract_packages(dir: &Path) -> Result<Vec<String>> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .env_remove("RUSTFLAGS")
+        .output()
+        .map_err(|e| format!("run cargo: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "{BUILD_ERROR}\n{}",
             String::from_utf8_lossy(&output.stderr).trim_end()
         ));
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
+    let members = meta
+        .get("workspace_default_members")
+        .or_else(|| meta.get("workspace_members"))
+        .and_then(|m| m.as_array())
+        .ok_or("cargo metadata: no workspace members")?;
+    let packages = meta["packages"].as_array().ok_or("cargo metadata: no packages")?;
+    Ok(packages
+        .iter()
+        .filter(|p| members.contains(&p["id"]))
+        .filter(|p| {
+            p["targets"].as_array().is_some_and(|ts| {
+                ts.iter().any(|t| {
+                    t["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|k| k == "cdylib"))
+                })
+            })
+        })
+        .filter_map(|p| p["name"].as_str().map(str::to_string))
+        .collect())
+}
+
+pub(super) fn build_commands(dir: &Path) -> Result<(Vec<Command>, PathBuf)> {
+    let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let commands = contract_packages(&dir)?
+        .into_iter()
+        .map(|package| {
+            let mut cmd = Command::new("cargo");
+            cmd.args(["rustc", "--release", "--target", "wasm32v1-none", "--target-dir"])
+                .arg(dir.join("target"))
+                .args(["-p", &package, "--lib", "--crate-type", "cdylib"])
+                .current_dir(&dir)
+                .env_remove("RUSTFLAGS");
+            cmd
+        })
+        .collect();
+    Ok((commands, dir.join("target/wasm32v1-none/release")))
+}
+
+pub fn build(dir: &Path) -> Result<Vec<Artifact>> {
+    let (commands, out) = build_commands(dir)?;
+    for mut cmd in commands {
+        let output = cmd.output().map_err(|e| format!("run cargo: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{BUILD_ERROR}\n{}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            ));
+        }
     }
     let mut errors = Vec::new();
     validate_build(&out, |artifact, error| {
@@ -169,7 +209,8 @@ fn write_project(dir: &Path, name: &str, sdk: &str, test: &str) -> Result<String
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let vars = [("name", name), ("sdk", sdk), ("test", test)];
+    let krate = name.replace('-', "_");
+    let vars = [("name", name), ("crate", &krate), ("sdk", sdk), ("test", test)];
     for (rel, tpl) in [
         ("Cargo.toml", TPL_CARGO),
         ("src/lib.rs", TPL_LIB),

@@ -3,8 +3,30 @@
 //! Pointers are linear memory offsets (i32 on wasm32). Out-of-bounds access, permission violations and exceeded limits make the host trap, failing the whole call.
 //! Normally used through [`crate::Ctx`] and [`crate::Acc`] rather than called directly.
 
-#[link(wasm_import_module = "bombyx")]
-unsafe extern "C" {
+macro_rules! host_fns {
+    ($( $(#[$m:meta])* pub fn $name:ident($($a:ident: $t:ty),*) $(-> $r:ty)?; )*) => {
+        #[cfg(target_arch = "wasm32")]
+        #[link(wasm_import_module = "bombyx")]
+        unsafe extern "C" {
+            $( $(#[$m])* pub fn $name($($a: $t),*) $(-> $r)?; )*
+        }
+
+        $(
+            /// Outside the VM there is no host: calling this panics.
+            ///
+            /// # Safety
+            /// Never sound to call outside the VM.
+            $(#[$m])*
+            #[cfg(not(target_arch = "wasm32"))]
+            #[allow(unused_variables)]
+            pub unsafe fn $name($($a: $t),*) $(-> $r)? {
+                panic!(concat!("`", stringify!($name), "` is a host function and only runs inside the Bombyx VM"))
+            }
+        )*
+    };
+}
+
+host_fns! {
     pub fn input_len() -> i32;
     pub fn input_read(dst: *mut u8);
     pub fn program_id(dst: *mut u8);

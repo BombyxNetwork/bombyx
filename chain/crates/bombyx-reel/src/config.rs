@@ -1,4 +1,5 @@
-use bombyx_wallet::Result;
+use bombyx_primitives::Hash32;
+use bombyx_wallet::{Result, parse_id};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,8 @@ pub struct Config {
     pub networks: BTreeMap<String, Network>,
     #[serde(default)]
     pub accounts: BTreeMap<String, Alias>,
+    #[serde(default)]
+    pub programs: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +38,8 @@ pub struct Network {
     pub chain: Option<String>,
     pub key: Option<String>,
     pub explorer: Option<String>,
+    #[serde(default)]
+    pub programs: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +58,7 @@ pub struct Settings {
     pub key: String,
     pub explorer: Option<String>,
     pub accounts: BTreeMap<String, Alias>,
+    pub programs: BTreeMap<String, Hash32>,
 }
 
 pub fn name(s: &str) -> Result<()> {
@@ -95,6 +101,7 @@ fn defaults(network: &str) -> Network {
         chain: Some(chain.into()),
         key: Some(key.into()),
         explorer,
+        ..Network::default()
     }
 }
 
@@ -150,6 +157,17 @@ impl Settings {
             ));
         }
         let v = cfg.networks.remove(network).unwrap_or_default();
+        let mut programs = BTreeMap::new();
+        let scoped = format!("networks.{network}.programs");
+        for (table, list) in [("programs", cfg.programs), (scoped.as_str(), v.programs)] {
+            for (n, id) in list {
+                name(&n).map_err(|e| format!("reel.toml {table}: {e}"))?;
+                let id = parse_id(&id).map_err(|_| {
+                    format!("reel.toml {table}.{n}: expected a 64-digit program ID")
+                })?;
+                programs.insert(n, id);
+            }
+        }
         let missing = |k: &str| format!("reel.toml: missing networks.{network}.{k}");
         let rpc = rpc
             .map(str::to_owned)
@@ -183,6 +201,7 @@ impl Settings {
             key,
             explorer: v.explorer.or(base.explorer),
             accounts: cfg.accounts,
+            programs,
         })
     }
 
@@ -243,6 +262,34 @@ mod tests {
             .expect("rejected");
             assert!(e.contains(field) && !e.contains("hidden"), "{e}");
         }
+    }
+    #[test]
+    fn programs_per_network() -> Result<()> {
+        let a = "11".repeat(32);
+        let b = "22".repeat(32);
+        let text = format!(
+            "[project]\nname='x'\n[programs]\ntoken='{a}'\nnft='{a}'\n[networks.devnet.programs]\ntoken='{b}'"
+        );
+        let local = config(&text)?;
+        assert_eq!(local.programs["token"].to_string(), a);
+        let devnet = Settings::resolve(
+            Path::new("."),
+            parse(Path::new("reel.toml"), &text)?,
+            Some("devnet"),
+            None,
+            None,
+        )?;
+        assert_eq!(devnet.programs["token"].to_string(), b);
+        assert_eq!(devnet.programs["nft"].to_string(), a);
+        for (bad, field) in [
+            ("[programs]\ntoken='xyz'", "programs.token"),
+            ("[programs]\n'a b'='00'", "programs"),
+            ("[networks.local.programs]\ntoken='12'", "networks.local.programs.token"),
+        ] {
+            let e = config(&format!("[project]\nname='x'\n{bad}")).err().expect("rejected");
+            assert!(e.contains(field), "{e}");
+        }
+        Ok(())
     }
     #[test]
     fn precedence() -> Result<()> {

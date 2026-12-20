@@ -3,7 +3,7 @@ use crate::{
     client::Client,
     config::{self, Settings},
     journal::Journal,
-    resolve::{Call, Programs},
+    resolve::Call,
 };
 use bombyx_crypto::Address;
 use bombyx_primitives::tagged_hash32;
@@ -113,12 +113,15 @@ fn actions(script: Script) -> Result<Vec<(String, Action)>> {
 }
 
 fn validate(c: &Client, actions: &[(String, Action)], signer: Address) -> Result<Vec<Value>> {
-    let mut programs = Programs::new();
+    let mut programs = c.s.programs.clone();
     let mut idls = BTreeMap::new();
     let mut plan = vec![];
     for (id, action) in actions {
         match action {
             Action::Deploy(name) => {
+                if c.s.programs.contains_key(id) {
+                    return Err(crate::client::conflict(id));
+                }
                 let file = c.s.wasm(name);
                 let idl = contract::load_idl(&file).map_err(|e| format!("{id}.deploy: {e}"))?;
                 idls.insert(id.clone(), idl);
@@ -129,6 +132,14 @@ fn validate(c: &Client, actions: &[(String, Action)], signer: Address) -> Result
                 plan.push(json!({"id":id,"deploy":name,"register_idl":true}));
             }
             Action::Call(call) => {
+                if !idls.contains_key(&call.program)
+                    && let Some(p) = c.s.programs.get(&call.program)
+                {
+                    let idl = c.registered_idl(*p)?.ok_or_else(|| {
+                        format!("{id}: program {} has no registered IDL", call.program)
+                    })?;
+                    idls.insert(call.program.clone(), idl);
+                }
                 let idl = idls.get(&call.program).ok_or("Missing deployment IDL")?;
                 c.names(&programs, signer)
                     .body(call, idl, c.params.max_block_fuel)

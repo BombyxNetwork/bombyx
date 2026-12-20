@@ -385,7 +385,9 @@ fn node_send(rpc: &Rpc, key: &Path, to: &str, amount: &str, fee: Option<u64>, ch
     let from_addr = address_of(&from);
     let coins: Vec<_> = spendable(rpc, from_addr)?.into_iter().map(|(op, o)| (op, o, &from)).collect();
     let fee = fee.map(Amount::from_atoms).transpose().map_err(|e| e.to_string())?;
-    let (tx, fee) = build_payment(chain, &coins, parse_user_address(to, net)?, parse_bomx(amount)?, fee, from_addr)?;
+    let to = parse_user_address(to, net)?;
+    bombyx_wallet::rpc::check_payee(rpc, to)?;
+    let (tx, fee) = build_payment(chain, &coins, to, parse_bomx(amount)?, fee, from_addr)?;
     println!("txid {}\nfee {fee} size {}", submit_tx(rpc, &tx)?, tx.encode().len());
     Ok(())
 }
@@ -432,6 +434,9 @@ pub fn run(cli: Cli, eng: &dyn Engine) -> Result<()> {
             let from = load_key(&key)?;
             let from_addr = address_of(&from);
             let to = parse_user_address(&to, net)?;
+            if let Some(a) = c.account(&to.0).map_err(|e| e.to_string())? {
+                return Err(bombyx_wallet::rpc::payee_error(a.executable));
+            }
             let amount = parse_bomx(&amount)?;
             let fee = Amount::from_atoms(fee).map_err(|e| e.to_string())?;
             let need = amount.checked_add(fee).map_err(|e| e.to_string())?;

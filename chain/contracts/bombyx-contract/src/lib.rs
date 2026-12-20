@@ -28,6 +28,9 @@
 //! ```
 //!
 //! - Every `pub fn` in the `#[program]` module is an instruction; other functions are private.
+//! - Outside wasm, `#[program]` also generates the module `ix` with one [`client::Instruction`] builder per instruction,
+//!   for tests and clients: `ix::bump(counter, 5)` takes the accounts in order, then the arguments. Declare the
+//!   `#[derive(Accounts)]` structs inside the module to get one parameter per account; otherwise the builder takes `[Id; N]`.
 //! - The lower-level [`instructions!`] macro and [`entrypoint!`] produce the same instruction encoding and IDL.
 //! - Host functions fail the whole call (trap) on permission violations, out-of-bounds access or insufficient
 //!   balance. Program logic errors return a nonzero code via [`Error`], which also fails the call and discards all changes.
@@ -38,8 +41,13 @@
 
 #![no_std]
 
+#[cfg(not(target_arch = "wasm32"))]
+extern crate alloc;
+
 #[cfg(feature = "alloc")]
 pub mod bump;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod client;
 pub mod idl;
 pub mod sys;
 mod typed;
@@ -52,8 +60,8 @@ pub use typed::*;
 /// Everything a contract usually needs.
 pub mod prelude {
     pub use crate::{
-        Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, Result, State, Uninit, emit, error_code, event, program,
-        require, state,
+        Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, Result, State, Uninit, Writer, emit, error_code, event,
+        program, require, state,
     };
 }
 
@@ -1065,6 +1073,7 @@ mod tests {
     }
 
     mod state_demo {
+        #![allow(dead_code)]
         use crate::prelude::*;
 
         #[crate::program]
@@ -1102,6 +1111,87 @@ mod tests {
             #[account(mut, signed_by = owner)]
             pub vault: Account<Vault>,
         }
+    }
+
+    mod ix_demo {
+        #![allow(dead_code)]
+        use crate::prelude::*;
+
+        #[crate::program]
+        pub mod pay {
+            use super::*;
+
+            pub fn send(_: &Ctx, _: &mut Send, to: Id, amount: u64, memo: Bytes<8>) -> Result {
+                let _ = (to, amount, memo);
+                Ok(())
+            }
+
+            #[derive(Accounts)]
+            pub struct Send {
+                #[account(mut)]
+                pub from: Acc,
+                pub owner: Acc,
+            }
+        }
+    }
+
+    #[test]
+    fn ix_builders_encode_accounts_and_args() {
+        use client::Instruction;
+        let ix = ix_demo::ix::send([1; 32], [2; 32], [3; 32], 500, Bytes::new(b"hi").unwrap());
+        let mut data = [0u8].to_vec();
+        data.extend_from_slice(&[3; 32]);
+        data.extend_from_slice(&500u64.to_le_bytes());
+        data.extend_from_slice(&[2, b'h', b'i']);
+        assert_eq!(ix, Instruction { data, accounts: [([1; 32], true), ([2; 32], false)].to_vec(), deposit: None });
+
+        let ix = program_demo::demo::ix::init([[4; 32], [5; 32]], Bytes::new(b"x").unwrap(), [6; 32], true);
+        let mut data = [7u8, 1, b'x'].to_vec();
+        data.extend_from_slice(&[6; 32]);
+        data.push(1);
+        assert_eq!(ix.data, data);
+        assert_eq!(ix.accounts, [([4; 32], true), ([5; 32], false)]);
+        assert_eq!(ix.deposit([4; 32], 10).deposit, Some((0, 10)));
+
+        let ix = program_demo::demo::ix::tick(0x0102, [9; 4]);
+        assert_eq!((ix.data, ix.accounts), ([1, 2, 1, 9, 9, 9, 9].to_vec(), [].to_vec()));
+    }
+
+    #[test]
+    #[should_panic(expected = "writable account")]
+    fn ix_deposit_needs_a_writable_account() {
+        let _ = ix_demo::ix::send([1; 32], [2; 32], [3; 32], 1, Bytes::default()).deposit([2; 32], 1);
+    }
+
+    #[test]
+    fn state_and_event_decode() {
+        use program_demo::demo::MovedEvent;
+        use state_demo::Vault;
+        let mut data = [b'V'].to_vec();
+        data.extend_from_slice(&[7; 32]);
+        data.extend_from_slice(&9u64.to_le_bytes());
+        let vault = Vault { owner: [7; 32], count: 9 };
+        assert_eq!(Vault::decode(&data), Ok(vault));
+        assert_eq!(Vault::decode(&[data.as_slice(), &[0]].concat()), Ok(vault), "trailing bytes");
+        assert_eq!(Vault::decode(&data[..40]), Err(Error::WRONG_ACCOUNT));
+        data[0] = b'W';
+        assert_eq!(Vault::decode(&data), Err(Error::WRONG_ACCOUNT));
+
+        let s = program_demo::Sample { owner: [1; 32], amount: 2, flag: true, note: Bytes::new(b"n").unwrap(), small: 3 };
+        let mut data = [[b'S'].as_slice(), bytes_of(&s)].concat();
+        assert_eq!(program_demo::Sample::decode(&data), Ok(s));
+        assert_eq!(program_demo::Sample::decode(&[data.as_slice(), &[0]].concat()), Err(Error::WRONG_ACCOUNT));
+        data[41] = 2;
+        assert_eq!(program_demo::Sample::decode(&data), Err(Error::WRONG_ACCOUNT));
+
+        let ev = MovedEvent { from: [5; 32], amount: 6, ok: true, tag: [1, 2] };
+        let log = [b"EVTmoved\0\0\0".as_slice(), bytes_of(&ev)].concat();
+        assert_eq!(MovedEvent::decode(&log), Some(ev));
+        assert_eq!(MovedEvent::decode(&log[..log.len() - 1]), None);
+        assert_eq!(MovedEvent::decode(&[b"EVTother\0\0\0".as_slice(), bytes_of(&ev)].concat()), None);
+        let mut bad = log.clone();
+        bad[11 + 32 + 8] = 2;
+        assert_eq!(MovedEvent::decode(&bad), None);
     }
 
     #[test]

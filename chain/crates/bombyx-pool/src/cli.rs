@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use bombyx_consensus::WorkVerifier;
@@ -10,6 +11,8 @@ use bombyx_wallet::rpc::RpcArgs;
 use bombyx_wallet::{Result, address_of, load_key, parse_bomx, parse_user_address, parse_user_address_any};
 use std::sync::Arc;
 use clap::{Parser, Subcommand};
+
+use bombyx_channel::server::{bind_and_serve, serve_until_signal};
 
 use crate::api::{App, Limits, public_router, router};
 use crate::payout::{PayoutConfig, Step, step};
@@ -122,9 +125,9 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
     eprintln!("[pool] network {} address {} maturity {}", pool.network, pool.cfg.address.to_text(pool.net), pool.maturity);
     let app = App::with_limits(pool, limits);
     let a2 = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(settle_secs.max(1)));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_secs(settle_secs.max(1))) {
             match a2.pool.settle() {
                 Ok(done) => {
                     for b in done {
@@ -147,16 +150,20 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
         }
     });
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    rt.block_on(async move {
-        let main = bombyx_channel::server::bind_and_serve("pool", listen, router(app.clone()), identity);
+    let served = rt.block_on(serve_until_signal("pool", async move {
+        let main = bind_and_serve("pool", listen, router(app.clone()), identity);
         match public_listen {
             None => main.await,
             Some(p) => {
-                let public = bombyx_channel::server::bind_and_serve("pool-public", p, public_router(app), None);
+                let public = bind_and_serve("pool-public", p, public_router(app), None);
                 tokio::try_join!(main, public).map(|_| ())
             }
         }
-    })
+    }));
+    drop(rt);
+    drop(stop);
+    worker.join().map_err(|_| "pool worker panicked".to_string())?;
+    served
 }
 
 pub struct Backends {

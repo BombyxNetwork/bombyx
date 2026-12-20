@@ -24,7 +24,7 @@ bombyx-consensus = { workspace = true }
 bombyx-pouw = { workspace = true }
 bombyx-wallet = { workspace = true, features = ["clap"] }
 bombyx-channel = { workspace = true, features = ["server"] }
-bombyx-prover = { path = "../bombyx-prover", version = "0.3.1", default-features = false }
+bombyx-prover = { path = "../bombyx-prover", version = "0.3.2", default-features = false }
 primitive-types.workspace = true
 redb = "=5.0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

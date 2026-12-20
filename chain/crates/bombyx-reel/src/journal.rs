@@ -306,7 +306,8 @@ impl Journal {
                             self.save()?;
                             return Err(crate::client::execution_error(&logs.receipt, idl));
                         }
-                        checked = Some((json!(logs.block.to_string()), receipt(&logs, idl, c.net)));
+                        let cpi = c.cpi_idls(self, &logs);
+                        checked = Some((json!(logs.block.to_string()), receipt(&logs, idl, &cpi, c.net)));
                     }
                     let status = if finalized {
                         Status::Final

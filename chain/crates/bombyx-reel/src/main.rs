@@ -102,6 +102,8 @@ enum Cmd {
     },
     #[command(about = "Start a private loopback chain with ten public test keys")]
     Node {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
         #[arg(long, default_value_t = 18545)]
         port: u16,
         #[arg(long)]
@@ -180,8 +182,8 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
     if let Cmd::Init { dir, sdk_path } = cmd {
         return init(&dir, sdk_path).map(Some);
     }
-    if let Cmd::Node { port, data } = cmd {
-        node::run(port, data.as_deref(), cli.json)?;
+    if let Cmd::Node { host, port, data } = cmd {
+        node::run(host, port, data.as_deref(), cli.json)?;
         return Ok(None);
     }
     if matches!(cmd, Cmd::Accounts) && !cwd.ancestors().any(|p| p.join("reel.toml").is_file()) {

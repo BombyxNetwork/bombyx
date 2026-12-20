@@ -223,3 +223,33 @@ pub async fn bind_and_serve(name: &str, listen: std::net::SocketAddr, router: Ro
         }
     }
 }
+
+pub async fn shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "SIGINT",
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                s = ctrl_c => s,
+            };
+        }
+    }
+    ctrl_c.await
+}
+
+pub async fn serve_until_signal(name: &str, servers: impl std::future::Future<Output = Result<(), String>>) -> Result<(), String> {
+    tokio::select! {
+        r = servers => r,
+        s = shutdown_signal() => {
+            eprintln!("[{name}] {s}: shutting down");
+            Ok(())
+        }
+    }
+}

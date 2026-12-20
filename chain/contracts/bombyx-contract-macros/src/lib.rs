@@ -101,17 +101,25 @@ impl Parse for StateArgs {
     }
 }
 
+fn field_checks(fields: &[(Ident, Type)]) -> Vec<Tokens> {
+    let k = krate();
+    let mut off = quote!(0);
+    let mut checks = Vec::new();
+    for (_, ty) in fields {
+        checks.push(quote!(<#ty as #k::Field>::check(p.add(#off))?;));
+        off = quote!(#off + ::core::mem::size_of::<#ty>());
+    }
+    checks
+}
+
 fn expand_state(args: StateArgs, item: ItemStruct) -> Result<Tokens> {
     no_generics(&item)?;
     let k = krate();
     let name = &item.ident;
     let fields = named_fields(&item)?;
-    let mut checks = Vec::new();
+    let checks = field_checks(&fields);
     let mut specs = Vec::new();
-    let mut off = quote!(0);
     for (f, ty) in &fields {
-        checks.push(quote!(<#ty as #k::Field>::check(p.add(#off))?;));
-        off = quote!(#off + ::core::mem::size_of::<#ty>());
         let n = f.to_string();
         let t = idl_ty(ty);
         specs.push(quote!(#k::idl::Field { name: #n, ty: #t }));
@@ -125,6 +133,7 @@ fn expand_state(args: StateArgs, item: ItemStruct) -> Result<Tokens> {
     Ok(quote! {
         #[repr(C, packed)]
         #[derive(Clone, Copy)]
+        #[cfg_attr(not(target_arch = "wasm32"), derive(Debug, PartialEq, Eq))]
         #item
 
         // SAFETY: a packed struct of `Field`s; `check` checks each of them.
@@ -191,7 +200,9 @@ fn expand_event(args: EventArgs, item: ItemStruct) -> Result<Tokens> {
     let k = krate();
     let name = &item.ident;
     let topic = event_name(&item, &args);
-    let checks = named_fields(&item)?.into_iter().map(|(_, ty)| {
+    let fields = named_fields(&item)?;
+    let field_checks = field_checks(&fields);
+    let checks = fields.into_iter().map(|(_, ty)| {
         quote! {
             const _: () = ::core::assert!(
                 !::core::matches!(<#ty as #k::Field>::TY, #k::idl::Ty::Bytes(_)),
@@ -202,12 +213,20 @@ fn expand_event(args: EventArgs, item: ItemStruct) -> Result<Tokens> {
     Ok(quote! {
         #[repr(C, packed)]
         #[derive(Clone, Copy)]
+        #[cfg_attr(not(target_arch = "wasm32"), derive(Debug, PartialEq, Eq))]
         #item
 
         #( #checks )*
 
         impl #k::Event for #name {
             const TOPIC: [u8; #k::idl::TOPIC_LEN] = #k::idl::topic(#topic);
+
+            #[allow(unused_variables)]
+            unsafe fn check(p: *const u8) -> #k::Result {
+                // SAFETY: each offset is within size_of::<Self>(), guaranteed by the caller.
+                unsafe { #( #field_checks )* }
+                ::core::result::Result::Ok(())
+            }
         }
     })
 }
@@ -436,6 +455,52 @@ fn instruction(f: &mut ItemFn, index: usize) -> Result<Ix> {
     Ok(Ix { tag, name: f.sig.ident.clone(), accounts, args })
 }
 
+fn derives(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().filter(|a| a.path().is_ident("derive")).any(|a| {
+        a.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+            .is_ok_and(|ps| ps.iter().any(|p| p.segments.last().is_some_and(|s| s.ident == name)))
+    })
+}
+
+fn builder(ix: &Ix, accounts_of: &std::collections::HashMap<String, Vec<Ident>>) -> Tokens {
+    let k = krate();
+    let Ix { tag, name, accounts, args } = ix;
+    let (params, ids, specs) = match accounts {
+        Some(t) => {
+            let key = match t {
+                Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                _ => None,
+            };
+            let specs = quote!(<#t as #k::Accounts>::SPECS);
+            match key.and_then(|key| accounts_of.get(&key)) {
+                Some(ps) => {
+                    (
+                        quote!(#( #ps: impl ::core::convert::Into<#k::Id>, )*),
+                        quote!(&[ #( ::core::convert::Into::<#k::Id>::into(#ps) ),* ]),
+                        specs,
+                    )
+                }
+                None => {
+                    let p = if args.iter().any(|(a, _)| a == "accounts") { format_ident!("accounts_") } else { format_ident!("accounts") };
+                    (quote!(#p: [#k::Id; #specs.len()],), quote!(&#p), specs)
+                }
+            }
+        }
+        None => (quote!(), quote!(&[]), quote!(&[])),
+    };
+    let arg_params = args.iter().map(|(a, t)| if is_id(t) { quote!(#a: impl ::core::convert::Into<#k::Id>) } else { quote!(#a: #t) });
+    let converts = args.iter().filter(|(_, t)| is_id(t)).map(|(a, _)| quote!(let #a: #k::Id = ::core::convert::Into::into(#a);));
+    let encoded = args.iter().map(|(a, t)| quote!(<#t as #k::Field>::encoded(&#a)));
+    let doc = format!("Builds the `{name}` instruction: its account IDs in order, then its arguments.");
+    quote! {
+        #[doc = #doc]
+        pub fn #name(#params #( #arg_params ),*) -> #k::client::Instruction {
+            #( #converts )*
+            #k::client::Instruction::new(#tag, #specs, #ids, &[ #( #encoded ),* ])
+        }
+    }
+}
+
 fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     let k = krate();
     let Some((_, items)) = &mut item.content else {
@@ -445,8 +510,12 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     let mut events = Vec::new();
     let mut errors = Vec::new();
     let mut states = Vec::new();
+    let mut accounts_of = std::collections::HashMap::new();
     for it in items.iter_mut() {
         match it {
+            Item::Struct(s) if derives(&s.attrs, "Accounts") => {
+                accounts_of.insert(s.ident.to_string(), named_fields(s)?.into_iter().map(|(f, _)| f).collect::<Vec<_>>());
+            }
             Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => {
                 let n = ixs.len();
                 ixs.push(instruction(f, n)?);
@@ -544,6 +613,7 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
         }
     });
 
+    let builders: Vec<_> = ixs.iter().map(|ix| builder(ix, &accounts_of)).collect();
     let generated: Tokens = quote! {
         #[doc(hidden)]
         #[allow(unused_mut)]
@@ -578,7 +648,21 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(link_section = "bombyx.idl")]
         static __BOMBYX_IDL_SECTION: [u8; __BOMBYX_IDL_LEN] = __BOMBYX_IDL_BYTES;
+
+        /// Instruction builders for tests and clients (not compiled into the contract).
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(clippy::too_many_arguments, unused_imports)]
+        pub mod ix {
+            use super::*;
+            #( #builders )*
+        }
     };
     items.push(Item::Verbatim(generated));
-    Ok(quote!(#item))
+    let (vis, module) = (&item.vis, &item.ident);
+    Ok(quote! {
+        #item
+
+        #[allow(unused_imports)]
+        #vis use self::#module::*;
+    })
 }

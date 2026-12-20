@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The on-chain output is a cdylib (wasm32v1-none). `cargo test` on the host also builds it, linked with std.
+# The contract is the cdylib, built by `reel build` (wasm32v1-none). Tests on the host use the rlib.
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bombyx-contract = { {{sdk}} }

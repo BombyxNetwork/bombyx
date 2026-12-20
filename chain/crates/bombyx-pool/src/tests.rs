@@ -837,3 +837,52 @@ fn rejected_new_payout_keeps_balances_owed() {
     assert_eq!(t.pool.store.owed().unwrap(), credits);
     assert!(matches!(step(&t.pool, &pool_key(), &pc(1, 50), 6).unwrap(), Step::Created { status: PayoutStatus::Broadcast, .. }));
 }
+
+fn bomx(x: u64) -> Amount {
+    Amount::from_atoms(x * bombyx_primitives::ATOMS_PER_BOMX).unwrap()
+}
+
+fn coins(n: usize, each: Amount, owner: Address) -> Vec<(bombyx_tx::OutPoint, bombyx_tx::TxOut)> {
+    (0..n)
+        .map(|i| {
+            let mut id = [0u8; 48];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            (bombyx_tx::OutPoint { txid: Hash48(id), index: 0 }, bombyx_tx::TxOut::pay(each, owner))
+        })
+        .collect()
+}
+
+#[test]
+fn oversized_payout_is_paid_in_batches_under_the_size_limit() {
+    let key = pool_key();
+    let owner = address_of(&key);
+    let chain = bombyx_tx::ChainId::from_network("bombyx-devnet");
+    let due = vec![(miner(1), bomx(3_000)), (miner(2), bomx(5))];
+    let crate::payout::Batch { tx, fee, pays } = crate::payout::build_batch(&chain, &key, owner, coins(400, bomx(10), owner), &due, bomx(1)).unwrap().unwrap();
+    let size = tx.encode().len();
+    assert!(size <= bombyx_tx::tx::MAX_TX_BYTES, "{size}");
+    let Transaction::Transfer { inputs, outputs } = &tx else { panic!() };
+    assert!(inputs.len() < 400);
+    assert_eq!(pays.len(), 1);
+    let (a, x) = pays[0];
+    assert!(a == miner(1) && x < bomx(3_000) && x > bomx(1_000), "{x}");
+    assert_eq!(outputs[0], bombyx_tx::TxOut::pay(x, a));
+    let spent = bomx(10).atoms() * inputs.len() as u64;
+    let change = outputs.get(1).map_or(0, |o| o.value.atoms());
+    assert_eq!(spent, x.atoms() + fee.atoms() + change);
+    assert!(Transaction::decode(&tx.encode()).is_ok());
+}
+
+#[test]
+fn small_payout_pays_everyone_in_full() {
+    let key = pool_key();
+    let owner = address_of(&key);
+    let chain = bombyx_tx::ChainId::from_network("bombyx-devnet");
+    let due = vec![(miner(1), bomx(50)), (miner(2), bomx(30))];
+    let crate::payout::Batch { tx, pays, .. } = crate::payout::build_batch(&chain, &key, owner, coins(3, bomx(100), owner), &due, bomx(1)).unwrap().unwrap();
+    assert_eq!(pays, due);
+    let Transaction::Transfer { inputs, .. } = &tx else { panic!() };
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(crate::payout::build_batch(&chain, &key, owner, coins(1, bomx(1), owner), &due, bomx(1)).unwrap(), None);
+    assert_eq!(crate::payout::build_batch(&chain, &key, owner, Vec::new(), &due, bomx(1)).unwrap(), None);
+}

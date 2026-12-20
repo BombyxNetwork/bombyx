@@ -362,10 +362,10 @@ const fn earlier_state(idl: &Idl, i: usize, j: usize, name: &str) -> Option<Stat
         let end = if a == i { j } else { g.len() };
         let mut b = 0;
         while b < end {
-            if let Some(st) = g[b] {
-                if eq(st.name, name) {
-                    return Some(st);
-                }
+            if let Some(st) = g[b]
+                && eq(st.name, name)
+            {
+                return Some(st);
             }
             b += 1;
         }
@@ -512,23 +512,23 @@ const fn write(idl: &Idl, out: &mut [u8]) -> usize {
     while i < idl.states.len() {
         let mut j = 0;
         while j < idl.states[i].len() {
-            if let Some(st) = idl.states[i][j] {
-                if earlier_state(idl, i, j, st.name).is_none() {
-                    w.sep(n);
-                    w.s("{\"name\":");
-                    w.q(st.name);
-                    w.s(",\"tag\":");
-                    match st.tag {
-                        Some(t) => w.num(t as u64),
-                        None => w.s("null"),
-                    }
-                    w.s(",\"trailing\":");
-                    w.boolean(st.trailing);
-                    w.s(",\"fields\":");
-                    w.fields(st.fields);
-                    w.b(b"}");
-                    n += 1;
+            if let Some(st) = idl.states[i][j]
+                && earlier_state(idl, i, j, st.name).is_none()
+            {
+                w.sep(n);
+                w.s("{\"name\":");
+                w.q(st.name);
+                w.s(",\"tag\":");
+                match st.tag {
+                    Some(t) => w.num(t as u64),
+                    None => w.s("null"),
                 }
+                w.s(",\"trailing\":");
+                w.boolean(st.trailing);
+                w.s(",\"fields\":");
+                w.fields(st.fields);
+                w.b(b"}");
+                n += 1;
             }
             j += 1;
         }

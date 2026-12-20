@@ -36,6 +36,10 @@ pub unsafe trait Field: Copy {
     unsafe fn check(_p: *const u8) -> Result {
         Ok(())
     }
+    /// The instruction-argument encoding of the value, the inverse of [`Field::decode`].
+    fn encoded(&self) -> &[u8] {
+        bytes_of(self)
+    }
 }
 
 macro_rules! int_field {
@@ -137,6 +141,15 @@ unsafe impl<const N: usize> Field for Bytes<N> {
         require!(usize::from(unsafe { p.read() }) <= N, Error::WRONG_ACCOUNT);
         Ok(())
     }
+    fn encoded(&self) -> &[u8] {
+        &bytes_of(self)[..1 + usize::from(self.len)]
+    }
+}
+
+impl<const N: usize> core::fmt::Debug for Bytes<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
 }
 
 /// Writes `len:u8 ‖ src ‖ zeros` to `dst` (1 + `n` bytes), with `src.len()` ≤ `n` ≤ 255.
@@ -178,6 +191,21 @@ pub unsafe trait State: Copy {
     /// # Safety
     /// `p` points to `size_of::<Self>()` readable bytes.
     unsafe fn check(p: *const u8) -> Result;
+
+    /// Decodes account data. Fails with [`Error::WRONG_ACCOUNT`] if the length, type byte or a field does not match.
+    fn decode(data: &[u8]) -> Result<Self> {
+        let n = data.len();
+        require!(n == Self::LEN || (Self::TRAILING && n > Self::LEN), Error::WRONG_ACCOUNT);
+        if let Some(t) = Self::TAG {
+            require!(data[0] == t, Error::WRONG_ACCOUNT);
+        }
+        let body = &data[Self::LEN - core::mem::size_of::<Self>()..Self::LEN];
+        // SAFETY: `body` holds size_of::<Self>() bytes, and `check` accepts them as a valid `Self`.
+        unsafe {
+            Self::check(body.as_ptr())?;
+            Ok(body.as_ptr().cast::<Self>().read_unaligned())
+        }
+    }
 
     /// Reads the data of `acc` into `dst`. Fails with [`Error::WRONG_ACCOUNT`] if the length or type byte does not match.
     ///
@@ -417,6 +445,26 @@ pub trait Event: Copy {
     const TOPIC: [u8; crate::idl::TOPIC_LEN];
     fn emit(&self, ctx: &Ctx) -> Result {
         ctx.emit(&Self::TOPIC, &[bytes_of(self)])
+    }
+
+    #[doc(hidden)]
+    /// # Safety
+    /// `p` points to `size_of::<Self>()` readable bytes.
+    unsafe fn check(_p: *const u8) -> Result {
+        Ok(())
+    }
+
+    /// Decodes a log entry `EVT ‖ topic ‖ data` as this event; `None` if the prefix, topic, length or a field does not match.
+    fn decode(log: &[u8]) -> Option<Self> {
+        let data = log.strip_prefix(crate::EVENT_PREFIX.as_slice())?.strip_prefix(Self::TOPIC.as_slice())?;
+        if data.len() != core::mem::size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: `data` holds size_of::<Self>() bytes, and `check` accepts them as a valid `Self`.
+        unsafe {
+            Self::check(data.as_ptr()).ok()?;
+            Some(data.as_ptr().cast::<Self>().read_unaligned())
+        }
     }
 }
 

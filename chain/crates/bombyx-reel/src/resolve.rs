@@ -39,6 +39,13 @@ pub struct Names<'a> {
     pub local: (&'a str, &'a str),
 }
 
+pub fn wallet_address(value: &str, net: NetClass, local: (&str, &str)) -> Result<Address> {
+    if value.starts_with("dev:") {
+        return Ok(address_of(&crate::node::dev_key(value, local.0, local.1)?));
+    }
+    parse_user_address(value, net).map_err(|e| format!("{value:?} is not a wallet address ({e}). Use an address or dev:0 to dev:9."))
+}
+
 fn pair(s: &str) -> Result<(&str, &str)> {
     s.split_once('=')
         .ok_or_else(|| format!("Expected name=value, got {s:?}"))
@@ -52,7 +59,7 @@ impl Names<'_> {
             .copied()
             .or_else(|| parse_id(name).ok())
             .ok_or_else(|| {
-                format!("Unknown program {name:?}. Deploy it first or use a 64-digit program ID.")
+                format!("Unknown program {name:?}. Deploy it, add it to [programs] in reel.toml or use a 64-digit program ID.")
             })
     }
 
@@ -137,7 +144,7 @@ impl Names<'_> {
             .map(|s| {
                 let (name, amount) = s
                     .split_once(':')
-                    .ok_or("Use --deposit name:atoms or name:min:bytes")?;
+                    .ok_or("Use --deposit name:atoms, name:<amount>bomx or name:min:bytes")?;
                 let i = ix
                     .accounts
                     .iter()
@@ -178,6 +185,11 @@ mod tests {
         assert_eq!(names.account("dev:1")?, dev1);
         let remote = Names { local: ("devnet-pouw", "https://rpc.devnet.bombyx.network"), ..names };
         assert!(remote.account("dev:1").is_err());
+        assert_eq!(wallet_address("dev:1", NetClass::Dev, names.local)?, Address(dev1));
+        assert!(wallet_address("dev:1", NetClass::Dev, remote.local).is_err());
+        let a = Address(Hash32([5; 32]));
+        assert_eq!(wallet_address(&a.to_text(NetClass::Dev), NetClass::Dev, names.local)?, a);
+        assert!(wallet_address("token", NetClass::Dev, names.local).is_err());
         let mut call = Call {
             program: "token".into(),
             instruction: "transfer".into(),

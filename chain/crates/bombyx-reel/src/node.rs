@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -330,11 +330,14 @@ fn mine(svc: &Service, stop: &Stop) -> Result<()> {
     Ok(())
 }
 
-pub fn run(port: u16, data: Option<&Path>, json: bool) -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .map_err(|e| format!("cannot bind RPC 127.0.0.1:{port}: {e}. Choose another --port"))?;
+pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<()> {
+    let listener = TcpListener::bind((host, port))
+        .map_err(|e| format!("cannot bind RPC {}: {e}. Choose another --port", SocketAddr::from((host, port))))?;
     listener.set_nonblocking(true).map_err(err)?;
-    let addr = listener.local_addr().map_err(err)?;
+    let mut addr = listener.local_addr().map_err(err)?;
+    if host.is_unspecified() {
+        addr.set_ip(Ipv4Addr::LOCALHOST.into());
+    }
     let cache = cache_dir()?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -374,8 +377,13 @@ pub fn run(port: u16, data: Option<&Path>, json: bool) -> Result<()> {
     svc = Arc::new(Service::new(Arc::new(n)));
     let cookie = rpc_path(addr)?;
     let marker = cookie.with_extension("instance");
+    let allow = if host.is_loopback() {
+        vec![]
+    } else {
+        vec!["0.0.0.0/0".parse()?, "::/0".parse()?]
+    };
     let cfg = Arc::new(RpcConfig {
-        allow: vec![],
+        allow,
         creds: Credentials::cookie(&cookie)?,
         limits: Default::default(),
     });

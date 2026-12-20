@@ -487,6 +487,7 @@ pub fn run(cmd: WalletCmd, p: &ConsensusParams) -> Result<()> {
             let amount = parse_bomx(&amount)?;
             let fee = fee.map(Amount::from_atoms).transpose().map_err(|e| e.to_string())?;
             let rpc = rpc.require()?;
+            bombyx_wallet::rpc::check_payee(&rpc, to)?;
             let s = scan(&rpc, &seed, ks.net, ks.next_index, gap)?;
             let change_index = s.next_index;
             let change = slot(&seed, ks.net, change_index).address;

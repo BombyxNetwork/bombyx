@@ -12,18 +12,25 @@ use bombyx_vm::{Meta, program_meta_id};
 use bombyx_wallet::{
     Result, address_of,
     idl::Idl,
-    load_key, parse_bomx, parse_hash, parse_user_address,
+    load_key, parse_bomx, parse_hash,
     rpc::{self, Receipt, Rpc},
 };
 use bombyxd::{contract, contract_gen};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub struct Client<'a> {
     pub s: &'a Settings,
     pub params: ConsensusParams,
     pub net: NetClass,
     pub rpc: Rpc,
+}
+
+pub fn conflict(name: &str) -> String {
+    format!("reel.toml programs.{name}: this project also deploys a program named {name}. Rename one of them.")
 }
 
 impl<'a> Client<'a> {
@@ -50,8 +57,22 @@ impl<'a> Client<'a> {
         }
     }
 
+    fn wallet(&self, value: &str) -> Result<Address> {
+        crate::resolve::wallet_address(value, self.net, (&self.s.chain, &self.s.rpc))
+    }
+
     pub fn payer(&self) -> Result<Keypair> {
         self.key(&self.s.key)
+    }
+
+    pub fn programs(&self, j: &Journal) -> Result<Programs> {
+        let mut out = j.programs()?;
+        for (name, id) in &self.s.programs {
+            if out.insert(name.clone(), *id).is_some() {
+                return Err(conflict(name));
+            }
+        }
+        Ok(out)
     }
 
     pub fn names<'b>(&'b self, programs: &'b Programs, signer: Address) -> Names<'b> {
@@ -80,6 +101,10 @@ impl<'a> Client<'a> {
                 return contract::load_idl(&file).map(Some);
             }
         }
+        self.registered_idl(program)
+    }
+
+    pub fn registered_idl(&self, program: Hash32) -> Result<Option<Idl>> {
         let Some(a) = contract::account(&self.rpc, &program_meta_id(&program))? else {
             return Ok(None);
         };
@@ -140,7 +165,7 @@ impl<'a> Client<'a> {
         payer: Option<&Keypair>,
         signer: Address,
     ) -> Result<Value> {
-        let programs = j.programs()?;
+        let programs = self.programs(j)?;
         let names = self.names(&programs, signer);
         let program = names.program(&call.program)?;
         let idl = self
@@ -204,7 +229,7 @@ impl<'a> Client<'a> {
     }
 
     pub fn show(&self, j: &Journal, name: &str) -> Result<Value> {
-        let programs = j.programs()?;
+        let programs = self.programs(j)?;
         let alias = self.s.accounts.contains_key(name.strip_prefix('$').unwrap_or(name));
         let id = if alias {
             self.names(&programs, address_of(&self.payer()?)).account(name)?
@@ -243,13 +268,27 @@ impl<'a> Client<'a> {
         Ok(v)
     }
 
+    pub fn cpi_idls(&self, j: &Journal, l: &contract::Logs) -> BTreeMap<Hash32, Idl> {
+        let programs: BTreeSet<_> = l
+            .receipt
+            .logs
+            .iter()
+            .map(|e| e.program)
+            .filter(|p| l.called != Some(*p))
+            .collect();
+        programs
+            .into_iter()
+            .filter_map(|p| Some((p, self.idl(j, p, None).ok().flatten()?)))
+            .collect()
+    }
+
     pub fn logs(&self, j: &Journal, txid: &str, explicit: Option<&Path>) -> Result<Value> {
         let l = contract::logs(&self.rpc, &parse_hash(txid)?)?;
         let idl = match l.called {
             Some(p) => self.idl(j, p, explicit)?,
             None => None,
         };
-        let r = receipt(&l, idl.as_ref(), self.net);
+        let r = receipt(&l, idl.as_ref(), &self.cpi_idls(j, &l), self.net);
         if !l.receipt.ok {
             return Err(format!(
                 "{txid}: {}. Receipt {r}",
@@ -261,7 +300,7 @@ impl<'a> Client<'a> {
 
     pub fn balance(&self, address: Option<&str>) -> Result<Value> {
         let a = match address {
-            Some(s) => parse_user_address(s, self.net)?,
+            Some(s) => self.wallet(s)?,
             None => address_of(&self.payer()?),
         };
         let coins = rpc::spendable(&self.rpc, a)?;
@@ -272,11 +311,12 @@ impl<'a> Client<'a> {
     }
 
     pub fn send(&self, j: &mut Journal, dest: &str, amount: &str) -> Result<Value> {
-        let to = parse_user_address(dest, self.net)?;
+        let to = self.wallet(dest)?;
         let amount = parse_bomx(amount)?;
         if amount == Amount::ZERO {
             return Err("Send at least 0.00000001 BOMX.".into());
         }
+        rpc::check_payee(&self.rpc, to)?;
         let payer = self.payer()?;
         let from = address_of(&payer);
         let input = json!({"kind":"send","payer":from.to_text(self.net),"to":to.to_text(self.net),"amount":amount.atoms().to_string()});
@@ -307,7 +347,12 @@ pub fn execution_error(r: &Receipt, idl: Option<&Idl>) -> String {
     )
 }
 
-pub fn receipt(l: &contract::Logs, idl: Option<&Idl>, net: NetClass) -> Value {
+pub fn receipt(
+    l: &contract::Logs,
+    idl: Option<&Idl>,
+    cpi: &BTreeMap<Hash32, Idl>,
+    net: NetClass,
+) -> Value {
     let r = &l.receipt;
     let logs: Vec<_> = r
         .logs
@@ -315,9 +360,12 @@ pub fn receipt(l: &contract::Logs, idl: Option<&Idl>, net: NetClass) -> Value {
         .map(|entry| {
             let mut out =
                 json!({"program":entry.program.to_string(),"data_hex":hex::encode(&entry.data)});
-            if let Some((name, fields)) = idl
-                .filter(|_| l.called == Some(entry.program))
-                .and_then(|i| i.decode_event(&entry.data))
+            let idl = if l.called == Some(entry.program) {
+                idl
+            } else {
+                cpi.get(&entry.program)
+            };
+            if let Some((name, fields)) = idl.and_then(|i| i.decode_event(&entry.data))
             {
                 out["event"] = json!(name);
                 out["fields"] = json!(

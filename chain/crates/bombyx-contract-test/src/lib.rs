@@ -1,14 +1,19 @@
-//! Contract test framework. Add it to a contract project's `dev-dependencies` and run `cargo test` on the host:
+//! Contract test framework. Add it to a contract project's `dev-dependencies` and run `cargo test` on the host. Tests import the
+//! contract crate (crate types `cdylib` and `rlib`) and build calls with the `ix` module that `#[program]` generates:
 //!
 //! ```ignore
 //! use bombyx_contract_test::*;
+//! use my_counter::{Counter, ix};
 //!
 //! #[test]
 //! fn counter() {
 //!     let mut sb = Sandbox::new();
 //!     let program = sb.deploy(&wasm!()).unwrap();
-//!     let rep = sb.call(&call(program, vec![w(id)], Ix::op(0).id(&owner.0).0, None), &[owner]);
+//!     let owner = user(1);
+//!     let counter = pda_of(&program, &[b"counter", owner.0.as_bytes()]);
+//!     let rep = sb.send(program, ix::init(counter, owner).deposit(counter, min_balance(Counter::LEN)), &[owner]);
 //!     assert!(rep.ok(), "{:?}", rep.failure);
+//!     assert_eq!(sb.state::<Counter>(counter), Some(Counter { owner: owner.into(), value: 0 }));
 //! }
 //! ```
 //!
@@ -23,6 +28,8 @@ use std::process::Command;
 use std::sync::Mutex;
 
 pub use bombyx_chain::sandbox::{Report, Sandbox};
+pub use bombyx_contract::{Error, Event, State};
+pub use bombyx_contract::client::Instruction;
 pub use bombyx_crypto::{Address, Keypair, SpendPolicy};
 pub use bombyx_primitives::{Amount, Hash32};
 pub use bombyx_tx::{AccountMeta, CallBody, Deposit};
@@ -30,7 +37,8 @@ pub use bombyx_vm::{Account, Env, Failure, min_balance};
 
 use bombyx_vm::{encode_seeds, pda};
 
-/// Builds a contract project's wasm (`cargo build --release --target wasm32v1-none`) and reads the artifact
+/// Builds a contract package's wasm (`cargo rustc --release --target wasm32v1-none -p <package> --lib --crate-type cdylib`; building
+/// only the cdylib keeps link-time optimization when the package also lists `rlib` for tests) and reads the artifact
 /// `target/wasm32v1-none/release/<package name with - replaced by _>.wasm`. Each (directory, package) is built at most once per process.
 ///
 /// Passes an explicit `--target-dir <dir>/target`, so the artifact location stays fixed and stale artifacts are never read even when
@@ -48,8 +56,9 @@ pub fn build_wasm(dir: impl AsRef<Path>, package: &str) -> Vec<u8> {
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = Command::new(cargo)
-        .args(["build", "--release", "--target", "wasm32v1-none", "--target-dir"])
+        .args(["rustc", "--release", "--target", "wasm32v1-none", "--target-dir"])
         .arg(dir.join("target"))
+        .args(["-p", package, "--lib", "--crate-type", "cdylib"])
         .current_dir(&dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET")
@@ -169,6 +178,47 @@ pub fn events<'a>(rep: &'a Report, name: &str) -> Vec<&'a [u8]> {
     }
     topic[..name.len()].copy_from_slice(name.as_bytes());
     rep.logs.iter().filter_map(|l| l.data.strip_prefix(b"EVT".as_slice())?.strip_prefix(topic.as_slice())).collect()
+}
+
+/// Typed calls and state on a [`Sandbox`].
+pub trait SandboxExt {
+    /// Calls `program` with an instruction built by the program's `ix` module, signed by `signers`. Fuel limit 10 million, price 1.
+    fn send(&mut self, program: Hash32, ix: Instruction, signers: &[Address]) -> Report;
+    /// Decodes account `id` as the `#[state]` type `T`; `None` if the account does not exist.
+    ///
+    /// # Panics
+    /// If the account's data is not a `T`.
+    fn state<T: State>(&self, id: impl Into<[u8; 32]>) -> Option<T>;
+}
+
+impl SandboxExt for Sandbox {
+    fn send(&mut self, program: Hash32, ix: Instruction, signers: &[Address]) -> Report {
+        let accounts = ix.accounts.into_iter().map(|(id, writable)| AccountMeta { id: Hash32(id), writable }).collect();
+        self.call(&call(program, accounts, ix.data, ix.deposit), signers)
+    }
+
+    fn state<T: State>(&self, id: impl Into<[u8; 32]>) -> Option<T> {
+        let id = Hash32(id.into());
+        let a = self.account(&id)?;
+        Some(T::decode(&a.data).unwrap_or_else(|e| panic!("account {id} is not a {}: {e:?}", std::any::type_name::<T>())))
+    }
+}
+
+/// Typed events of a call.
+pub trait ReportExt {
+    /// The events of type `E` emitted by the call, in order.
+    fn events<E: Event>(&self) -> Vec<E>;
+}
+
+impl ReportExt for Report {
+    fn events<E: Event>(&self) -> Vec<E> {
+        self.logs.iter().filter_map(|l| E::decode(&l.data)).collect()
+    }
+}
+
+/// The failure of a call that returned `err`: `assert_eq!(rep.failure, fail(TokenError::InsufficientFunds))`.
+pub fn fail(err: impl Into<Error>) -> Option<Failure> {
+    Some(Failure::Exit(err.into().code()))
 }
 
 #[cfg(test)]

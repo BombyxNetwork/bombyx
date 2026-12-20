@@ -690,6 +690,18 @@ pub fn account(rpc: &Rpc, id: Hash32) -> Result<Option<AccountInfo>> {
     }))
 }
 
+pub fn payee_error(executable: bool) -> String {
+    let what = if executable { "a program" } else { "a contract account" };
+    format!("this ID belongs to {what}, not a wallet; BOMX sent to it can never be spent. To fund a contract account, call its program with --deposit")
+}
+
+pub fn check_payee(rpc: &Rpc, to: Address) -> Result<()> {
+    match account(rpc, to.0)? {
+        Some(a) => Err(payee_error(a.executable)),
+        None => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub tx: u32,

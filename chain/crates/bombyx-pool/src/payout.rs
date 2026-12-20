@@ -2,11 +2,12 @@ use bombyx_crypto::Keypair;
 use bombyx_primitives::Amount;
 use std::collections::BTreeSet;
 use bombyx_wallet::Result;
-use bombyx_wallet::account::build_payment_many;
+use bombyx_wallet::account::{FEE_PER_BYTE, build_payment_many};
 use bombyx_wallet::rpc::{TxCheck, address_txs, chain_tx, spendable, submit_tx, test_tx, tx_check};
 
 use bombyx_crypto::Address;
-use bombyx_tx::{ChainId, OutPoint, TxOut};
+use bombyx_tx::tx::{MAX_INPUTS, MAX_TX_BYTES};
+use bombyx_tx::{ChainId, OutPoint, Transaction, TxOut};
 use bombyx_wallet::rpc::Rpc;
 
 use crate::pool::{Pool, node_heights};
@@ -164,18 +165,16 @@ fn create(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, tip: u64, now: u6
 
     let Available { coins, pending, pending_change } = available(store, rpc, w.address)?;
     let balance = coins.iter().try_fold(pending_change, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+    let insolvent = |need| if !pending { Step::Insolvent { balance, need } } else { Step::Idle };
     if balance <= liabilities {
-        return Ok(if !pending { Step::Insolvent { balance, need: liabilities } } else { Step::Idle });
+        return Ok(insolvent(liabilities));
     }
-    let with_key: Vec<_> = coins.iter().map(|(op, o)| (*op, o.clone(), w.key)).collect();
-    let (tx, fee) = match build_payment_many(w.chain, &with_key, &due, None, w.address) {
-        Ok(v) => v,
-        Err(e) if e.starts_with("insufficient spendable funds") => return Ok(if !pending { Step::Insolvent { balance, need: liabilities } } else { Step::Idle }),
-        Err(e) => return Err(e),
+    let Some(Batch { tx, fee, pays: due }) = build_batch(w.chain, w.key, w.address, coins, &due, pc.min_payout)? else {
+        return Ok(insolvent(liabilities));
     };
     let need = liabilities.checked_add(fee).map_err(|e| e.to_string())?;
     if balance < need {
-        return Ok(if !pending { Step::Insolvent { balance, need } } else { Step::Idle });
+        return Ok(insolvent(need));
     }
     test_tx(rpc, &tx)?;
     let total = due.iter().try_fold(Amount::ZERO, |a, (_, x)| a.checked_add(*x)).map_err(|e| e.to_string())?;
@@ -200,4 +199,63 @@ fn create(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, tip: u64, now: u6
         }
     };
     Ok(Step::Created { id, status, total, fee, outputs: p.entries.len() })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Batch {
+    pub tx: Transaction,
+    pub fee: Amount,
+    pub pays: Vec<(Address, Amount)>,
+}
+
+pub fn build_batch(
+    chain: &ChainId,
+    key: &Keypair,
+    change: Address,
+    mut coins: Vec<(OutPoint, TxOut)>,
+    due: &[(Address, Amount)],
+    min: Amount,
+) -> Result<Option<Batch>> {
+    coins.sort_by(|a, b| b.1.value.cmp(&a.1.value).then(a.0.cmp(&b.0)));
+    let fee_bound = Amount::from_atoms((MAX_TX_BYTES as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
+    let mut limit = coins.len().min(MAX_INPUTS);
+    loop {
+        let used = &coins[..limit];
+        let total = used.iter().try_fold(Amount::ZERO, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+        let pays = fill(due, total.checked_sub(fee_bound).unwrap_or(Amount::ZERO), min);
+        if pays.is_empty() {
+            if limit == coins.len() {
+                return Ok(None);
+            }
+            return Err(format!("hot wallet too fragmented: its {limit} largest coins hold {total}, short of the minimum payout {min} plus fees"));
+        }
+        let with_key: Vec<_> = used.iter().map(|(op, o)| (*op, o.clone(), key)).collect();
+        let size = build_payment_many(chain, &with_key, &pays, Some(fee_bound), change)?.0.encode().len();
+        if size <= MAX_TX_BYTES {
+            let fee = Amount::from_atoms((size as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
+            let (tx, fee) = build_payment_many(chain, &with_key, &pays, Some(fee), change)?;
+            return Ok(Some(Batch { tx, fee, pays }));
+        }
+        if limit == 1 {
+            return Err(format!("payout transaction is {size} bytes with a single input"));
+        }
+        limit = (limit * MAX_TX_BYTES / size).clamp(1, limit - 1);
+    }
+}
+
+fn fill(due: &[(Address, Amount)], cap: Amount, min: Amount) -> Vec<(Address, Amount)> {
+    let mut left = cap;
+    let mut out = Vec::new();
+    for &(a, x) in due {
+        let take = x.min(left);
+        if take == Amount::ZERO || take < min {
+            break;
+        }
+        out.push((a, take));
+        left = left.checked_sub(take).unwrap_or(Amount::ZERO);
+        if take < x {
+            break;
+        }
+    }
+    out
 }
