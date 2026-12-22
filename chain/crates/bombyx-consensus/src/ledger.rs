@@ -611,8 +611,8 @@ impl SignedTBlock {
         pay_bytes(&self.txs, &self.aux.votes)
     }
 
-    pub fn fuel(&self) -> Option<u64> {
-        self.txs.iter().try_fold(0u64, |acc, t| acc.checked_add(t.block_fuel()))
+    pub fn gas(&self) -> Option<u64> {
+        self.txs.iter().try_fold(0u64, |acc, t| acc.checked_add(t.block_gas()))
     }
 }
 

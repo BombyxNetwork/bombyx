@@ -172,7 +172,7 @@ fn tx_json(tx: &Transaction) -> Value {
                 "accounts": call.accounts.iter().map(|a| json!({"id": hs(&a.id), "writable": a.writable})).collect::<Vec<_>>(),
                 "data": hx(&call.data),
                 "deposit": call.deposit.map(|d| json!({"account": d.account, "amount": am(d.amount)})),
-                "fuel_limit": n64(call.fuel_limit), "fuel_price": n64(call.fuel_price),
+                "gas_limit": n64(call.gas_limit), "gas_price": n64(call.gas_price),
             },
             "outputs": outs_json(outputs),
         }),
@@ -375,8 +375,8 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
             accounts: vec![AccountMeta { id: h32(0x82), writable: true }, AccountMeta { id: h32(0x83), writable: false }],
             data: vec![3, 2, 1, 0, 0, 0, 0, 0, 0],
             deposit: Some(Deposit { account: 0, amount: amt(12_345) }),
-            fuel_limit: 200_000,
-            fuel_price: 2,
+            gas_limit: 200_000,
+            gas_price: 2,
         },
         outputs: vec![TxOut::pay(amt(4_999_000_000), addr(a))],
     };
@@ -386,7 +386,7 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
 
     let mut c2 = Transaction::Call {
         funding: vec![TxIn { prev: op(0x42, 1), witness: placeholder(b) }],
-        call: CallBody { program: h32(0x81), accounts: vec![], data: vec![], deposit: None, fuel_limit: 14_000, fuel_price: 1 },
+        call: CallBody { program: h32(0x81), accounts: vec![], data: vec![], deposit: None, gas_limit: 14_000, gas_price: 1 },
         outputs: vec![],
     };
     let spent_c2 = vec![pay_b];

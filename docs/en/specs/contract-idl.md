@@ -12,7 +12,7 @@ IDL describes **off-chain** conventions: how clients encode instructions, which 
 | Count | At most 1 section. More than 1 makes the IDL invalid |
 | Length | At most 16 KiB of content |
 | Generation | `#[program]` or `instructions!` writes the section at compile time and exports `pub const IDL: &str` with the same contents |
-| Deployment | `bombyxd contract deploy` **strips** this section by default. On each call, the executor charges a loading fee for the total code size (28 fuel/byte). The deployment deposit also depends on the byte count. `--keep-idl` preserves the section so the explorer can read the IDL directly from the program account. An IDL can also be registered after deployment (§8) |
+| Deployment | `bombyxd contract deploy` **strips** this section by default. On each call, the executor charges a loading fee for the total code size (28 gas/byte). The deployment deposit also depends on the byte count. `--keep-idl` preserves the section so the explorer can read the IDL directly from the program account. An IDL can also be registered after deployment (§8) |
 
 Stripping removes only sections with id = 0 and the name `bombyx.idl`. All other bytes remain unchanged.
 

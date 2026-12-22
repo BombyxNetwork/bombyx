@@ -304,9 +304,9 @@ macro_rules! splits {
 }
 
 splits! {
-    split_50_short: "split-50-short", S50, params(SEATS), 5, Some(Burns::None);
-    split_60_short: "split-60-short", S60, params(SEATS), 5, Some(Burns::None);
-    split_70_short: "split-70-short", S70, params(SEATS), 5, Some(Burns::None);
+    split_50_short: "split-50-short", S50, params(SEATS), 2, Some(Burns::None);
+    split_60_short: "split-60-short", S60, params(SEATS), 2, Some(Burns::None);
+    split_70_short: "split-70-short", S70, params(SEATS), 2, Some(Burns::None);
     split_50_relaxed: "split-50-relaxed", S50, real_ratio(), 15, Some(Burns::None);
     split_60_relaxed: "split-60-relaxed", S60, real_ratio(), 15, Some(Burns::None);
     split_70_relaxed: "split-70-relaxed", S70, real_ratio(), 15, Some(Burns::None);

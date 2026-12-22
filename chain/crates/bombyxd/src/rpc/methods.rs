@@ -169,7 +169,7 @@ pub const METHODS: &[(&str, &[&str], Handler)] = &[
     ("getordersof", &["address"], getordersof),
     ("getaccount", &["id"], getaccount),
     ("getreceipts", &["block_id"], getreceipts),
-    ("simulatecall", &["program", "accounts", "data_hex", "fuel", "deposit", "signers"], simulatecall),
+    ("simulatecall", &["program", "accounts", "data_hex", "gas", "deposit", "signers"], simulatecall),
     ("gettemplate", &["payee"], gettemplate),
     ("submitwork", &["header_hex", "cert_version", "cert_hex"], submitwork),
     ("validateaddress", &["str"], validateaddress),
@@ -583,7 +583,7 @@ fn getreceipts(svc: &Service, p: &Params<'_>) -> RpcResult {
         out.push(json!({
             "tx": r.tx,
             "ok": r.ok,
-            "fuel_used": r.fuel_used,
+            "gas_used": r.gas_used,
             "exit_code": r.exit_code,
             "error": r.error,
             "return_hex": hex::encode(&r.return_data),
@@ -608,7 +608,7 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
         accounts.push(bombyx_tx::AccountMeta { id, writable });
     }
     let data = p.bytes(2)?;
-    let fuel_limit = p.req_u64(3)?;
+    let gas_limit = p.req_u64(3)?;
     let deposit = p
         .opt(4)
         .map(|d| {
@@ -629,7 +629,7 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
                 .collect::<Result<Vec<_>, _>>()?
         }
     };
-    let body = bombyx_tx::CallBody { program, accounts, data, deposit, fuel_limit, fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE };
+    let body = bombyx_tx::CallBody { program, accounts, data, deposit, gas_limit, gas_price: bombyx_tx::contract::MIN_GAS_PRICE };
     let Ok(_one) = svc.sim_busy.try_lock() else { return Err(RpcError::new(-32006, "another simulation is running")) };
     let snap = svc.node.snapshot().map_err(node_err)?;
     let r = snap.simulate_call(&body, &signers).map_err(|e| match e {
@@ -654,7 +654,7 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
         "tip": r.tip.to_string(),
         "height": r.height,
         "ok": r.failure.is_none(),
-        "fuel_used": r.fuel_used,
+        "gas_used": r.gas_used,
         "exit_code": exit_code,
         "error": error,
         "return_hex": hex::encode(&r.return_data),

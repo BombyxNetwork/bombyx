@@ -381,6 +381,7 @@ pub const FEE_SAMPLE_BLOCKS: u64 = 1_800;
 
 struct Applied {
     fees: Amount,
+    gas: u64,
     undo: Vec<(OutPoint, UtxoEntry)>,
     root: Hash48,
     state_undo: StateUndo,
@@ -396,7 +397,7 @@ pub fn byte_fee(tx: &Transaction, fee: Amount) -> Option<u64> {
         Transaction::Call { call, .. } => Some(fee.atoms().saturating_sub(call.min_fee().unwrap_or(u64::MAX))),
         Transaction::Deploy { code, .. } => Some(
             fee.atoms()
-                .saturating_sub(bombyx_tx::contract::deploy_fuel(code.len()).saturating_mul(bombyx_tx::contract::MIN_FUEL_PRICE)),
+                .saturating_sub(bombyx_tx::contract::deploy_gas(code.len()).saturating_mul(bombyx_tx::contract::MIN_GAS_PRICE)),
         ),
         Transaction::Order { .. } | Transaction::Coinbase { .. } => None,
     }
@@ -414,7 +415,7 @@ pub struct Simulated {
     pub tip: Hash48,
     pub height: u64,
     pub failure: Option<bombyx_vm::Failure>,
-    pub fuel_used: u64,
+    pub gas_used: u64,
     pub logs: Vec<bombyx_vm::Log>,
     pub return_data: Vec<u8>,
     pub appended: Vec<TxOut>,
@@ -423,7 +424,7 @@ pub struct Simulated {
 
 pub struct StateSnapshot {
     txn: ReadTransaction,
-    max_block_fuel: u64,
+    max_block_gas: u64,
     genesis_timestamp: u64,
     slot_secs: u64,
 }
@@ -436,8 +437,8 @@ impl StateSnapshot {
             return Err(bad(format!("call: more than {MAX_CALL_ACCOUNTS} accounts or {MAX_CALL_DATA} bytes of data")));
         }
         body.check().map_err(|e| bad(format!("call: {e}")))?;
-        if body.fuel_limit > self.max_block_fuel {
-            return Err(bad(format!("fuel_limit {} > max_block_fuel {}", body.fuel_limit, self.max_block_fuel)));
+        if body.gas_limit > self.max_block_gas {
+            return Err(bad(format!("gas_limit {} > max_block_gas {}", body.gas_limit, self.max_block_gas)));
         }
         if body.deposit.is_some() && signers.is_empty() {
             return Err(bad("deposit needs a signer (refund address)".into()));
@@ -456,14 +457,15 @@ impl StateSnapshot {
         let ids = signers.iter().map(|a| a.0).collect();
         let env = bombyx_vm::Env { height, mining_height: entry.mining_height, time };
         let called = contract::call(&mut snap, body, ids, signers.first().copied(), env)?;
+        let appended = called.appended();
         Ok(Simulated {
             tip,
             height,
             failure: called.failure(),
-            fuel_used: called.outcome.fuel_used,
+            gas_used: called.outcome.gas_used,
             logs: called.outcome.logs,
             return_data: called.outcome.return_data,
-            appended: called.appended,
+            appended,
             changed: snap.into_changes(),
         })
     }
@@ -612,7 +614,7 @@ impl Chain {
                 fees: 0,
                 seat: Hash48::ZERO,
                 pay_bytes: 0,
-                fuel: 0,
+                gas: 0,
                 seq: 0,
                 status: Status::Valid,
             };
@@ -990,7 +992,7 @@ impl Chain {
     pub fn snapshot(&self) -> Result<StateSnapshot, ChainError> {
         Ok(StateSnapshot {
             txn: self.db.begin_read().map_err(st)?,
-            max_block_fuel: self.params.max_block_fuel,
+            max_block_gas: self.params.max_block_gas,
             genesis_timestamp: self.params.genesis_timestamp,
             slot_secs: self.params.ledger.slot_secs,
         })
@@ -1191,16 +1193,16 @@ impl Chain {
     }
 
     fn window_used(&self, txn: &WriteTransaction, p: &TIndexEntry) -> Result<(u64, u64), ChainError> {
-        let (mut bytes, mut fuel) = (0u64, 0u64);
+        let (mut bytes, mut gas) = (0u64, 0u64);
         let mut cur = *p;
         let mut n = 1;
         while n < self.params.ledger.window_blocks && cur.ledger_height > 0 {
             bytes = bytes.checked_add(u64::from(cur.pay_bytes)).ok_or(ChainError::Window)?;
-            fuel = fuel.checked_add(cur.fuel).ok_or(ChainError::Window)?;
+            gas = gas.checked_add(cur.gas).ok_or(ChainError::Window)?;
             n += 1;
             cur = tindex_of(txn, &cur.parent)?;
         }
-        Ok((bytes, fuel))
+        Ok((bytes, gas))
     }
 
     fn depth_epochs(&self, txn: &WriteTransaction, p: &TIndexEntry, mining_height: u64) -> Result<u64, ChainError> {
@@ -1409,11 +1411,9 @@ impl Chain {
         }
 
         let pay_bytes = b.payload_bytes();
-        let fuel = b.fuel().ok_or(ChainError::Window)?;
-        let (used_bytes, used_fuel) = self.window_used(txn, p)?;
+        let (used_bytes, _) = self.window_used(txn, p)?;
         let bytes = used_bytes.checked_add(u64::try_from(pay_bytes).map_err(st)?).ok_or(ChainError::Window)?;
-        let total_fuel = used_fuel.checked_add(fuel).ok_or(ChainError::Window)?;
-        if bytes > lp.window_bytes || total_fuel > self.params.max_block_fuel {
+        if bytes > lp.window_bytes {
             return Err(ChainError::Window);
         }
         Ok(TIndexEntry {
@@ -1427,7 +1427,7 @@ impl Chain {
             fees: 0,
             seat: seat.id,
             pay_bytes: u32::try_from(pay_bytes).map_err(st)?,
-            fuel,
+            gas: 0,
             seq: 0,
             status: Status::Valid,
         })
@@ -1788,7 +1788,7 @@ impl Chain {
                 bombyx_vm::validate_code(code).map_err(|e| ChainError::BadCode { tx: ti, err: e.to_string() })?;
                 let deposit = Amount::from_atoms(bombyx_vm::deploy_deposit(code.len()))?;
                 let fee = fee.checked_sub(deposit).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;
-                let min = bombyx_tx::contract::deploy_fuel(code.len()).saturating_mul(bombyx_tx::contract::MIN_FUEL_PRICE);
+                let min = bombyx_tx::contract::deploy_gas(code.len()).saturating_mul(bombyx_tx::contract::MIN_GAS_PRICE);
                 if fee.atoms() < min {
                     return Err(ChainError::FeeTooLow { tx: ti });
                 }
@@ -1816,6 +1816,9 @@ impl Chain {
         let mut receipts = Vec::new();
         let mut tx_fees = Vec::with_capacity(txs.len());
         let mut ov = Overlay::new(txn);
+        let (_, window_gas) = self.window_used(txn, p)?;
+        let room = self.params.max_block_gas.checked_sub(window_gas).ok_or(ChainError::Window)?;
+        let mut gas = 0u64;
 
         for (pos, m) in mined.iter().enumerate() {
             let txid = m.coinbase.txid();
@@ -1842,7 +1845,16 @@ impl Chain {
             }
             let mut outs: Vec<TxOut> = tx.outputs().to_vec();
             if matches!(tx, Transaction::Deploy { .. } | Transaction::Call { .. }) {
-                let r = contract::run(&mut ov, pos, tx, &entries, env)?;
+                if tx.block_gas() > room - gas {
+                    return Err(ChainError::Window);
+                }
+                let (r, fee_refund) = contract::run(&mut ov, pos, tx, &entries, env)?;
+                fees = fees.checked_sub(Amount::from_atoms(fee_refund)?)?;
+                let used = match tx {
+                    Transaction::Call { .. } => r.gas_used,
+                    _ => tx.block_gas(),
+                };
+                gas = gas.checked_add(used).filter(|f| *f <= room).ok_or(ChainError::Window)?;
                 outs.extend(r.appended.iter().cloned());
                 receipts.push(r);
             }
@@ -1858,7 +1870,7 @@ impl Chain {
             }
         }
         let (root, state_undo) = state::apply(txn, &ov.into_changes())?;
-        Ok(Applied { fees, undo, root, state_undo, receipts, tx_fees, aux_undo, summary })
+        Ok(Applied { fees, gas, undo, root, state_undo, receipts, tx_fees, aux_undo, summary })
     }
 
     fn connect(&self, txn: &WriteTransaction, id: &Hash48) -> Result<(), ChainError> {
@@ -1874,6 +1886,7 @@ impl Chain {
             return Err(ChainError::StateRoot);
         }
         e.fees = a.fees.atoms();
+        e.gas = a.gas;
         put(txn, TINDEX, id.as_bytes(), &e.encode())?;
         self.add_seat_fees(txn, &e.seat, e.fees, true)?;
         if let Some(sm) = &a.summary {

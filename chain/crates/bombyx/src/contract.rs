@@ -109,7 +109,7 @@ impl Arg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub(crate) body: CallBody,
-    pub(crate) fuel: Option<u64>,
+    pub(crate) gas: Option<u64>,
     pub(crate) errors: Vec<ErrorCode>,
 }
 
@@ -123,15 +123,15 @@ impl Call {
             args: Vec::new(),
             accounts: BTreeMap::new(),
             deposit: None,
-            fuel: None,
+            gas: None,
         }
     }
 
     /// A call from already encoded instruction data. Each account is `(id, writable)`.
     pub fn raw(program: Hash32, accounts: &[(Hash32, bool)], data: Vec<u8>) -> Self {
         let accounts = accounts.iter().map(|&(id, writable)| AccountMeta { id, writable }).collect();
-        let body = CallBody { program, accounts, data, fuel_limit: 0, fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE, deposit: None };
-        Self { body, fuel: None, errors: Vec::new() }
+        let body = CallBody { program, accounts, data, gas_limit: 0, gas_price: bombyx_tx::contract::MIN_GAS_PRICE, deposit: None };
+        Self { body, gas: None, errors: Vec::new() }
     }
 
     /// Deposits `amount` into the account at position `index` as part of the call.
@@ -140,9 +140,9 @@ impl Call {
         self
     }
 
-    /// Uses a fixed fuel limit instead of one measured by simulation.
-    pub fn with_fuel(mut self, limit: u64) -> Self {
-        self.fuel = Some(limit);
+    /// Uses a fixed gas limit instead of one measured by simulation.
+    pub fn with_gas(mut self, limit: u64) -> Self {
+        self.gas = Some(limit);
         self
     }
 
@@ -176,7 +176,7 @@ pub struct CallBuilder<'a> {
     args: Vec<(String, String)>,
     accounts: BTreeMap<String, Hash32>,
     deposit: Option<(String, Amount)>,
-    fuel: Option<u64>,
+    gas: Option<u64>,
 }
 
 impl CallBuilder<'_> {
@@ -204,9 +204,9 @@ impl CallBuilder<'_> {
         Ok(self.deposit(name, amount))
     }
 
-    /// Uses a fixed fuel limit instead of one measured by simulation.
-    pub fn fuel(mut self, limit: u64) -> Self {
-        self.fuel = Some(limit);
+    /// Uses a fixed gas limit instead of one measured by simulation.
+    pub fn gas(mut self, limit: u64) -> Self {
+        self.gas = Some(limit);
         self
     }
 
@@ -231,8 +231,8 @@ impl CallBuilder<'_> {
                 (amount > Amount::ZERO).then_some(Deposit { account, amount })
             }
         };
-        let body = CallBody { program: self.program, accounts, data, fuel_limit: 0, fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE, deposit };
-        Ok(Call { body, fuel: self.fuel, errors: self.idl.errors.clone() })
+        let body = CallBody { program: self.program, accounts, data, gas_limit: 0, gas_price: bombyx_tx::contract::MIN_GAS_PRICE, deposit };
+        Ok(Call { body, gas: self.gas, errors: self.idl.errors.clone() })
     }
 }
 

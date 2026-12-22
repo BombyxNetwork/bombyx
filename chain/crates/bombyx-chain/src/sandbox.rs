@@ -18,10 +18,11 @@ pub struct Sandbox {
 #[derive(Debug)]
 pub struct Report {
     pub failure: Option<Failure>,
-    pub fuel_used: u64,
+    pub gas_used: u64,
     pub logs: Vec<bombyx_vm::Log>,
     pub return_data: Vec<u8>,
     pub appended: Vec<(Address, u64)>,
+    pub fee_refund: u64,
 }
 
 impl Report {
@@ -74,24 +75,31 @@ impl Sandbox {
 
     pub fn call(&mut self, body: &CallBody, signers: &[Address]) -> Report {
         if let Err(e) = body.check() {
-            return Report { failure: Some(Failure::BadCall(e)), fuel_used: 0, logs: vec![], return_data: vec![], appended: vec![] };
+            return Report { failure: Some(Failure::BadCall(e)), gas_used: 0, logs: vec![], return_data: vec![], appended: vec![], fee_refund: 0 };
         }
         let env = self.env;
         let ids = signers.iter().map(|a| a.0).collect();
         match contract::call(self, body, ids, signers.first().copied(), env) {
             Ok(c) => Report {
                 failure: c.failure(),
-                fuel_used: c.outcome.fuel_used,
+                gas_used: c.outcome.gas_used,
                 logs: c.outcome.logs,
                 return_data: c.outcome.return_data,
-                appended: c.appended.iter().filter_map(|o| Some((o.lock.signer()?, o.value.atoms()))).collect(),
+                appended: c
+                    .withdrawals
+                    .iter()
+                    .filter_map(|o| Some((o.lock.signer()?, o.value.atoms())))
+                    .chain(signers.first().filter(|_| c.returned > 0).map(|a| (*a, c.returned)))
+                    .collect(),
+                fee_refund: c.fee_refund,
             },
             Err(_) => Report {
                 failure: Some(Failure::Internal("sandbox call (deposit without signer?)")),
-                fuel_used: 0,
+                gas_used: 0,
                 logs: vec![],
                 return_data: vec![],
                 appended: vec![],
+                fee_refund: 0,
             },
         }
     }

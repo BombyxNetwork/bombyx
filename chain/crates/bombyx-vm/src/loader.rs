@@ -3,7 +3,7 @@ use bombyx_primitives::{Hash32, ID_LEN, MAX_AMOUNT, domain, tagged_hash32};
 
 use crate::account::min_balance;
 use crate::exec::{Call, Failure, Outcome};
-use crate::fuel::{self, per_bytes};
+use crate::gas;
 use crate::{ACCOUNT_FIXED_LEN, Account, MAX_ACCOUNT_DATA, MAX_INPUT, MAX_SIGNERS, loader_id};
 
 pub const META_HEADER: usize = 1 + ID_LEN;
@@ -131,33 +131,31 @@ impl LoaderIx {
 }
 
 pub(crate) fn run(call: Call) -> Outcome {
-    let failed = |slots, f, fuel_used| Outcome {
+    let failed = |slots, f, gas_used| Outcome {
         result: Err(f),
-        fuel_used,
+        gas_used,
         slots,
         withdrawals: Vec::new(),
         logs: Vec::new(),
         return_data: Vec::new(),
     };
+    let intrinsic = crate::exec::intrinsic(&call);
     let (meta_index, ix) = match shape(&call) {
         Ok(v) => v,
-        Err(f) => return failed(call.slots, f, 0),
+        Err(f) => return failed(call.slots, f, intrinsic.min(call.gas_limit)),
     };
-    let intrinsic = call.slots.iter().fold(fuel::CALL_BASE, |acc, s| {
-        acc.saturating_add(fuel::ACCOUNT_LOAD).saturating_add(per_bytes(s.account.as_ref().map_or(0, |a| a.data.len())))
-    });
-    if call.fuel_limit < intrinsic {
-        return failed(call.slots, Failure::OutOfFuel, call.fuel_limit);
+    if call.gas_limit < intrinsic {
+        return failed(call.slots, Failure::OutOfGas, call.gas_limit);
     }
     match apply(&call, meta_index, ix) {
         Ok((account, refund)) => {
-            let cost = fuel::account_write(ACCOUNT_FIXED_LEN + account.data.len());
-            let Some(fuel_used) = intrinsic.checked_add(cost).filter(|u| *u <= call.fuel_limit) else {
-                return failed(call.slots, Failure::OutOfFuel, call.fuel_limit);
+            let cost = gas::account_write(ACCOUNT_FIXED_LEN + account.data.len());
+            let Some(gas_used) = intrinsic.checked_add(cost).filter(|u| *u <= call.gas_limit) else {
+                return failed(call.slots, Failure::OutOfGas, call.gas_limit);
             };
             let mut slots = call.slots;
             slots[meta_index].account = Some(account);
-            Outcome { result: Ok(()), fuel_used, slots, withdrawals: refund.into_iter().collect(), logs: Vec::new(), return_data: Vec::new() }
+            Outcome { result: Ok(()), gas_used, slots, withdrawals: refund.into_iter().collect(), logs: Vec::new(), return_data: Vec::new() }
         }
         Err(f) => failed(call.slots, f, intrinsic),
     }

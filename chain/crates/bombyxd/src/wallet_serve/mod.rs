@@ -1156,8 +1156,8 @@ mod tests {
         assert_eq!(st, 200, "{p}");
         let sim = &p["simulation"];
         assert_eq!(sim["ok"], json!(true), "{sim}");
-        let used = sim["fuel_used"].as_u64().unwrap();
-        assert_eq!(p["fuel_limit"].as_u64().unwrap(), (used * 3).div_ceil(2) + 10_000);
+        let used = sim["gas_used"].as_u64().unwrap();
+        assert_eq!(p["gas_limit"].as_u64().unwrap(), (used * 3).div_ceil(2) + 10_000);
         assert_eq!(n(&p["locked"]), dep.amount.atoms());
         assert_eq!(n(&p["fee"]) + n(&p["locked"]) + n(&p["change"]), n(&p["inputs_total"]));
         assert_eq!(p["refund_address"], json!(me_text));

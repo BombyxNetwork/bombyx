@@ -60,9 +60,9 @@ impl Chain {
     pub fn window_room(&self, parent: &Hash48) -> Result<(u64, u64), ChainError> {
         let txn = self.db.begin_write().map_err(st)?;
         let p = tindex_w(&txn, parent)?.ok_or(ChainError::UnknownParent)?;
-        let (bytes, fuel) = self.window_used(&txn, &p)?;
+        let (bytes, gas) = self.window_used(&txn, &p)?;
         txn.abort().map_err(st)?;
-        Ok((self.params.ledger.window_bytes.saturating_sub(bytes), self.params.max_block_fuel.saturating_sub(fuel)))
+        Ok((self.params.ledger.window_bytes.saturating_sub(bytes), self.params.max_block_gas.saturating_sub(gas)))
     }
 
     pub fn select_aux(&self, slot: u64, mined: &[MEntry], votes: Vec<Vote>, evidence: Vec<Evidence>, proof: Option<FinalProof>) -> Result<Aux, ChainError> {

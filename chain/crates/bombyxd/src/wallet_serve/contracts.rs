@@ -1,6 +1,6 @@
 use bombyx_crypto::Address;
 use bombyx_primitives::Amount;
-use bombyx_tx::contract::MIN_FUEL_PRICE;
+use bombyx_tx::contract::MIN_GAS_PRICE;
 use bombyx_tx::{AccountMeta, CallBody, Deposit, Lock, Transaction};
 use bombyx_vm::{MAX_ACCOUNTS, MAX_INPUT, Meta, deploy_deposit, loader_id, program_id, program_meta_id};
 use bombyx_wallet::account::{DEFAULT_GAP, scan, slot};
@@ -59,8 +59,8 @@ fn call_body(body: &Value) -> std::result::Result<CallBody, String> {
         accounts,
         data,
         deposit,
-        fuel_limit: body.get("fuel_limit").and_then(Value::as_u64).unwrap_or(0),
-        fuel_price: body.get("fuel_price").and_then(Value::as_u64).unwrap_or(MIN_FUEL_PRICE),
+        gas_limit: body.get("gas_limit").and_then(Value::as_u64).unwrap_or(0),
+        gas_price: body.get("gas_price").and_then(Value::as_u64).unwrap_or(MIN_GAS_PRICE),
     })
 }
 
@@ -190,8 +190,8 @@ impl WalletServer {
             return err(400, if from.is_some() { "no spendable coins at from_index" } else { "no spendable coins" });
         };
         if let Some(c) = call.as_mut()
-            && c.fuel_limit == 0
-            && let Err(e) = crate::contract::fit_fuel(&self.rpc, c, &[payer], self.params.max_block_fuel)
+            && c.gas_limit == 0
+            && let Err(e) = crate::contract::fit_gas(&self.rpc, c, &[payer], self.params.max_block_gas)
         {
             return err(400, format!("simulation rejected: {e}"));
         }
@@ -253,8 +253,8 @@ impl WalletServer {
                 shown["accounts"] = json!(c.accounts.iter().map(|m| json!({ "id": m.id.to_string(), "writable": m.writable })).collect::<Vec<_>>());
                 shown["data_hex"] = json!(hex::encode(&c.data));
                 shown["deposit"] = c.deposit.as_ref().map_or(Value::Null, |d| json!({ "account": d.account, "amount": a(d.amount.atoms()) }));
-                shown["fuel_limit"] = json!(c.fuel_limit);
-                shown["fuel_price"] = json!(c.fuel_price);
+                shown["gas_limit"] = json!(c.gas_limit);
+                shown["gas_price"] = json!(c.gas_price);
                 shown["simulation"] = sim;
             }
             None => {

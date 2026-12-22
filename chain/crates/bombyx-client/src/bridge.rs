@@ -165,7 +165,7 @@ impl Bridge {
         let u = check_upload(raw, self.gw.max_line_bytes)?;
         let tmp = self.cfg.data.join("tmp");
         let expanded = crate::tools::expand(&u.data, || crate::tools::Live::new(self.cfg.rpc.clone(), &tmp))?;
-        let u = if expanded == u.data { u } else { check_upload(&expanded, self.gw.max_line_bytes)? };
+        let u = if expanded.data == u.data { u } else { check_upload(&expanded.data, self.gw.max_line_bytes)? };
         let f = FileRec {
             id: new_id("file-")?,
             filename: filename.chars().filter(|c| !c.is_control()).take(256).collect(),
@@ -174,6 +174,10 @@ impl Bridge {
             purpose: purpose.into(),
             lines: u.lines,
         };
+        if !expanded.selects.is_empty() {
+            let selects = serde_json::to_vec(&expanded.selects).map_err(|e| e.to_string())?;
+            self.store.put_blob(&format!("select/{}", f.id), &selects)?;
+        }
         self.store.put_file(&f, &u.data)?;
         Ok(f)
     }
@@ -676,12 +680,18 @@ impl Bridge {
     fn finish(&self, b: &BatchRec, status: &str, error: Option<(&str, String)>) -> Result<()> {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (mut n_out, mut n_err) = (0u64, 0u64);
+        let selects = self.store.blob(&format!("select/{}", b.input_file_id))?;
+        let selects: serde_json::Map<String, Value> = match selects {
+            Some(s) => serde_json::from_slice(&s).map_err(|e| e.to_string())?,
+            None => serde_json::Map::new(),
+        };
         for i in 0..b.next {
             let r = self.store.blob(&format!("{}/{i}", b.id))?.ok_or("chunk result missing")?;
             for line in r.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
                 let v: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
                 let (buf, n) = if v["error"].is_null() { (&mut out, &mut n_out) } else { (&mut err, &mut n_err) };
-                buf.extend_from_slice(line);
+                let line = if selects.is_empty() { line.to_vec() } else { crate::tools::annotate(line, &selects)? };
+                buf.extend_from_slice(&line);
                 buf.push(b'\n');
                 *n += 1;
             }

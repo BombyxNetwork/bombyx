@@ -8,7 +8,7 @@ use wasmi::{
 };
 
 use crate::account::{min_balance, pda};
-use crate::fuel::{self, per_bytes};
+use crate::gas::{self, per_bytes};
 use crate::{
     Slot, MAX_ACCOUNTS, MAX_ACCOUNT_DATA, MAX_CODE_BYTES, MAX_CPI_DEPTH, MAX_HASH_DOMAIN, MAX_INPUT, MAX_LOG_BYTES,
     MAX_MEMORY_BYTES, MAX_PDA_SIGNERS, MAX_RECURSION_DEPTH, MAX_RETURN, MAX_SIGNERS, MAX_WITHDRAWALS,
@@ -28,13 +28,13 @@ pub struct Call {
     pub input: Vec<u8>,
     pub signers: Vec<Hash32>,
     pub deposit: Option<(usize, u64)>,
-    pub fuel_limit: u64,
+    pub gas_limit: u64,
     pub env: Env,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    OutOfFuel,
+    OutOfGas,
     BadCall(&'static str),
     BadModule(String),
     Trap(String),
@@ -58,7 +58,7 @@ impl wasmi::errors::HostError for Failure {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub result: Result<(), Failure>,
-    pub fuel_used: u64,
+    pub gas_used: u64,
     pub slots: Vec<Slot>,
     pub withdrawals: Vec<(Address, u64)>,
     pub logs: Vec<Log>,
@@ -88,8 +88,8 @@ fn config() -> Config {
         .compilation_mode(CompilationMode::Eager)
         .enforced_limits(EnforcedLimits::strict())
         .set_max_recursion_depth(MAX_RECURSION_DEPTH)
-        .operator_cost(fuel::operator_costs())
-        .fuel_cost(fuel::dynamic_costs());
+        .operator_cost(gas::operator_costs())
+        .fuel_cost(gas::dynamic_costs());
     c
 }
 
@@ -130,7 +130,7 @@ fn classify(e: &Error) -> Failure {
         return f.clone();
     }
     if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
-        return Failure::OutOfFuel;
+        return Failure::OutOfGas;
     }
     Failure::Trap(e.to_string())
 }
@@ -172,22 +172,20 @@ pub fn execute(call: Call) -> Outcome {
     if call.slots.get(call.program).is_some_and(|s| s.id == crate::loader_id()) {
         return crate::loader::run(call);
     }
-    let fail_with = |slots: Vec<Slot>, f: Failure, fuel_used: u64| Outcome {
+    let fail_with = |slots: Vec<Slot>, f: Failure, gas_used: u64| Outcome {
         result: Err(f),
-        fuel_used,
+        gas_used,
         slots,
         withdrawals: Vec::new(),
         logs: Vec::new(),
         return_data: Vec::new(),
     };
+    let intrinsic = intrinsic(&call);
     if let Err(f) = check_call(&call) {
-        return fail_with(call.slots, f, 0);
+        return fail_with(call.slots, f, intrinsic.min(call.gas_limit));
     }
-    let intrinsic = call.slots.iter().fold(fuel::CALL_BASE, |acc, s| {
-        acc.saturating_add(fuel::ACCOUNT_LOAD).saturating_add(per_bytes(s.account.as_ref().map_or(0, |a| a.data.len())))
-    });
-    if call.fuel_limit < intrinsic {
-        return fail_with(call.slots, Failure::OutOfFuel, call.fuel_limit);
+    if call.gas_limit < intrinsic {
+        return fail_with(call.slots, Failure::OutOfGas, call.gas_limit);
     }
     let before = call.slots;
     let mut slots = before.clone();
@@ -215,23 +213,29 @@ pub fn execute(call: Call) -> Outcome {
     let mut signers = call.signers;
     signers.sort_unstable();
     signers.dedup();
-    let budget = call.fuel_limit - intrinsic;
+    let budget = call.gas_limit - intrinsic;
     let (sh, left, r) = run_frame(sh, call.program, map, writable, signers, call.input, budget, 0);
     let Some(mut sh) = sh else {
-        return fail_with(before, Failure::Internal("state lost"), call.fuel_limit.saturating_sub(left));
+        return fail_with(before, Failure::Internal("state lost"), call.gas_limit.saturating_sub(left));
     };
     let r = r.map_err(|f| (f, left)).and_then(|()| finalize(&before, deposited, &mut sh, left));
     match r {
         Ok(left) => Outcome {
             result: Ok(()),
-            fuel_used: call.fuel_limit - left,
+            gas_used: call.gas_limit - left,
             slots: sh.slots,
             withdrawals: sh.withdrawals,
             logs: sh.logs,
             return_data: sh.ret,
         },
-        Err((f, left)) => Outcome { logs: sh.logs, ..fail_with(before, f, call.fuel_limit - left) },
+        Err((f, left)) => Outcome { logs: sh.logs, ..fail_with(before, f, call.gas_limit - left) },
     }
+}
+
+pub(crate) fn intrinsic(call: &Call) -> u64 {
+    call.slots.iter().fold(gas::CALL_BASE, |acc, s| {
+        acc.saturating_add(gas::ACCOUNT_LOAD).saturating_add(per_bytes(s.account.as_ref().map_or(0, |a| a.data.len())))
+    })
 }
 
 fn check_call(call: &Call) -> Result<(), Failure> {
@@ -293,8 +297,8 @@ fn finalize(before: &[Slot], deposited: u64, sh: &mut Shared, mut left: u64) -> 
         }
         sum_after += a.account.as_ref().map_or(0, |x| u128::from(x.balance));
         if *b != *a {
-            let cost = fuel::account_write(a.account.as_ref().map_or(0, |x| crate::ACCOUNT_FIXED_LEN + x.data.len()));
-            left = left.checked_sub(cost).ok_or((Failure::OutOfFuel, 0))?;
+            let cost = gas::account_write(a.account.as_ref().map_or(0, |x| crate::ACCOUNT_FIXED_LEN + x.data.len()));
+            left = left.checked_sub(cost).ok_or((Failure::OutOfGas, 0))?;
         }
     }
     let out: u128 = sh.withdrawals.iter().map(|(_, x)| u128::from(*x)).sum();
@@ -312,50 +316,50 @@ fn run_frame(
     writable: Vec<bool>,
     signers: Vec<Hash32>,
     input: Vec<u8>,
-    fuel: u64,
+    gas: u64,
     depth: usize,
 ) -> (Option<Box<Shared>>, u64, Result<(), Failure>) {
-    let Some(slot) = sh.slots.get(program) else { return (Some(sh), fuel, Err(Failure::Internal("program index"))) };
+    let Some(slot) = sh.slots.get(program) else { return (Some(sh), gas, Err(Failure::Internal("program index"))) };
     let id = slot.id;
     let code_len = match &slot.account {
         Some(a) if a.executable => a.data.len(),
-        _ => return (Some(sh), fuel, Err(Failure::Access("program is not an executable account"))),
+        _ => return (Some(sh), gas, Err(Failure::Access("program is not an executable account"))),
     };
     if sh.stack.contains(&id) {
-        return (Some(sh), fuel, Err(Failure::Reentrancy));
+        return (Some(sh), gas, Err(Failure::Reentrancy));
     }
-    let take = |fuel: u64, n: u64| fuel.checked_sub(n).ok_or(Failure::OutOfFuel);
-    let Ok(mut fuel) = take(fuel, fuel::FRAME_BASE.saturating_add(per_bytes(code_len))) else {
-        return (Some(sh), 0, Err(Failure::OutOfFuel));
+    let take = |gas: u64, n: u64| gas.checked_sub(n).ok_or(Failure::OutOfGas);
+    let Ok(mut gas) = take(gas, gas::FRAME_BASE.saturating_add(per_bytes(code_len))) else {
+        return (Some(sh), 0, Err(Failure::OutOfGas));
     };
     let rt = sh.rt.clone();
     let module = match sh.modules.get(program).cloned().flatten() {
         Some(m) => m,
         None => {
-            let Ok(f) = take(fuel, fuel::LOAD_PER_BYTE.saturating_mul(code_len as u64)) else {
-                return (Some(sh), 0, Err(Failure::OutOfFuel));
+            let Ok(f) = take(gas, gas::LOAD_PER_BYTE.saturating_mul(code_len as u64)) else {
+                return (Some(sh), 0, Err(Failure::OutOfGas));
             };
-            fuel = f;
+            gas = f;
             let code = sh.slots[program].account.as_ref().map(|a| a.data.as_slice()).unwrap_or_default();
             let m = match Module::new(&rt.engine, code) {
                 Ok(m) => m,
-                Err(e) => return (Some(sh), fuel, Err(Failure::BadModule(e.to_string()))),
+                Err(e) => return (Some(sh), gas, Err(Failure::BadModule(e.to_string()))),
             };
             sh.modules[program] = Some(m.clone());
             m
         }
     };
     let Some(pages) = module.get_export("memory").and_then(|t| t.memory().map(|m| m.minimum())) else {
-        return (Some(sh), fuel, Err(Failure::BadModule("missing memory export".into())));
+        return (Some(sh), gas, Err(Failure::BadModule("missing memory export".into())));
     };
-    let Ok(f) = take(fuel, fuel::MEM_PAGE.saturating_mul(pages)) else { return (Some(sh), 0, Err(Failure::OutOfFuel)) };
-    fuel = f;
+    let Ok(f) = take(gas, gas::MEM_PAGE.saturating_mul(pages)) else { return (Some(sh), 0, Err(Failure::OutOfGas)) };
+    gas = f;
     sh.stack.push(id);
     let frame = Frame { sh: Some(sh), program: id, map, writable, signers, input, depth, limits: store_limits() };
     let mut store = Store::new(&rt.engine, frame);
     store.limiter(|f| &mut f.limits);
     let r = (|| -> Result<(), Failure> {
-        store.set_fuel(fuel).map_err(|e| Failure::Trap(e.to_string()))?;
+        store.set_fuel(gas).map_err(|e| Failure::Trap(e.to_string()))?;
         let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| match classify(&e) {
             Failure::Trap(m) => Failure::BadModule(m),
             f => f,
@@ -383,7 +387,7 @@ fn charge(c: &mut C<'_>, n: u64) -> Result<(), Error> {
     let f = c.get_fuel()?;
     if f < n {
         c.set_fuel(0)?;
-        return Err(fail(Failure::OutOfFuel));
+        return Err(fail(Failure::OutOfGas));
     }
     c.set_fuel(f - n)
 }
@@ -475,11 +479,11 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "input_read", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
             let input = c.data().input.clone();
-            charge(&mut c, fuel::HOST_BASE + per_bytes(input.len()))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(input.len()))?;
             write(&mut c, dst, &input)
         })?;
         l.func_wrap(m, "program_id", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let id = c.data().program;
             write(&mut c, dst, id.as_bytes())
         })?;
@@ -487,17 +491,17 @@ fn runtime() -> Runtime {
             i32::try_from(c.data().map.len()).map_err(|_| fail(Failure::Internal("count")))
         })?;
         l.func_wrap(m, "account_id", |mut c: C<'_>, i: i32, dst: i32| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let id = slot(&c, i)?.id;
             write(&mut c, dst, id.as_bytes())
         })?;
         l.func_wrap(m, "account_owner", |mut c: C<'_>, i: i32, dst: i32| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let o = existing(&c, i)?.owner;
             write(&mut c, dst, o.as_bytes())
         })?;
         l.func_wrap(m, "account_flags", |mut c: C<'_>, i: i32| -> Result<i32, Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let s = slot(&c, i)?;
             let w = c.data().writable.get(uz(i)).copied().unwrap_or(false);
             let signer = c.data().signers.binary_search(&s.id).is_ok();
@@ -507,18 +511,18 @@ fn runtime() -> Runtime {
                 | (i32::from(signer) << 3))
         })?;
         l.func_wrap(m, "account_balance", |mut c: C<'_>, i: i32| -> Result<i64, Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let b = slot(&c, i)?.account.as_ref().map_or(0, |a| a.balance);
             i64::try_from(b).map_err(|_| fail(Failure::Internal("balance")))
         })?;
         l.func_wrap(m, "account_len", |mut c: C<'_>, i: i32| -> Result<i32, Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let n = slot(&c, i)?.account.as_ref().map_or(0, |a| a.data.len());
             i32::try_from(n).map_err(|_| fail(Failure::Internal("len")))
         })?;
         l.func_wrap(m, "account_read", |mut c: C<'_>, i: i32, off: i32, dst: i32, len: i32| -> Result<(), Error> {
             let len = len_ok(len, MAX_ACCOUNT_DATA, "read too large")?;
-            charge(&mut c, fuel::HOST_BASE + per_bytes(len))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(len))?;
             let a = existing(&c, i)?;
             let off = uz(off);
             let bytes = a.data.get(off..off.saturating_add(len)).ok_or_else(|| fail(Failure::Access("read past end of account data")))?.to_vec();
@@ -526,7 +530,7 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "account_write", |mut c: C<'_>, i: i32, off: i32, src: i32, len: i32| -> Result<(), Error> {
             let len = len_ok(len, MAX_ACCOUNT_DATA, "write too large")?;
-            charge(&mut c, fuel::HOST_BASE + per_bytes(len))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(len))?;
             let g = mutable(&c, i)?;
             let bytes = read(&c, src, len)?;
             let off = uz(off);
@@ -539,12 +543,12 @@ fn runtime() -> Runtime {
             let n = len_ok(new_len, MAX_ACCOUNT_DATA, "account data too large")?;
             let g = mutable(&c, i)?;
             let grow = n.saturating_sub(existing(&c, i)?.data.len());
-            charge(&mut c, fuel::HOST_BASE + per_bytes(grow))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(grow))?;
             account_mut(&mut c, g)?.data.resize(n, 0);
             Ok(())
         })?;
         l.func_wrap(m, "transfer", |mut c: C<'_>, from: i32, to: i32, x: i64| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let x = amount(x)?;
             let gf = mutable(&c, from)?;
             if !c.data().writable.get(uz(to)).copied().unwrap_or(false) {
@@ -564,7 +568,7 @@ fn runtime() -> Runtime {
             Ok(())
         })?;
         l.func_wrap(m, "withdraw", |mut c: C<'_>, from: i32, addr: i32, x: i64| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let x = amount(x)?;
             let g = mutable(&c, from)?;
             let to = Address(id_from(&read(&c, addr, ID_LEN)?));
@@ -579,7 +583,7 @@ fn runtime() -> Runtime {
         l.func_wrap(m, "pda_create", |mut c: C<'_>, i: i32, seeds: i32, seeds_len: i32, space: i32| -> Result<(), Error> {
             let sl = len_ok(seeds_len, 1 + crate::MAX_SEEDS * (1 + crate::MAX_SEED_LEN), "seeds too long")?;
             let space = len_ok(space, MAX_ACCOUNT_DATA, "account data too large")?;
-            charge(&mut c, fuel::PDA_CREATE + per_bytes(space) + fuel::hash_bytes(sl))?;
+            charge(&mut c, gas::PDA_CREATE + per_bytes(space) + gas::hash_bytes(sl))?;
             if !c.data().writable.get(uz(i)).copied().unwrap_or(false) {
                 return Err(fail(Failure::Access("account is not writable")));
             }
@@ -602,7 +606,7 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "pda_derive", |mut c: C<'_>, prog: i32, seeds: i32, seeds_len: i32, dst: i32| -> Result<(), Error> {
             let sl = len_ok(seeds_len, 1 + crate::MAX_SEEDS * (1 + crate::MAX_SEED_LEN), "seeds too long")?;
-            charge(&mut c, fuel::HASH_BASE + fuel::hash_bytes(sl))?;
+            charge(&mut c, gas::HASH_BASE + gas::hash_bytes(sl))?;
             let p = id_from(&read(&c, prog, ID_LEN)?);
             let id = pda(&p, &read(&c, seeds, sl)?).map_err(|e| fail(Failure::Access(e)))?;
             write(&mut c, dst, id.as_bytes())
@@ -611,7 +615,7 @@ fn runtime() -> Runtime {
             i32::try_from(c.data().signers.len()).map_err(|_| fail(Failure::Internal("signers")))
         })?;
         l.func_wrap(m, "signer", |mut c: C<'_>, k: i32, dst: i32| -> Result<(), Error> {
-            charge(&mut c, fuel::HOST_BASE)?;
+            charge(&mut c, gas::HOST_BASE)?;
             let s = *c.data().signers.get(uz(k)).ok_or_else(|| fail(Failure::Access("signer index out of range")))?;
             write(&mut c, dst, s.as_bytes())
         })?;
@@ -627,7 +631,7 @@ fn runtime() -> Runtime {
         l.func_wrap(m, "sha384", |mut c: C<'_>, dom: i32, dom_len: i32, src: i32, len: i32, dst: i32| -> Result<(), Error> {
             let dl = len_ok(dom_len, MAX_HASH_DOMAIN, "hash domain too long")?;
             let n = len_ok(len, MAX_MEMORY_BYTES, "hash input too large")?;
-            charge(&mut c, fuel::HASH_BASE + fuel::hash_bytes(dl + n))?;
+            charge(&mut c, gas::HASH_BASE + gas::hash_bytes(dl + n))?;
             let d = read(&c, dom, dl)?;
             let data = read(&c, src, n)?;
             let mut h = TaggedHasher::new(domain::CONTRACT_HASH);
@@ -635,7 +639,7 @@ fn runtime() -> Runtime {
             write(&mut c, dst, h.finalize().as_bytes())
         })?;
         l.func_wrap(m, "verify_mldsa", |mut c: C<'_>, pk: i32, msg: i32, sig: i32| -> Result<i32, Error> {
-            charge(&mut c, fuel::MLDSA_VERIFY)?;
+            charge(&mut c, gas::MLDSA_VERIFY)?;
             let pk = read(&c, pk, bombyx_crypto::PUBLIC_KEY_LEN)?;
             let msg = read(&c, msg, 48)?;
             let sig = read(&c, sig, bombyx_crypto::SIGNATURE_LEN)?;
@@ -646,7 +650,7 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "log", |mut c: C<'_>, src: i32, len: i32| -> Result<(), Error> {
             let n = len_ok(len, MAX_LOG_BYTES, "log too large")?;
-            charge(&mut c, fuel::HOST_BASE + per_bytes(n))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(n))?;
             if sh(&c)?.log_bytes + n > MAX_LOG_BYTES {
                 return Err(fail(Failure::Limit("log bytes exceeded")));
             }
@@ -662,7 +666,7 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "set_return", |mut c: C<'_>, src: i32, len: i32| -> Result<(), Error> {
             let n = len_ok(len, MAX_RETURN, "return data too large")?;
-            charge(&mut c, fuel::HOST_BASE + per_bytes(n))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(n))?;
             let b = read(&c, src, n)?;
             sh_mut(&mut c)?.ret = b;
             Ok(())
@@ -672,7 +676,7 @@ fn runtime() -> Runtime {
         })?;
         l.func_wrap(m, "return_read", |mut c: C<'_>, dst: i32| -> Result<(), Error> {
             let b = sh(&c)?.ret.clone();
-            charge(&mut c, fuel::HOST_BASE + per_bytes(b.len()))?;
+            charge(&mut c, gas::HOST_BASE + per_bytes(b.len()))?;
             write(&mut c, dst, &b)
         })?;
         l.func_wrap(m, "abort", |_c: C<'_>, code: i32| -> Result<(), Error> { Err(fail(Failure::Abort(code))) })?;
@@ -698,7 +702,7 @@ fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32,
     let metas = read(&c, metas, 2 * n)?;
     let input = read(&c, data, dl)?;
     let seeds = read(&c, seeds, sl)?;
-    charge(&mut c, per_bytes(dl) + fuel::hash_bytes(sl))?;
+    charge(&mut c, per_bytes(dl) + gas::hash_bytes(sl))?;
     let mut map = Vec::with_capacity(n);
     let mut writable = Vec::with_capacity(n);
     for p in metas.chunks_exact(2) {
@@ -728,7 +732,7 @@ fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32,
         for _ in 0..m {
             let rest = seeds.get(at..).unwrap_or(&[]);
             let l = crate::account::seeds_len(rest).map_err(|e| fail(Failure::Access(e)))?;
-            charge(&mut c, fuel::HASH_BASE)?;
+            charge(&mut c, gas::HASH_BASE)?;
             signers.push(pda(&c.data().program, &rest[..l]).map_err(|e| fail(Failure::Access(e)))?);
             at += l;
         }
@@ -741,10 +745,10 @@ fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32,
     if signers.len() > MAX_SIGNERS {
         return Err(fail(Failure::Limit("too many signers")));
     }
-    let fuel = c.get_fuel()?;
+    let gas = c.get_fuel()?;
     let mut shared = c.data_mut().sh.take().ok_or_else(|| fail(Failure::Internal("state lost")))?;
     shared.ret.clear();
-    let (back, left, r) = run_frame(shared, gp, map, writable, signers, input, fuel, depth);
+    let (back, left, r) = run_frame(shared, gp, map, writable, signers, input, gas, depth);
     c.data_mut().sh = back;
     c.set_fuel(left)?;
     if c.data().sh.is_none() {

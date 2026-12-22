@@ -1,6 +1,6 @@
 use bombyx_crypto::{Address, Keypair};
 use bombyx_primitives::{Amount, Hash32, Hash48};
-use bombyx_tx::contract::{MIN_FUEL_PRICE, deploy_fuel};
+use bombyx_tx::contract::{MIN_GAS_PRICE, deploy_gas};
 use bombyx_tx::{AccountMeta, CallBody, ChainId, Deposit, OutPoint, Transaction, TxIn, TxOut, placeholder_witness, sign_inputs};
 use bombyx_vm::{LoaderIx, deploy_deposit, loader_id, program_meta_id, validate_code};
 
@@ -26,8 +26,8 @@ impl Default for FeePolicy {
 pub fn build_deploy(chain: &ChainId, coins: &[Coin<'_>], change: Address, code: Vec<u8>, fee: FeePolicy) -> Result<(Transaction, u64)> {
     validate_code(&code).map_err(|e| format!("code rejected: {e}"))?;
     let locked = deploy_deposit(code.len());
-    let fuel_fee = deploy_fuel(code.len()).checked_mul(MIN_FUEL_PRICE).ok_or("fuel fee overflow")?;
-    fund(chain, coins, &[], change, locked, fuel_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs })
+    let gas_fee = deploy_gas(code.len()).checked_mul(MIN_GAS_PRICE).ok_or("gas fee overflow")?;
+    fund(chain, coins, &[], change, locked, gas_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs })
 }
 
 pub fn build_call(
@@ -39,8 +39,8 @@ pub fn build_call(
     fee: FeePolicy,
 ) -> Result<(Transaction, u64)> {
     let locked = body.deposit_amount().atoms();
-    let fuel_fee = body.fuel_limit.checked_mul(body.fuel_price).ok_or("fuel fee overflow")?;
-    fund(chain, coins, cosigners, change, locked, fuel_fee, fee, |funding, outputs| Transaction::Call { funding, call: body.clone(), outputs })
+    let gas_fee = body.gas_limit.checked_mul(body.gas_price).ok_or("gas fee overflow")?;
+    fund(chain, coins, cosigners, change, locked, gas_fee, fee, |funding, outputs| Transaction::Call { funding, call: body.clone(), outputs })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -50,7 +50,7 @@ fn fund(
     cosigners: &[Coin<'_>],
     change: Address,
     locked: u64,
-    fuel_fee: u64,
+    gas_fee: u64,
     fee: FeePolicy,
     make: impl Fn(Vec<TxIn>, Vec<TxOut>) -> Transaction,
 ) -> Result<(Transaction, u64)> {
@@ -98,10 +98,10 @@ fn fund(
     let byte_fee = |tx: &Transaction| -> Result<u64> {
         u64::try_from(tx.encode().len()).ok().and_then(|n| n.checked_mul(rate)).ok_or_else(|| "fee overflow".to_string())
     };
-    let mut fee = fuel_fee;
+    let mut fee = gas_fee;
     for _ in 0..4 {
         let tx = build(fee)?;
-        let want = fuel_fee.checked_add(byte_fee(&tx)?).ok_or("fee overflow")?;
+        let want = gas_fee.checked_add(byte_fee(&tx)?).ok_or("fee overflow")?;
         if want <= fee {
             return Ok((tx, fee));
         }
@@ -142,8 +142,8 @@ pub fn loader_body(ix: &LoaderIx, deposit: u64) -> Result<CallBody> {
         accounts: vec![AccountMeta { id: program_meta_id(ix.program()), writable: true }],
         data: ix.encode(),
         deposit: (deposit > 0).then(|| Amount::from_atoms(deposit).map(|amount| Deposit { account: 0, amount })).transpose().map_err(|e| e.to_string())?,
-        fuel_limit: 0,
-        fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE,
+        gas_limit: 0,
+        gas_price: bombyx_tx::contract::MIN_GAS_PRICE,
     })
 }
 
@@ -162,7 +162,7 @@ pub fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) 
         "program": body.program.to_string(),
         "accounts": accounts,
         "data_hex": hex::encode(&body.data),
-        "fuel": body.fuel_limit,
+        "gas": body.gas_limit,
         "signers": signers.iter().map(|a| a.0.to_string()).collect::<Vec<_>>(),
     });
     if let Some(d) = &body.deposit {
@@ -171,11 +171,11 @@ pub fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) 
     rpc.call("simulatecall", p)
 }
 
-pub fn fit_fuel(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
-    body.fuel_limit = max;
+pub fn fit_gas(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
+    body.gas_limit = max;
     let sim = simulate(rpc, body, signers)?;
-    let used = sim.get("fuel_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
-    body.fuel_limit = used.saturating_mul(3).div_ceil(2).saturating_add(10_000).min(max);
+    let used = sim.get("gas_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
+    body.gas_limit = used.saturating_mul(3).div_ceil(2).saturating_add(10_000).min(max);
     Ok(sim)
 }
 
@@ -223,8 +223,8 @@ mod tests {
             program: Hash32([7; 32]),
             accounts: vec![AccountMeta { id: Hash32([8; 32]), writable: true }],
             data: vec![1, 2, 3],
-            fuel_limit: 100_000,
-            fuel_price: MIN_FUEL_PRICE,
+            gas_limit: 100_000,
+            gas_price: MIN_GAS_PRICE,
             deposit: (deposit > 0).then(|| bombyx_tx::Deposit { account: 0, amount: Amount::from_atoms(deposit).unwrap() }),
         }
     }
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(funding.iter().map(|i| i.prev.txid.0[0]).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(outputs[0], cos[0].1);
         let size = u64::try_from(tx.encode().len()).unwrap();
-        assert!(fee >= 100_000 * MIN_FUEL_PRICE + size * 3);
+        assert!(fee >= 100_000 * MIN_GAS_PRICE + size * 3);
         assert_eq!(outputs[1], TxOut::pay(Amount::from_atoms(2_300_000 - 250_000 - fee).unwrap(), change));
         let (_, f) = build_call(&chain, &coins, &[], change, body(0), FeePolicy::Fixed(400_000)).unwrap();
         assert_eq!(f, 400_000);

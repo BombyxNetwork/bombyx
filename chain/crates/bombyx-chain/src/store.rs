@@ -101,7 +101,7 @@ pub struct TIndexEntry {
     pub fees: u64,
     pub seat: Hash48,
     pub pay_bytes: u32,
-    pub fuel: u64,
+    pub gas: u64,
     pub seq: u64,
     pub status: Status,
 }
@@ -118,7 +118,7 @@ impl TIndexEntry {
             .u64(self.final_epochs)
             .u64(self.fees)
             .hash(&self.seat)
-            .u32(self.pay_bytes).u64(self.fuel).u64(self.seq).u8(self.status as u8);
+            .u32(self.pay_bytes).u64(self.gas).u64(self.seq).u8(self.status as u8);
         w.into_bytes()
     }
 
@@ -134,11 +134,11 @@ impl TIndexEntry {
         let fees = r.u64()?;
         let seat = r.hash()?;
         let pay_bytes = r.u32()?;
-        let fuel = r.u64()?;
+        let gas = r.u64()?;
         let seq = r.u64()?;
         let status = read_status(&mut r)?;
         r.finish()?;
-        Ok(Self { ledger_height, slot, parent, last_mined, mining_height, work, final_epochs, fees, seat, pay_bytes, fuel, seq, status })
+        Ok(Self { ledger_height, slot, parent, last_mined, mining_height, work, final_epochs, fees, seat, pay_bytes, gas, seq, status })
     }
 }
 
@@ -466,7 +466,7 @@ pub fn decode_state_undo(b: &[u8]) -> Result<StateUndo, DecodeError> {
 pub struct ContractReceipt {
     pub tx: u32,
     pub ok: bool,
-    pub fuel_used: u64,
+    pub gas_used: u64,
     pub exit_code: i32,
     pub error: Option<String>,
     pub return_data: Vec<u8>,
@@ -483,7 +483,7 @@ pub const RECEIPTS_FORMAT: u8 = 4;
 pub fn receipt_error(f: &bombyx_vm::Failure) -> String {
     use bombyx_vm::Failure as F;
     let s = match f {
-        F::OutOfFuel => "out_of_fuel".to_string(),
+        F::OutOfGas => "out_of_gas".to_string(),
         F::BadCall(m) => format!("bad_call: {m}"),
         F::BadModule(m) => format!("bad_module: {m}"),
         F::Trap(m) => format!("trap: {m}"),
@@ -510,7 +510,7 @@ pub fn encode_receipts(rs: &[ContractReceipt]) -> Vec<u8> {
     for r in rs {
         w.u32(r.tx)
             .u8(u8::from(r.ok))
-            .u64(r.fuel_used)
+            .u64(r.gas_used)
             .u32(u32::from_be_bytes(r.exit_code.to_be_bytes()))
             .bytes(r.error.as_deref().unwrap_or("").as_bytes())
             .bytes(&r.return_data)
@@ -543,7 +543,7 @@ pub fn decode_receipts(b: &[u8]) -> Result<Vec<ContractReceipt>, DecodeError> {
             1 => true,
             _ => return Err(DecodeError::Invalid("receipt flag")),
         };
-        let fuel_used = r.u64()?;
+        let gas_used = r.u64()?;
         let exit_code = i32::from_be_bytes(r.u32()?.to_be_bytes());
         let error = std::str::from_utf8(r.bytes("error", MAX_RECEIPT_ERROR)?).map_err(|_| DecodeError::Invalid("receipt error utf-8"))?;
         if ok != error.is_empty() || (ok && exit_code != 0) {
@@ -562,7 +562,7 @@ pub fn decode_receipts(b: &[u8]) -> Result<Vec<ContractReceipt>, DecodeError> {
             let program = r.id()?;
             logs.push(bombyx_vm::Log { program, data: r.bytes("log", bombyx_vm::MAX_LOG_BYTES)?.to_vec() });
         }
-        v.push(ContractReceipt { tx, ok, fuel_used, exit_code, error, return_data, appended, logs });
+        v.push(ContractReceipt { tx, ok, gas_used, exit_code, error, return_data, appended, logs });
     }
     r.finish()?;
     Ok(v)

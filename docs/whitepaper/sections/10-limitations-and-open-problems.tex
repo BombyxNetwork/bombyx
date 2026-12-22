@@ -5,9 +5,11 @@ Items 1--3 are preconditions for a mainnet.
 \begin{enumerate}
   \item \textbf{FRI soundness.} The general conjectures behind the nominal FRI
         figure have been refuted~\cite{crites2025,diamond2025}. In the Johnson
-        regime the same parameters give about 110 classical bits. The remedy,
-        if a higher proven level is required, is more queries and a larger
-        certificate.
+        regime the same parameters give about 109 classical bits, which we
+        accept on the time-bound argument of \cref{sec:security}. A higher
+        proven level needs more queries: 77 outer queries would roughly double
+        the certificate. The argument must be revisited if the block interval
+        grows well beyond minutes.
   \item \textbf{Poseidon under quantum attack.} The Poseidon instance was sized
         for 128 classical bits against algebraic attacks. Whether quantum
         algorithms speed up those attacks has not been assessed.

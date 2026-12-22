@@ -321,8 +321,9 @@ test networks use $S=120$\,s and $\lambda=1$\,h. The mainnet half-life will be s
 
 \subsection{Issuance}\label{sec:pouw-issuance}
 
-All new coins come from proof of useful work, with no pre-mine. The candidate
-schedule pays nothing at genesis and, for $h\ge1$,
+Supply has two parts: a one-time genesis allocation and mining. After genesis,
+all new coins come from proof of useful work. The genesis block pays no mining
+reward; the mining schedule is, for $h\ge1$,
 \[
 \mathit{era}(h) = \Bigl\lfloor\frac{h-1}{262\,800}\Bigr\rfloor,\qquad
 \mathit{reward}(h) = \begin{cases}
@@ -340,6 +341,14 @@ inference volume never changes issuance. Cumulative issuance is about
 2.63 million \bomx{} after era~0 and 12.01 million after era~10, and grows by
 262{,}800 \bomx{} per era from then on (\cref{fig:issuance}). The schedule is
 the candidate for mainnet.
+
+The genesis block allocates 5 million \bomx{}, about 30\% of supply at the end
+of era~10: 1.5 million to the team, 1.5 million to investors, 1 million to the
+ecosystem and foundation, and 1 million to an airdrop. Team and investor
+outputs cannot be spent during era~0 and then unlock monthly over three and two
+eras respectively. Locks are native outputs that every full node checks against
+mining height, not contract escrow. The airdrop is claimed by Bombyx address
+against a published Merkle root.
 
 \input{figures/fig-issuance}
 

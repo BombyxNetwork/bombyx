@@ -342,7 +342,7 @@ struct Core {
     rejects: HashSet<Hash48>,
     req: HashMap<InvItem, u64>,
     sh: Arc<Shared>,
-    verbose: bool,
+    verbose: Option<String>,
     book: AddrBook,
     book_path: Option<PathBuf>,
     book_saved: Instant,
@@ -373,8 +373,8 @@ fn cacheable(e: &MempoolError) -> bool {
 
 impl Core {
     fn log(&self, s: impl FnOnce() -> String) {
-        if self.verbose {
-            eprintln!("[net] {}", s());
+        if let Some(tag) = &self.verbose {
+            eprintln!("[net{tag}] {}", s());
         }
     }
 
@@ -1228,7 +1228,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         rejects: HashSet::new(),
         req: HashMap::new(),
         sh,
-        verbose: cfg.verbose,
+        verbose: cfg.verbose.then(|| cfg.listen.map(|a| format!(" {}", a.port())).unwrap_or_default()),
         book,
         book_path: cfg.addr_book.clone(),
         book_saved: Instant::now(),

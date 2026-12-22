@@ -50,7 +50,7 @@ fn data_account(tag: &str, owner: Hash32, data: Vec<u8>, extra: u64, writable: b
 }
 
 fn call(slots: Vec<Slot>, input: Vec<u8>, signers: Vec<Hash32>) -> Outcome {
-    execute(Call { slots, program: 0, input, signers, deposit: None, fuel_limit: 10_000_000, env: Env { height: 7, mining_height: 7, time: 1_700_000_000 } })
+    execute(Call { slots, program: 0, input, signers, deposit: None, gas_limit: 10_000_000, env: Env { height: 7, mining_height: 7, time: 1_700_000_000 } })
 }
 
 fn data(o: &Outcome, i: usize) -> &[u8] {
@@ -73,10 +73,10 @@ fn counter_runs_and_is_deterministic() {
     }
     let code_len = slots[0].account.as_ref().unwrap().data.len() as u64;
     let fixed = 10_000 + 2 * 4_000 + code_len.div_ceil(4) + 2 + 20_000 + code_len.div_ceil(4) + 28 * code_len + 2 * 1_024 + (120_000 + 10 * (45 + 8));
-    assert_eq!(o.fuel_used - fixed, COUNTER_EXEC_FUEL, "fuel used {}", o.fuel_used);
+    assert_eq!(o.gas_used - fixed, COUNTER_EXEC_GAS, "gas used {}", o.gas_used);
 }
 
-const COUNTER_EXEC_FUEL: u64 = 130;
+const COUNTER_EXEC_GAS: u64 = 130;
 
 #[test]
 fn permissions_and_rollback() {
@@ -95,11 +95,11 @@ fn permissions_and_rollback() {
 }
 
 #[test]
-fn out_of_fuel() {
+fn out_of_gas() {
     let p = program("loop", wasm(r#"(func (export "entrypoint") (result i32) (loop $l (br $l)) (i32.const 0))"#));
-    let o = execute(Call { slots: vec![p], program: 0, input: vec![], signers: vec![], deposit: None, fuel_limit: 50_000, env: Env::default() });
-    assert_eq!(o.result, Err(Failure::OutOfFuel));
-    assert_eq!(o.fuel_used, 50_000);
+    let o = execute(Call { slots: vec![p], program: 0, input: vec![], signers: vec![], deposit: None, gas_limit: 50_000, env: Env::default() });
+    assert_eq!(o.result, Err(Failure::OutOfGas));
+    assert_eq!(o.gas_used, 50_000);
 }
 
 #[test]
@@ -419,8 +419,8 @@ fn log_count_is_capped() {
     assert_eq!((o.result, o.logs.len()), (Ok(()), 256));
 }
 
-fn exec(slots: Vec<Slot>, input: Vec<u8>, deposit: Option<(usize, u64)>, fuel_limit: u64) -> Outcome {
-    execute(Call { slots, program: 0, input, signers: vec![], deposit, fuel_limit, env: Env::default() })
+fn exec(slots: Vec<Slot>, input: Vec<u8>, deposit: Option<(usize, u64)>, gas_limit: u64) -> Outcome {
+    execute(Call { slots, program: 0, input, signers: vec![], deposit, gas_limit, env: Env::default() })
 }
 
 #[test]
@@ -433,10 +433,10 @@ fn intrinsic_fee_covers_account_loading() {
     let code_len = p.account.as_ref().unwrap().data.len() as u64;
     let intrinsic = 10_000 + 32 * 4_000 + code_len.div_ceil(4) + 31 * 16_384;
     let o = exec(slots.clone(), vec![], None, intrinsic - 1);
-    assert_eq!((o.result, o.fuel_used), (Err(Failure::OutOfFuel), intrinsic - 1));
+    assert_eq!((o.result, o.gas_used), (Err(Failure::OutOfGas), intrinsic - 1));
     assert_eq!(o.slots, slots);
     let o = exec(slots, vec![], None, intrinsic);
-    assert_eq!((o.result, o.fuel_used), (Err(Failure::OutOfFuel), intrinsic));
+    assert_eq!((o.result, o.gas_used), (Err(Failure::OutOfGas), intrinsic));
 }
 
 #[test]
@@ -445,13 +445,13 @@ fn write_back_fee_scales_with_account_size() {
     let run = |len: usize| {
         let o = call(vec![p.clone(), data_account("c", p.id, vec![0; len], 0, true)], vec![], vec![]);
         assert_eq!(o.result, Ok(()));
-        o.fuel_used
+        o.gas_used
     };
     let grow = 65_536 - 8;
     assert_eq!(run(65_536) - run(8), 10 * grow + (65_536u64.div_ceil(4) - 2));
     let small = run(8);
     let o = exec(vec![p.clone(), data_account("c", p.id, vec![0; 8], 0, true)], vec![], None, small - 1);
-    assert_eq!(o.result, Err(Failure::OutOfFuel));
+    assert_eq!(o.result, Err(Failure::OutOfGas));
     assert_eq!(o.slots[1].account.as_ref().unwrap().data, vec![0; 8]);
 }
 
@@ -476,7 +476,7 @@ fn cpi_reuses_compiled_module_and_charges_frames() {
     let run = |n: u8| {
         let o = call(vec![caller.clone(), callee.clone()], vec![n], vec![]);
         assert_eq!(o.result, Ok(()));
-        o.fuel_used
+        o.gas_used
     };
     let (f0, f1, f2, f3) = (run(0), run(1), run(2), run(3));
     let first = f1 - f0;
@@ -546,7 +546,7 @@ fn block_env_is_readable() {
     .unwrap();
     let p = program("env", code);
     let slots = vec![p.clone(), data_account("e", p.id, vec![0; 24], 0, true)];
-    let o = execute(Call { slots, program: 0, input: vec![], signers: vec![], deposit: None, fuel_limit: 10_000_000, env: Env { height: 9, mining_height: 4, time: 1_800_000_000 } });
+    let o = execute(Call { slots, program: 0, input: vec![], signers: vec![], deposit: None, gas_limit: 10_000_000, env: Env { height: 9, mining_height: 4, time: 1_800_000_000 } });
     assert_eq!(o.result, Ok(()));
     let d = data(&o, 1);
     assert_eq!(u64::from_le_bytes(d[..8].try_into().unwrap()), 9);

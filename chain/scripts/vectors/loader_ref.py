@@ -23,7 +23,7 @@ def deploy_deposit(n: int) -> int:
     return min_balance(n) + min_balance(33)
 
 
-def deploy_fuel(n: int) -> int:
+def deploy_gas(n: int) -> int:
     return 28 * n + write(n) + write(33)
 
 
@@ -49,4 +49,4 @@ print("ix_set_auth     ", set_authority(prog, auth).hex())
 print("ix_renounce     ", set_authority(prog, None).hex())
 for n in (0, 100, 4096):
     print(f"deploy_deposit {n:<5}", deploy_deposit(n))
-    print(f"deploy_fuel    {n:<5}", deploy_fuel(n))
+    print(f"deploy_gas    {n:<5}", deploy_gas(n))

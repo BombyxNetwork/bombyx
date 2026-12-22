@@ -12,6 +12,7 @@ const MAX_TOKEN_LIMIT: u64 = 1 << 20;
 const MAX_MESSAGES: usize = 256;
 const MAX_CUSTOM_ID: usize = 64;
 const MAX_STOP: usize = 4;
+pub const MAX_SCHEMA_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -214,6 +215,33 @@ fn exact_keys(o: &Map<String, Value>, keys: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
+fn response_format(v: &Value) -> Result<()> {
+    let o = v.as_object().ok_or("response_format must be an object")?;
+    match o.get("type").and_then(Value::as_str) {
+        Some("text" | "json_object") => exact_keys(o, &["type"], "response_format"),
+        Some("json_schema") => {
+            exact_keys(o, &["type", "json_schema"], "response_format")?;
+            let s = o["json_schema"].as_object().ok_or("response_format.json_schema must be an object")?;
+            if s.keys().any(|k| !matches!(k.as_str(), "name" | "schema" | "description" | "strict")) {
+                return Err("response_format.json_schema: keys must be name, schema, and optionally description, strict".into());
+            }
+            let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return Err("response_format.json_schema.name must be 1..=64 characters of [A-Za-z0-9_-]".into());
+            }
+            let schema = s.get("schema").filter(|v| v.is_object()).ok_or("response_format.json_schema.schema must be an object")?;
+            if serde_json::to_vec(schema).map_err(|e| e.to_string())?.len() > MAX_SCHEMA_BYTES {
+                return Err(format!("response_format.json_schema.schema exceeds {MAX_SCHEMA_BYTES} bytes"));
+            }
+            if s.get("description").is_some_and(|d| !d.is_string()) || s.get("strict").is_some_and(|d| !d.is_boolean()) {
+                return Err("response_format.json_schema: description must be a string and strict a boolean".into());
+            }
+            Ok(())
+        }
+        _ => Err("response_format.type must be text, json_object or json_schema".into()),
+    }
+}
+
 fn custom_id(v: Option<&Value>) -> Option<&str> {
     v.and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= MAX_CUSTOM_ID && s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
 }
@@ -244,7 +272,8 @@ impl Meter {
             return Err(at("method must be POST and url /v1/chat/completions"));
         }
         let body = o.get("body").and_then(Value::as_object).ok_or_else(|| at("body must be an object"))?;
-        const ALLOWED: [&str; 8] = ["model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "stop"];
+        const ALLOWED: [&str; 9] =
+            ["model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "stop", "response_format"];
         if let Some(k) = body.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
             return Err(at(&format!("body key {k:?} is not supported")));
         }
@@ -271,6 +300,9 @@ impl Meter {
             if !ok {
                 return Err(at("stop must be a string or an array of at most 4 strings"));
             }
+        }
+        if let Some(f) = body.get("response_format") {
+            response_format(f).map_err(|e| at(&e))?;
         }
         let msgs = body.get("messages").and_then(Value::as_array).ok_or_else(|| at("messages must be an array"))?;
         if msgs.is_empty() || msgs.len() > MAX_MESSAGES {

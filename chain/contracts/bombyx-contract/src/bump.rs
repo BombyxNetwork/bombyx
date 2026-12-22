@@ -3,7 +3,7 @@
 //! Each call runs in a fresh instance whose memory is discarded when the call ends, so nothing is reclaimed: `dealloc` is a no-op
 //! and `realloc` uses the default "allocate a new block + copy". The heap starts at the end of linear memory at instantiation and
 //! grows with `memory.grow` on demand, never overlapping the data segments or stack; once the memory limit (4 MiB in the executor) is exhausted, allocation fails → `handle_alloc_error` → panic → abort.
-//! `memory.grow` consumes fuel, so heavy allocation is charged in fuel as usual.
+//! `memory.grow` consumes gas, so heavy allocation is charged in gas as usual.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;

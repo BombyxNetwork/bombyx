@@ -40,7 +40,7 @@ The PoUW node, miner and inference worker are in [mining](https://github.com/Bom
 | `bombyx-consensus` | Block header, block ID, work certificates and verification, network parameters, genesis |
 | `bombyx-pouw` | Consensus binding of PoUW work certificates |
 | `bombyx-orders` | Order escrow and bond state transitions and fee splits |
-| `bombyx-vm` | wasmi contract executor, fuel metering, host functions |
+| `bombyx-vm` | wasmi contract executor, gas metering, host functions |
 | `bombyx-chain` | redb storage, contextual validation, chain selection and atomic reorgs, contract state, pruning |
 | `bombyx-channel` | ML-KEM-768 encrypted transport for P2P and service connections |
 | `bombyx-net` | P2P networking, mempool, peer discovery |

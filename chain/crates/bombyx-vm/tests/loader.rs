@@ -2,7 +2,7 @@
 
 use bombyx_crypto::Address;
 use bombyx_primitives::{Hash32, tagged_hash32};
-use bombyx_vm::fuel::{self, per_bytes};
+use bombyx_vm::gas::{self, per_bytes};
 use bombyx_vm::{
     ACCOUNT_FIXED_LEN, Account, Call, Env, Failure, LoaderIx, Meta, Outcome, Slot, deploy_deposit, execute, loader_id, min_balance,
     program_meta_id,
@@ -24,6 +24,10 @@ fn bob() -> Address {
     Address(h(0x33))
 }
 
+fn slots_intrinsic(slots: &[Slot]) -> u64 {
+    slots.iter().map(|s| gas::ACCOUNT_LOAD + per_bytes(s.account.as_ref().map_or(0, |a| a.data.len()))).sum::<u64>() + gas::CALL_BASE
+}
+
 fn loader_slot() -> Slot {
     Slot { id: loader_id(), account: None, writable: false }
 }
@@ -38,14 +42,14 @@ fn fresh() -> Meta {
     Meta { authority: Some(alice()), idl: vec![] }
 }
 
-fn run(slots: Vec<Slot>, ix: &LoaderIx, signers: &[Address], deposit: Option<u64>, fuel_limit: u64) -> Outcome {
+fn run(slots: Vec<Slot>, ix: &LoaderIx, signers: &[Address], deposit: Option<u64>, gas_limit: u64) -> Outcome {
     execute(Call {
         slots,
         program: 0,
         input: ix.encode(),
         signers: signers.iter().map(|a| a.0).collect(),
         deposit: deposit.map(|d| (1, d)),
-        fuel_limit,
+        gas_limit,
         env: Env::default(),
     })
 }
@@ -59,7 +63,7 @@ fn meta_of(o: &Outcome) -> Meta {
 }
 
 fn intrinsic(meta_len: usize) -> u64 {
-    fuel::CALL_BASE + 2 * fuel::ACCOUNT_LOAD + per_bytes(meta_len)
+    gas::CALL_BASE + 2 * gas::ACCOUNT_LOAD + per_bytes(meta_len)
 }
 
 #[test]
@@ -119,7 +123,7 @@ fn set_and_clear_idl_with_deposit_and_refund() {
     let acc = o.slots[1].account.clone().unwrap();
     assert_eq!((acc.owner, acc.balance, acc.executable), (loader_id(), min_balance(33 + idl.len()), false));
     assert_eq!(o.withdrawals, vec![(alice(), 7)]);
-    assert_eq!(o.fuel_used, intrinsic(33) + fuel::account_write(ACCOUNT_FIXED_LEN + 33 + idl.len()));
+    assert_eq!(o.gas_used, intrinsic(33) + gas::account_write(ACCOUNT_FIXED_LEN + 33 + idl.len()));
     assert_eq!(o.slots[0], loader_slot());
 
     let cur = Meta { authority: Some(alice()), idl: idl.to_vec() };
@@ -136,7 +140,7 @@ fn insufficient_deposit_fails_without_changes() {
     let slots = vec![loader_slot(), meta_slot(&fresh(), 0)];
     let o = run(slots.clone(), &set_idl(idl), &[alice()], Some(idl.len() as u64 * 1000 - 1), 10_000_000);
     assert_eq!(o.result, Err(Failure::BelowMinBalance(1)));
-    assert_eq!((o.slots, o.withdrawals, o.fuel_used), (slots.clone(), vec![], intrinsic(33)));
+    assert_eq!((o.slots, o.withdrawals, o.gas_used), (slots.clone(), vec![], intrinsic(33)));
     let o = run(slots, &set_idl(idl), &[alice()], None, 10_000_000);
     assert_eq!(o.result, Err(Failure::BelowMinBalance(1)));
 }
@@ -175,9 +179,10 @@ fn wrong_accounts_are_rejected() {
     let ro = Slot { writable: false, ..good.clone() };
     let other = Slot { id: program_meta_id(&h(0x44)), ..good.clone() };
     for slots in [vec![loader_slot(), ro], vec![loader_slot(), other], vec![loader_slot()], vec![loader_slot(), good.clone(), meta_slot(&fresh(), 1)]] {
+        let expected = slots_intrinsic(&slots);
         let o = run(slots, &set_idl(b""), &[alice()], None, 10_000_000);
         assert!(matches!(o.result, Err(Failure::BadCall(_))), "{:?}", o.result);
-        assert_eq!(o.fuel_used, 0);
+        assert_eq!(o.gas_used, expected);
     }
     let missing = Slot { account: None, ..good.clone() };
     let o = run(vec![loader_slot(), missing.clone()], &set_idl(b""), &[alice()], Some(min_balance(33)), 10_000_000);
@@ -200,7 +205,7 @@ fn wrong_accounts_are_rejected() {
         input: set_idl(b"").encode(),
         signers: vec![alice().0],
         deposit: Some((1, 5)),
-        fuel_limit: 10_000_000,
+        gas_limit: 10_000_000,
         env: Env::default(),
     });
     assert!(matches!(o.result, Err(Failure::BadCall(_))));
@@ -210,7 +215,7 @@ fn wrong_accounts_are_rejected() {
         input: set_idl(b"").encode(),
         signers: vec![alice().0],
         deposit: Some((0, 5)),
-        fuel_limit: 10_000_000,
+        gas_limit: 10_000_000,
         env: Env::default(),
     });
     o.result.unwrap();
@@ -222,11 +227,11 @@ fn malformed_and_oversized_instructions() {
     let slots = vec![loader_slot(), meta_slot(&fresh(), 0)];
     let mut input = LoaderIx::SetAuthority { program: prog(), authority: None }.encode();
     input.push(0);
-    let call = |input: Vec<u8>| Call { slots: slots.clone(), program: 0, input, signers: vec![alice().0], deposit: None, fuel_limit: 10_000_000, env: Env::default() };
+    let call = |input: Vec<u8>| Call { slots: slots.clone(), program: 0, input, signers: vec![alice().0], deposit: None, gas_limit: 10_000_000, env: Env::default() };
     for bad in [input, vec![], vec![7; 33]] {
         let o = execute(call(bad));
         assert!(matches!(o.result, Err(Failure::BadCall(_))));
-        assert_eq!(o.fuel_used, 0);
+        assert_eq!(o.gas_used, slots_intrinsic(&slots));
     }
     let big = set_idl(&vec![b'x'; bombyx_vm::MAX_INPUT]).encode();
     assert_eq!(execute(call(big)).result, Err(Failure::BadCall("input too large")));
@@ -237,18 +242,18 @@ fn malformed_and_oversized_instructions() {
 }
 
 #[test]
-fn fuel_limits() {
+fn gas_limits() {
     let idl = b"abcd";
     let slots = vec![loader_slot(), meta_slot(&fresh(), 0)];
-    let write = fuel::account_write(ACCOUNT_FIXED_LEN + 33 + idl.len());
+    let write = gas::account_write(ACCOUNT_FIXED_LEN + 33 + idl.len());
     let base = intrinsic(33);
     let dep = Some(4_000);
     let o = run(slots.clone(), &set_idl(idl), &[alice()], dep, base - 1);
-    assert_eq!((o.result, o.fuel_used), (Err(Failure::OutOfFuel), base - 1));
+    assert_eq!((o.result, o.gas_used), (Err(Failure::OutOfGas), base - 1));
     let o = run(slots.clone(), &set_idl(idl), &[alice()], dep, base + write - 1);
-    assert_eq!((o.result, o.fuel_used, o.slots), (Err(Failure::OutOfFuel), base + write - 1, slots.clone()));
+    assert_eq!((o.result, o.gas_used, o.slots), (Err(Failure::OutOfGas), base + write - 1, slots.clone()));
     let o = run(slots, &set_idl(idl), &[alice()], dep, base + write);
-    assert_eq!((o.result, o.fuel_used), (Ok(()), base + write));
+    assert_eq!((o.result, o.gas_used), (Ok(()), base + write));
 }
 
 const CPI: &str = r#"
@@ -270,7 +275,7 @@ fn cpi_into_loader_fails() {
         writable: false,
     };
     let slots = vec![caller, loader_slot(), meta_slot(&fresh(), 0)];
-    let o = execute(Call { slots: slots.clone(), program: 0, input: vec![], signers: vec![alice().0], deposit: None, fuel_limit: 10_000_000, env: Env::default() });
+    let o = execute(Call { slots: slots.clone(), program: 0, input: vec![], signers: vec![alice().0], deposit: None, gas_limit: 10_000_000, env: Env::default() });
     assert_eq!(o.result, Err(Failure::Access("program is not an executable account")));
     assert_eq!(o.slots, slots);
 }

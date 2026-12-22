@@ -56,10 +56,12 @@ They nest at most four deep, and a program cannot appear twice on the call
 stack, which rules out re-entrancy. Consensus verifies ML-DSA signatures before
 execution and gives a contract the list of addresses that signed.
 
-\paragraph{Fuel.} Each instruction and host function has a fixed price, and a
-call states its limit and pays for all of it. A call that fails leaves no state
-change except the fee. One call, and any 60 consecutive ledger blocks
-together, may use at most $10^9$ units of fuel, calibrated so that this load
+\paragraph{Gas.} Each instruction and host function has a fixed price, and a
+call states its limit, prepays it, and gets the unused part back in the same
+transaction. A call that fails leaves no state change except the fee for the
+gas it used. One call may state at most $10^9$ units of gas, and any 60
+consecutive ledger blocks may use at most $10^9$ in total, counted by actual
+use and calibrated so that this load
 takes no more than one second on a machine half as fast as the one in
 \cref{sec:eval}. In a three-node test
 under sustained worst-case calls, the slowest block took 225~ms to connect.
@@ -82,7 +84,7 @@ Limit & Value & Limit & Value \\
 Program code & 512 KiB & Accounts per call & 32 \\
 Account data & 64 KiB & Cross-program depth & 4 \\
 Call input & 16 KiB & Logs per call & 256, 16 KiB \\
-Linear memory & 4 MiB & Fuel per 60 blocks & $10^9$ \\
+Linear memory & 4 MiB & Gas per 60 blocks & $10^9$ \\
 \bottomrule
 \end{tabular}
 \end{table}

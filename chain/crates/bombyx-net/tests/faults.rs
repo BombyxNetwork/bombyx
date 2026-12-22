@@ -81,8 +81,9 @@ fn slightly_late_voter_keeps_its_seats() {
     f.set_silent_leader(true);
     c.run(Duration::from_secs(100), EVERY);
     let want = c.params.coinbase_maturity + 12;
-    for _ in 0..40 {
-        if c.info(0).mining_height >= want {
+    let held = |c: &Cluster| c.seats(0).iter().filter(|(_, by, _)| *by == Some(EVIL)).count();
+    for _ in 0..80 {
+        if c.info(0).mining_height >= want && held(&c) >= 2 {
             break;
         }
         c.run(Duration::from_secs(3), EVERY);

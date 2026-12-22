@@ -93,8 +93,8 @@ pub struct Receipt {
     pub exit_code: i32,
     /// Why the call failed.
     pub error: Option<String>,
-    /// Fuel used.
-    pub fuel_used: u64,
+    /// Gas used.
+    pub gas_used: u64,
     /// Data returned by the program.
     pub return_data: Vec<u8>,
     /// Logs, in order, including those written by programs it called.
@@ -113,8 +113,8 @@ impl Receipt {
 pub struct Simulation {
     /// Whether the call would succeed.
     pub ok: bool,
-    /// Fuel the call used.
-    pub fuel_used: u64,
+    /// Gas the call used.
+    pub gas_used: u64,
     /// Exit code. `0` on success.
     pub exit_code: i32,
     /// Why the call would fail.
@@ -272,7 +272,7 @@ impl Client {
         let meta = self.account(&program_meta_id(program))?.ok_or_else(|| Error::Invalid(format!("program {program} has no metadata account")))?;
         let deposit = bombyx_vm::min_balance(bombyx_vm::META_HEADER + idl_json.len()).saturating_sub(meta.balance);
         let mut body = wc::loader_body(&bombyx_vm::LoaderIx::SetIdl { program: *program, idl: idl_json.to_vec() }, deposit)?;
-        let sim = wc::fit_fuel(&self.rpc, &mut body, &[keys::address(authority)], self.params.max_block_fuel).map_err(net)?;
+        let sim = wc::fit_gas(&self.rpc, &mut body, &[keys::address(authority)], self.params.max_block_gas).map_err(net)?;
         let sim = simulation(&sim)?;
         if !sim.ok {
             return Err(Error::Rejected { exit_code: sim.exit_code, name: None, message: sim.error });
@@ -284,13 +284,13 @@ impl Client {
     /// Runs `call` against the current chain state without sending it. `signers` are treated as having signed.
     pub fn simulate(&self, call: &Call, signers: &[Address]) -> Result<Simulation> {
         let mut body = call.body.clone();
-        body.fuel_limit = call.fuel.unwrap_or(self.params.max_block_fuel);
+        body.gas_limit = call.gas.unwrap_or(self.params.max_block_gas);
         simulation(&wc::simulate(&self.rpc, &body, signers).map_err(net)?)
     }
 
     /// Sends a contract call signed by `payer` and waits for its receipt.
     ///
-    /// Unless the call has a fixed fuel limit, it is simulated first: a call that would fail returns
+    /// Unless the call has a fixed gas limit, it is simulated first: a call that would fail returns
     /// [`Error::Rejected`] and nothing is sent. A call that fails on chain returns [`Error::Failed`].
     pub fn call(&self, payer: &Keypair, call: &Call) -> Result<Receipt> {
         self.call_with(payer, &[], call)
@@ -300,10 +300,10 @@ impl Client {
     pub fn call_with(&self, payer: &Keypair, cosigners: &[&Keypair], call: &Call) -> Result<Receipt> {
         let mut body = call.body.clone();
         let signers: Vec<Address> = std::iter::once(payer).chain(cosigners.iter().copied()).map(keys::address).collect();
-        match call.fuel {
-            Some(limit) => body.fuel_limit = limit,
+        match call.gas {
+            Some(limit) => body.gas_limit = limit,
             None => {
-                let sim = simulation(&wc::fit_fuel(&self.rpc, &mut body, &signers, self.params.max_block_fuel).map_err(net)?)?;
+                let sim = simulation(&wc::fit_gas(&self.rpc, &mut body, &signers, self.params.max_block_gas).map_err(net)?)?;
                 if !sim.ok {
                     return Err(Error::Rejected { exit_code: sim.exit_code, name: call.error_name(sim.exit_code), message: sim.error });
                 }
@@ -336,7 +336,7 @@ impl Client {
             ok: r.ok,
             exit_code: r.exit_code,
             error: r.error,
-            fuel_used: r.fuel_used,
+            gas_used: r.gas_used,
             return_data: r.return_data,
             logs: r.logs.into_iter().map(|l| Log { program: l.program, data: l.data }).collect(),
         }))
@@ -354,7 +354,7 @@ fn simulation(v: &Value) -> Result<Simulation> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Simulation {
         ok: v["ok"].as_bool().ok_or_else(|| net("simulatecall: missing ok".into()))?,
-        fuel_used: v["fuel_used"].as_u64().unwrap_or(0),
+        gas_used: v["gas_used"].as_u64().unwrap_or(0),
         exit_code: v["exit_code"].as_i64().and_then(|c| i32::try_from(c).ok()).unwrap_or(0),
         error: v["error"].as_str().map(str::to_string),
         return_data: bombyx_wallet::hex_bytes(v["return_hex"].as_str().unwrap_or_default()).map_err(net)?,

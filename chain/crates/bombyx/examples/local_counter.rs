@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(Error::Rejected { exit_code, name, .. }) => println!("rejected exit_code={exit_code} name={}", name.unwrap_or_default()),
         other => return Err(format!("expected a rejected simulation, got {other:?}").into()),
     }
-    match client.call(&stranger, &bump.clone().with_fuel(1_000_000)) {
+    match client.call(&stranger, &bump.clone().with_gas(1_000_000)) {
         Err(Error::Failed { receipt, name }) => {
             println!("failed on chain exit_code={} name={} ok={}", receipt.exit_code, name.unwrap_or_default(), receipt.ok)
         }

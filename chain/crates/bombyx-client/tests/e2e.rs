@@ -685,3 +685,28 @@ fn upload_expands_chain_tools() {
     assert_eq!(s, 400, "{}", String::from_utf8_lossy(&e));
     assert!(String::from_utf8_lossy(&e).contains("chain gettx"));
 }
+
+#[test]
+fn select_rows_are_tallied_in_the_output_file() {
+    let mut w = world("select");
+    w.provider();
+    let (_b, addr, key) = w.bridge(false);
+    let api = Api { addr, key };
+    let who = hex::encode(address_of(&kp(7)).0.0);
+    let mut line: Value = serde_json::from_str(&dev::request("s1", "toy-1", "a a", Some(4))).unwrap();
+    line["body"]["bombyx_tools"] = json!([{ "tool": "chain", "calls": [{ "method": "getutxos", "params": { "address": who } }] }]);
+    line["body"]["bombyx_select"] = json!({ "tool": 0, "call": 0, "path": [], "sum": ["amount", "index"], "pick": ["txid"] });
+    let plain = dev::request("s0", "toy-1", "a a", Some(4));
+    let f = api.upload(&format!("{plain}\n{line}\n"));
+    let (_, body) = api.raw("GET", &format!("/v1/files/{f}/content"), "", b"");
+    let expanded: Value = serde_json::from_str(String::from_utf8(body).unwrap().lines().nth(1).unwrap()).unwrap();
+    assert!(expanded["body"].get("bombyx_select").is_none());
+    assert_eq!(expanded["body"]["response_format"]["json_schema"]["name"], "bombyx_select");
+    let (s, v) = api.create(&f, json!({ "max_price": "1" }));
+    assert_eq!(s, 200, "{v}");
+    let v = api.wait(v["id"].as_str().unwrap(), "completed", |v| v["status"] == "completed");
+    let (_, out) = api.raw("GET", &format!("/v1/files/{}/content", v["output_file_id"].as_str().unwrap()), "", b"");
+    let rows: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(rows[0].get("bombyx_select").is_none());
+    assert!(rows[1]["bombyx_select"]["error"].as_str().unwrap().contains("not JSON"), "{}", rows[1]);
+}

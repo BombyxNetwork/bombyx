@@ -158,8 +158,8 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
         <details><summary>Deposit and fees</summary>
           <label for="call-deposit-account">Deposit account position (0 based, optional)</label><input id="call-deposit-account" inputmode="numeric">
           <label for="call-deposit-amount">Deposit amount (atoms)</label><input id="call-deposit-amount" inputmode="numeric">
-          <label for="call-fuel-limit">Fuel limit (optional, simulated by default)</label><input id="call-fuel-limit" inputmode="numeric">
-          <label for="call-fuel-price">Fuel price (integer atoms per fuel, optional)</label><input id="call-fuel-price" inputmode="numeric">
+          <label for="call-gas-limit">Gas limit (optional, simulated by default)</label><input id="call-gas-limit" inputmode="numeric">
+          <label for="call-gas-price">Gas price (integer atoms per gas, optional)</label><input id="call-gas-price" inputmode="numeric">
           <label for="call-fee">Fee (atoms, optional)</label><input id="call-fee" inputmode="numeric">
         </details><div class="row"><button class="btn primary" id="call-btn">Prepare call</button></div>
       </form>
@@ -852,8 +852,8 @@ function parseIdl(json ) {
       const body={program:accountId($("call-program").value.trim()),accounts,data_hex,...contractFromIndex("call-from-index")};
       const position=$("call-deposit-account").value.trim(),amount=$("call-deposit-amount").value.trim();
       if(position||amount){const account=Number(unsigned(position,255n));if(account>=accounts.length)throw new Error("Deposit position must refer to a listed account");body.deposit={account,amount:atoms(amount)};}
-      if($("call-fuel-limit").value.trim())body.fuel_limit=unsigned($("call-fuel-limit").value.trim());
-      if($("call-fuel-price").value.trim())body.fuel_price=unsigned($("call-fuel-price").value.trim());
+      if($("call-gas-limit").value.trim())body.gas_limit=unsigned($("call-gas-limit").value.trim());
+      if($("call-gas-price").value.trim())body.gas_price=unsigned($("call-gas-price").value.trim());
       if($("call-fee").value.trim())body.fee_atoms=atoms($("call-fee").value.trim());
       await prepareOperation("/api/contract/call",body,$("call-btn"));
     }catch(e){discardOperation();errMsg("contracts-msg",e);}

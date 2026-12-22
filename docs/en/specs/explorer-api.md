@@ -189,7 +189,7 @@ Common rules:
 - `fee` = inputs − declared outputs − `contract_in`; 0 for coinbase. `fee_atoms`/`fee_bomx` are null if any input amount is unknown. Appended outputs do not affect fee calculation.
 - `contract_in` (Deploy/Call only) = funds entering contract accounts: deployments use the storage deposit for the program and its metadata account (`deploy_deposit(code.len())`); calls use the deposit amount.
 - `contract` (Deploy/Call only): deployments use `{program_id, accounts: [], code_bytes}`, with `program_id` derived from the txid by consensus rules; calls use `{program_id, accounts:[{id, writable}]}`. This describes transaction contents only and does not establish execution success or current account existence.
-- `receipt` (confirmed Deploy/Call only): `{ok, fuel_used, exit_code, error, return_data, logs, log_programs}`
+- `receipt` (confirmed Deploy/Call only): `{ok, gas_used, exit_code, error, return_data, logs, log_programs}`
   - `error` is null on success; `return_data` is hex; `logs` is an array of hex strings. `log_programs` corresponds one-to-one with `logs`, identifying the program that wrote each entry, including the callee for logs written during CPI.
   - For calls, IDLs are looked up by program (§3.5, same lookup order as `/api/program`):
     - `events`: appears when the called program or any log source program has a valid IDL. Corresponds one-to-one with `logs`, using **each log's source program** IDL to decode `{program, name, fields:{field_name: string_value}}`. An individual element is null if that log's source program has no IDL or the log cannot be decoded.

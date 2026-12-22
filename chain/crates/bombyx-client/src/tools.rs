@@ -15,6 +15,9 @@ pub const MAX_REPO: usize = 512;
 pub const MAX_PATH: usize = 512;
 pub const CHAIN_TRIES: usize = 3;
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_SELECT_ROWS: usize = 1024;
+pub const MAX_SELECT_PATH: usize = 8;
+pub const MAX_SELECT_FIELDS: usize = 8;
 
 pub const CHAIN_METHODS: [&str; 11] = [
     "getblockhash",
@@ -209,16 +212,28 @@ pub fn parse_tool(v: &Value) -> Result<Tool> {
 }
 
 pub fn render(t: &Tool, f: &dyn Fetch) -> Result<String> {
+    render_pinned(t, f).map(|(text, _)| text)
+}
+
+fn render_pinned(t: &Tool, f: &dyn Fetch) -> Result<(String, Vec<Value>)> {
     match t {
         Tool::Chain { calls } => {
             let pin = f.chain(calls)?;
             if pin.results.len() != calls.len() {
                 return Err("chain: fetcher returned the wrong number of results".into());
             }
-            let calls: Vec<Value> =
+            let rendered: Vec<Value> =
                 calls.iter().zip(&pin.results).map(|((m, p), r)| json!({ "method": m, "params": p, "result": r })).collect();
-            Ok(format!("[tool: chain @ height {} block {}]\n{}", pin.height, pin.tip, canonical(&json!({ "calls": calls }))?))
+            let text = format!("[tool: chain @ height {} block {}]\n{}", pin.height, pin.tip, canonical(&json!({ "calls": rendered }))?);
+            Ok((text, pin.results))
         }
+        _ => render_code(t, f).map(|text| (text, Vec::new())),
+    }
+}
+
+fn render_code(t: &Tool, f: &dyn Fetch) -> Result<String> {
+    match t {
+        Tool::Chain { .. } => Err("internal: not a code tool".into()),
         Tool::Code { repo, commit, paths, diff_from: None } => {
             let contents = f.files(repo, commit, paths)?;
             if contents.len() != paths.len() {
@@ -234,19 +249,112 @@ pub fn render(t: &Tool, f: &dyn Fetch) -> Result<String> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectSpec {
+    tool: usize,
+    call: usize,
+    path: Vec<String>,
+    sum: Vec<String>,
+    pick: Vec<String>,
+}
+
+fn names(v: &Value, min: usize, max: usize, what: &str) -> Result<Vec<String>> {
+    let a = v.as_array().filter(|a| (min..=max).contains(&a.len()));
+    let a = a.ok_or_else(|| format!("bombyx_select: {what} must be an array of {min}..={max} strings"))?;
+    let out = a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
+    out.ok_or_else(|| format!("bombyx_select: {what} must be an array of {min}..={max} strings"))
+}
+
+fn fields(o: &Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    let Some(v) = o.get(key) else { return Ok(Vec::new()) };
+    let out = names(v, 1, MAX_SELECT_FIELDS, key)?;
+    if out.iter().collect::<HashSet<_>>().len() != out.len() {
+        return Err(format!("bombyx_select: {key} has a repeated name"));
+    }
+    Ok(out)
+}
+
+fn parse_select(v: &Value, tools: &[Tool]) -> Result<SelectSpec> {
+    let o = v.as_object().ok_or("bombyx_select must be an object")?;
+    exact_keys(o, &["tool", "call", "path"], &["sum", "pick"], "bombyx_select")?;
+    let index = |k: &str| o[k].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| format!("bombyx_select: {k} must be a non-negative integer"));
+    let (tool, call) = (index("tool")?, index("call")?);
+    match tools.get(tool) {
+        Some(Tool::Chain { calls }) if call < calls.len() => {}
+        Some(Tool::Chain { .. }) => return Err("bombyx_select: call is out of range".into()),
+        _ => return Err("bombyx_select: tool must be the index of a chain tool".into()),
+    }
+    let path = names(&o["path"], 0, MAX_SELECT_PATH, "path")?;
+    Ok(SelectSpec { tool, call, path, sum: fields(o, "sum")?, pick: fields(o, "pick")? })
+}
+
+fn amount(v: &Value) -> Option<u64> {
+    let digits = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (*s == "0" || !s.starts_with('0'));
+    v.as_u64().or_else(|| v.as_str().filter(digits).and_then(|s| s.parse().ok()))
+}
+
+fn select_rows(s: &SelectSpec, result: &Value) -> Result<Value> {
+    let mut at = result;
+    for k in &s.path {
+        at = at.as_object().and_then(|o| o.get(k)).ok_or_else(|| format!("bombyx_select: the result has no key {k:?} on the path"))?;
+    }
+    let a = at.as_array().filter(|a| a.len() <= MAX_SELECT_ROWS);
+    let a = a.ok_or_else(|| format!("bombyx_select: the path must lead to an array of at most {MAX_SELECT_ROWS} objects"))?;
+    let mut total = vec![0u64; s.sum.len()];
+    let mut rows = Vec::with_capacity(a.len());
+    for (i, x) in a.iter().enumerate() {
+        let o = x.as_object().ok_or_else(|| format!("bombyx_select: row {i} is not an object"))?;
+        let mut row = Map::new();
+        for (k, t) in s.sum.iter().zip(&mut total) {
+            let n = o.get(k).and_then(amount).ok_or_else(|| format!("bombyx_select: row {i} has no unsigned integer {k:?}"))?;
+            *t = t.checked_add(n).ok_or_else(|| format!("bombyx_select: the total of {k:?} overflows"))?;
+            row.insert(k.clone(), o[k].clone());
+        }
+        for k in &s.pick {
+            row.insert(k.clone(), o.get(k).ok_or_else(|| format!("bombyx_select: row {i} has no key {k:?}"))?.clone());
+        }
+        rows.push(Value::Object(row));
+    }
+    Ok(json!({ "pick": s.pick, "rows": rows, "sum": s.sum }))
+}
+
+fn select_format(n: usize) -> Value {
+    let rows = json!({ "items": { "maximum": n.saturating_sub(1), "minimum": 0, "type": "integer" }, "maxItems": n, "type": "array" });
+    let schema = json!({ "additionalProperties": false, "properties": { "rows": rows }, "required": ["rows"], "type": "object" });
+    json!({ "json_schema": { "name": "bombyx_select", "schema": schema, "strict": true }, "type": "json_schema" })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expanded {
+    pub line: String,
+    pub select: Option<Value>,
+}
+
 pub fn expand_line(line: &str, f: &dyn Fetch) -> Result<Option<String>> {
+    expand_request(line, f).map(|e| e.map(|e| e.line))
+}
+
+pub fn expand_request(line: &str, f: &dyn Fetch) -> Result<Option<Expanded>> {
     let mut v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let Some(body) = v.get_mut("body").and_then(Value::as_object_mut) else {
         return Ok(None);
     };
+    let select = body.remove("bombyx_select");
     let Some(tools) = body.remove("bombyx_tools") else {
-        return Ok(None);
+        return match select {
+            Some(_) => Err("bombyx_select requires bombyx_tools".into()),
+            None => Ok(None),
+        };
     };
     let tools = tools.as_array().ok_or("bombyx_tools must be an array")?;
     if tools.is_empty() || tools.len() > MAX_TOOLS {
         return Err(format!("bombyx_tools must have 1..={MAX_TOOLS} entries"));
     }
     let tools = tools.iter().map(parse_tool).collect::<Result<Vec<_>>>()?;
+    let spec = select.as_ref().map(|s| parse_select(s, &tools)).transpose()?;
+    if spec.is_some() && body.contains_key("response_format") {
+        return Err("bombyx_select: the line must not set response_format".into());
+    }
     let msgs = body.get_mut("messages").and_then(Value::as_array_mut).ok_or("bombyx_tools: messages must be an array")?;
     let last_user = msgs
         .iter_mut()
@@ -255,35 +363,107 @@ pub fn expand_line(line: &str, f: &dyn Fetch) -> Result<Option<String>> {
         .ok_or("bombyx_tools: the request has no user message")?;
     let content = last_user.get_mut("content").ok_or("bombyx_tools: user message has no content")?;
     let mut text = content.as_str().ok_or("bombyx_tools: user message content must be a string")?.to_string();
-    for t in &tools {
+    let mut picked = None;
+    for (i, t) in tools.iter().enumerate() {
+        let (block, results) = render_pinned(t, f)?;
+        if let Some(s) = spec.as_ref().filter(|s| s.tool == i) {
+            picked = Some(select_rows(s, results.get(s.call).ok_or("internal: missing call result")?)?);
+        }
         text.push_str("\n\n");
-        text.push_str(&render(t, f)?);
+        text.push_str(&block);
+    }
+    let mut format = None;
+    if let (Some(s), Some(p)) = (&spec, &picked) {
+        let n = p["rows"].as_array().map_or(0, Vec::len);
+        text.push_str(&format!(
+            "\n\n[select: tool {} call {} path {}] Answer {{\"rows\":[...]}} with the zero-based positions of the matching entries.",
+            s.tool,
+            s.call,
+            canonical(&json!(s.path))?
+        ));
+        format = Some(select_format(n));
     }
     *content = Value::String(text);
-    canonical(&v).map(Some)
+    if let Some(fmt) = format {
+        body.insert("response_format".into(), fmt);
+    }
+    Ok(Some(Expanded { line: canonical(&v)?, select: picked }))
 }
 
-pub fn expand<F: Fetch>(data: &[u8], make: impl FnOnce() -> Result<F>) -> Result<Vec<u8>> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExpandedFile {
+    pub data: Vec<u8>,
+    pub selects: Map<String, Value>,
+}
+
+pub fn expand<F: Fetch>(data: &[u8], make: impl FnOnce() -> Result<F>) -> Result<ExpandedFile> {
     let text = std::str::from_utf8(data).map_err(|_| "file is not UTF-8")?;
     let mut make = Some(make);
     let mut fetcher: Option<F> = None;
-    let mut out = String::with_capacity(data.len());
+    let mut out = ExpandedFile { data: Vec::with_capacity(data.len()), selects: Map::new() };
     for (i, line) in text.split_terminator('\n').enumerate() {
         let probe: Value = serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1))?;
-        if probe.get("body").and_then(|b| b.get("bombyx_tools")).is_none() {
-            out.push_str(line);
+        let body = probe.get("body");
+        if body.and_then(|b| b.get("bombyx_tools")).is_none() {
+            if body.and_then(|b| b.get("bombyx_select")).is_some() {
+                return Err(format!("line {}: bombyx_select requires bombyx_tools", i + 1));
+            }
+            out.data.extend_from_slice(line.as_bytes());
         } else {
             if fetcher.is_none() {
                 let m = make.take().ok_or("internal: fetcher factory used twice")?;
                 fetcher = Some(m()?);
             }
             let f = fetcher.as_ref().ok_or("internal: no fetcher")?;
-            let e = expand_line(line, f).map_err(|e| format!("line {}: {e}", i + 1))?.ok_or("internal: tools vanished")?;
-            out.push_str(&e);
+            let e = expand_request(line, f).map_err(|e| format!("line {}: {e}", i + 1))?.ok_or("internal: tools vanished")?;
+            if let Some(sel) = e.select {
+                let id = probe.get("custom_id").and_then(Value::as_str).ok_or_else(|| format!("line {}: custom_id must be a string", i + 1))?;
+                out.selects.insert(id.to_string(), sel);
+            }
+            out.data.extend_from_slice(e.line.as_bytes());
         }
-        out.push('\n');
+        out.data.push(b'\n');
     }
-    Ok(out.into_bytes())
+    Ok(out)
+}
+
+fn tally(sel: &Value, content: &str) -> Result<Value> {
+    let rows = sel["rows"].as_array().ok_or("internal: stored selection has no rows")?;
+    let answer: Value = serde_json::from_str(content).map_err(|_| "the answer is not JSON")?;
+    let chosen = answer.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("rows")).and_then(Value::as_array);
+    let chosen = chosen.ok_or("the answer must be {\"rows\":[...]}")?;
+    let mut idx = chosen
+        .iter()
+        .map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n < rows.len()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("rows must be integers below {}", rows.len()))?;
+    idx.sort_unstable();
+    if idx.windows(2).any(|w| w[0] == w[1]) {
+        return Err("rows must be distinct".into());
+    }
+    let mut sum = Map::new();
+    for k in sel["sum"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let t = idx.iter().try_fold(0u64, |t, &i| rows[i].get(k).and_then(amount).and_then(|n| t.checked_add(n)));
+        sum.insert(k.into(), json!(t.ok_or("internal: stored selection is inconsistent")?));
+    }
+    let mut pick = Map::new();
+    for k in sel["pick"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        pick.insert(k.into(), Value::Array(idx.iter().map(|&i| rows[i].get(k).cloned().unwrap_or(Value::Null)).collect()));
+    }
+    Ok(json!({ "count": idx.len(), "pick": pick, "rows": idx, "sum": sum }))
+}
+
+pub fn annotate(line: &[u8], selects: &Map<String, Value>) -> Result<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+    let sel = v.get("custom_id").and_then(Value::as_str).and_then(|id| selects.get(id));
+    let Some(sel) = sel.filter(|_| v["error"].is_null() && v["response"]["status_code"] == 200) else {
+        return Ok(line.to_vec());
+    };
+    let content = v["response"]["body"]["choices"][0]["message"]["content"].as_str();
+    let out = content.ok_or_else(|| "the answer has no content".to_string()).and_then(|c| tally(sel, c));
+    let out = out.unwrap_or_else(|e| json!({ "error": e }));
+    v.as_object_mut().ok_or("result line must be an object")?.insert("bombyx_select".into(), out);
+    serde_json::to_vec(&v).map_err(|e| e.to_string())
 }
 
 pub struct Live {
@@ -505,9 +685,9 @@ mod tests {
     fn expand_only_builds_fetcher_when_needed() {
         let plain = b"{\"body\":{\"b\":1,\"a\":2}}\n".to_vec();
         let out = expand::<Mock>(&plain, || panic!("must not build a fetcher")).unwrap();
-        assert_eq!(out, plain);
+        assert_eq!(out.data, plain);
         let mixed = format!("{}\n{}\n", r#"{"body":{"b":1}}"#, line(json!([{"tool":"chain","calls":[{"method":"gettx","params":[]}]}])));
-        let out = String::from_utf8(expand(mixed.as_bytes(), || Ok(Mock)).unwrap()).unwrap();
+        let out = String::from_utf8(expand(mixed.as_bytes(), || Ok(Mock)).unwrap().data).unwrap();
         assert!(out.starts_with("{\"body\":{\"b\":1}}\n") && out.contains("[tool: chain @ height 7") && out.ends_with("}\n"));
     }
 
@@ -544,6 +724,95 @@ mod tests {
             assert_eq!(got, c["expanded"].as_str().unwrap(), "{}", c["name"]);
             assert!(f.0.borrow().is_empty(), "{}: unused fetch results", c["name"]);
         }
+    }
+
+    fn result_line(id: &str, content: &str) -> Vec<u8> {
+        let body = json!({"choices":[{"index":0,"message":{"role":"assistant","content":content}}]});
+        serde_json::to_vec(&json!({"id":"x","custom_id":id,"response":{"status_code":200,"body":body},"error":null})).unwrap()
+    }
+
+    #[test]
+    fn select_vectors_match_python_reference() {
+        let v: Value = serde_json::from_str(include_str!("../tests/vectors/select.json")).unwrap();
+        let cases = v.as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        for c in cases {
+            let f = Replay(std::cell::RefCell::new(c["fetched"].as_array().unwrap().iter().cloned().collect()));
+            let file = expand(format!("{}\n", c["line"].as_str().unwrap()).as_bytes(), || Ok(f)).unwrap();
+            assert_eq!(String::from_utf8(file.data).unwrap(), format!("{}\n", c["expanded"].as_str().unwrap()), "{}", c["name"]);
+            let id = serde_json::from_str::<Value>(c["line"].as_str().unwrap()).unwrap()["custom_id"].as_str().unwrap().to_string();
+            assert_eq!(file.selects.get(&id), Some(&c["stored"]), "{}", c["name"]);
+            for a in c["answers"].as_array().unwrap() {
+                let out: Value = serde_json::from_slice(&annotate(&result_line(&id, a["content"].as_str().unwrap()), &file.selects).unwrap()).unwrap();
+                let got = &out["bombyx_select"];
+                if a["result"]["error"] == true {
+                    assert!(got["error"].is_string(), "{}: {}", c["name"], a["content"]);
+                } else {
+                    assert_eq!(got, &a["result"], "{}: {}", c["name"], a["content"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_rejections_and_pass_through() {
+        let tools = json!([{"tool":"chain","calls":[{"method":"getutxos","params":[]}]},{"tool":"code","repo":"https://h/r","commit":C40,"paths":["a"]}]);
+        let with = |sel: Value, extra: Option<(&str, Value)>| {
+            let mut v: Value = serde_json::from_str(&line(tools.clone())).unwrap();
+            v["body"]["bombyx_select"] = sel;
+            if let Some((k, x)) = extra {
+                v["body"][k] = x;
+            }
+            v.to_string()
+        };
+        struct Rows(Value);
+        impl Fetch for Rows {
+            fn chain(&self, _: &[(String, Value)]) -> Result<ChainPin> {
+                Ok(ChainPin { height: 1, tip: "ab".repeat(48), results: vec![self.0.clone()] })
+            }
+            fn files(&self, _: &str, _: &str, p: &[String]) -> Result<Vec<String>> {
+                Ok(p.iter().map(|_| String::new()).collect())
+            }
+            fn diff(&self, _: &str, _: &str, _: &str, _: &[String]) -> Result<String> {
+                Ok(String::new())
+            }
+        }
+        let ok_rows = Rows(json!([{"a":"1","b":2},{"a":3,"b":null}]));
+        let bad = |sel: Value, rows: &Rows| expand_request(&with(sel, None), rows).unwrap_err();
+        assert!(bad(json!({"tool":1,"call":0,"path":[]}), &ok_rows).contains("chain tool"));
+        assert!(bad(json!({"tool":2,"call":0,"path":[]}), &ok_rows).contains("chain tool"));
+        assert!(bad(json!({"tool":0,"call":1,"path":[]}), &ok_rows).contains("out of range"));
+        assert!(bad(json!({"tool":0,"call":0}), &ok_rows).contains("missing"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"x":1}), &ok_rows).contains("unknown"));
+        assert!(bad(json!({"tool":-1,"call":0,"path":[]}), &ok_rows).contains("non-negative"));
+        assert!(bad(json!({"tool":0,"call":0,"path":vec!["x"; 9]}), &ok_rows).contains("0..=8"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"sum":[]}), &ok_rows).contains("1..=8"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"pick":["a","a"]}), &ok_rows).contains("repeated"));
+        assert!(bad(json!({"tool":0,"call":0,"path":["k"]}), &ok_rows).contains("no key \"k\""));
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"sum":["b"]}), &ok_rows).contains("unsigned integer \"b\""));
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"pick":["c"]}), &ok_rows).contains("no key \"c\""));
+        for n in ["01", "-1", "1.5", "", "18446744073709551616"] {
+            assert!(bad(json!({"tool":0,"call":0,"path":[],"sum":["a"]}), &Rows(json!([{"a":n}]))).contains("unsigned"), "{n}");
+        }
+        assert!(bad(json!({"tool":0,"call":0,"path":[],"sum":["a"]}), &Rows(json!([{"a":u64::MAX},{"a":1}]))).contains("overflows"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[]}), &Rows(json!({"a":1}))).contains("array"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[]}), &Rows(json!([1]))).contains("not an object"));
+        assert!(bad(json!({"tool":0,"call":0,"path":[]}), &Rows(Value::Array(vec![json!({}); MAX_SELECT_ROWS + 1]))).contains("at most 1024"));
+        let fmt = with(json!({"tool":0,"call":0,"path":[]}), Some(("response_format", json!({"type":"text"}))));
+        assert!(expand_request(&fmt, &ok_rows).unwrap_err().contains("response_format"));
+        let lone = json!({"custom_id":"a","body":{"messages":[],"bombyx_select":{}}}).to_string();
+        assert!(expand_request(&lone, &ok_rows).unwrap_err().contains("requires bombyx_tools"));
+        assert!(expand::<Mock>(format!("{lone}\n").as_bytes(), || panic!("no fetch")).unwrap_err().contains("requires bombyx_tools"));
+        let file = expand(format!("{}\n", with(json!({"tool":0,"call":0,"path":[]}), None)).as_bytes(), || Ok(ok_rows)).unwrap();
+        let sel = file.selects;
+        assert_eq!(sel["a"], json!({"pick":[],"rows":[{},{}],"sum":[]}));
+        let fail = serde_json::to_vec(&json!({"id":"x","custom_id":"a","response":null,"error":{"code":"c","message":"m"}})).unwrap();
+        assert_eq!(annotate(&fail, &sel).unwrap(), fail);
+        let other = result_line("b", "{}");
+        assert_eq!(annotate(&other, &sel).unwrap(), other);
+        let empty = json!({"id":"x","custom_id":"a","response":{"status_code":200,"body":{"choices":[]}},"error":null});
+        let out: Value = serde_json::from_slice(&annotate(&serde_json::to_vec(&empty).unwrap(), &sel).unwrap()).unwrap();
+        assert!(out["bombyx_select"]["error"].as_str().unwrap().contains("no content"));
     }
 
     #[test]

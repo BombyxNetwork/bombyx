@@ -21,10 +21,10 @@ pub struct Call {
     pub idl: Option<PathBuf>,
     #[arg(long)]
     pub deposit: Option<String>,
-    #[arg(long)]
-    pub fuel: Option<u64>,
-    #[arg(long, default_value_t = 1)]
-    pub fuel_price: u64,
+    #[arg(long, alias = "fuel")]
+    pub gas: Option<u64>,
+    #[arg(long, alias = "fuel-price", default_value_t = 1)]
+    pub gas_price: u64,
     #[arg(long)]
     pub fee: Option<u64>,
     #[arg(long)]
@@ -158,8 +158,8 @@ impl Names<'_> {
             accounts,
             data,
             deposit,
-            fuel_limit: call.fuel.unwrap_or(max),
-            fuel_price: call.fuel_price,
+            gas_limit: call.gas.unwrap_or(max),
+            gas_price: call.gas_price,
         };
         body.check()?;
         Ok(body)
@@ -169,6 +169,16 @@ impl Names<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_fuel_flags_still_parse() {
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            call: Call,
+        }
+        let p = <P as clap::Parser>::try_parse_from(["reel", "t", "i", "--fuel", "7", "--fuel-price", "3"]).expect("fuel aliases parse");
+        assert_eq!((p.call.gas, p.call.gas_price), (Some(7), 3));
+    }
     #[test]
     fn arguments_and_accounts() -> Result<()> {
         let idl = Idl::parse(include_str!(
@@ -197,8 +207,8 @@ mod tests {
             accounts: vec![],
             idl: None,
             deposit: None,
-            fuel: None,
-            fuel_price: 1,
+            gas: None,
+            gas_price: 1,
             fee: None,
             cosigner: vec![],
         };

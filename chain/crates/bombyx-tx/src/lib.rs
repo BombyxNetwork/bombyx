@@ -392,14 +392,14 @@ mod tests {
                 ],
                 data: b"hello".to_vec(),
                 deposit: Some(Deposit { account: 0, amount: amt(136_000) }),
-                fuel_limit: 1_000_000,
-                fuel_price: 3,
+                gas_limit: 1_000_000,
+                gas_price: 3,
             },
             outputs: vec![TxOut::pay(amt(700), Address(Hash32([0x42; 32])))],
         };
         let call_min = Transaction::Call {
             funding: funding[..1].to_vec(),
-            call: CallBody { program: Hash32([0x50; 32]), accounts: vec![], data: vec![], deposit: None, fuel_limit: 14_000, fuel_price: 1 },
+            call: CallBody { program: Hash32([0x50; 32]), accounts: vec![], data: vec![], deposit: None, gas_limit: 14_000, gas_price: 1 },
             outputs: vec![],
         };
         (deploy, call, call_min)
@@ -419,8 +419,8 @@ mod tests {
             tx.check_sanity().unwrap();
             assert_eq!(tx.spent_outpoints().len(), tx.signed_inputs().len());
         }
-        assert_eq!((call.block_fuel(), deploy.block_fuel()), (1_000_000, 28 * 8 + 120_000 + 10 * 53 + 120_000 + 10 * 78));
-        assert_eq!([crate::contract::deploy_fuel(0), crate::contract::deploy_fuel(100), crate::contract::deploy_fuel(4096)], [241_230, 245_030, 396_878]);
+        assert_eq!((call.block_gas(), deploy.block_gas()), (1_000_000, 28 * 8 + 120_000 + 10 * 53 + 120_000 + 10 * 78));
+        assert_eq!([crate::contract::deploy_gas(0), crate::contract::deploy_gas(100), crate::contract::deploy_gas(4096)], [241_230, 245_030, 396_878]);
     }
 
     #[test]
@@ -437,9 +437,9 @@ mod tests {
             Err(TxError::Call(e)) => e,
             other => panic!("{other:?}"),
         };
-        assert_eq!(call_err(with_call(&|c| c.fuel_price = 0)), "fuel_price below minimum");
-        assert_eq!(call_err(with_call(&|c| c.fuel_limit = 21_999)), "fuel_limit below the call's fixed cost");
-        assert!(with_call(&|c| c.fuel_limit = 22_000).check_sanity().is_ok());
+        assert_eq!(call_err(with_call(&|c| c.gas_price = 0)), "gas_price below minimum");
+        assert_eq!(call_err(with_call(&|c| c.gas_limit = 21_999)), "gas_limit below the call's fixed cost");
+        assert!(with_call(&|c| c.gas_limit = 22_000).check_sanity().is_ok());
         assert!(call_err(with_call(&|c| c.accounts[1].id = c.accounts[0].id)).starts_with("duplicate"));
         assert!(call_err(with_call(&|c| c.accounts[1].id = c.program)).starts_with("duplicate"));
         assert_eq!(call_err(with_call(&|c| c.deposit = Some(Deposit { account: 1, amount: amt(1) }))), "deposit target is not a writable declared account");

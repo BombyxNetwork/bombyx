@@ -13,7 +13,7 @@ use clap::Subcommand;
 use crate::Result;
 
 mod project;
-pub use bombyx_wallet::contract::{Logs, call_tx, deploy_tx, fit_fuel, loader_body, logs, simulate};
+pub use bombyx_wallet::contract::{Logs, call_tx, deploy_tx, fit_gas, loader_body, logs, simulate};
 pub use project::{Artifact, build, new_project, test_command};
 
 #[derive(Subcommand)]
@@ -71,7 +71,7 @@ pub(crate) enum ContractCmd {
         /// Remove the registered IDL; the freed deposit is paid to the authority
         #[arg(long)]
         clear: bool,
-        /// Fee in atoms; default is the fuel fee plus the byte fee
+        /// Fee in atoms; default is the gas fee plus the byte fee
         #[arg(long)]
         fee: Option<u64>,
     },
@@ -88,7 +88,7 @@ pub(crate) enum ContractCmd {
         /// New authority address, or `none` to renounce
         #[arg(long)]
         to: String,
-        /// Fee in atoms; default is the fuel fee plus the byte fee
+        /// Fee in atoms; default is the gas fee plus the byte fee
         #[arg(long)]
         fee: Option<u64>,
     },
@@ -143,11 +143,11 @@ pub(crate) enum ContractCmd {
         /// Deposit `<account index>:<atoms>` or `<account index>:min:<data length>` (storage deposit)
         #[arg(long)]
         deposit: Option<String>,
-        #[arg(long)]
-        fuel: Option<u64>,
-        #[arg(long, default_value_t = 1)]
-        fuel_price: u64,
-        /// Fee in atoms; default is the fuel fee plus the byte fee
+        #[arg(long, alias = "fuel")]
+        gas: Option<u64>,
+        #[arg(long, alias = "fuel-price", default_value_t = 1)]
+        gas_price: u64,
+        /// Fee in atoms; default is the gas fee plus the byte fee
         #[arg(long)]
         fee: Option<u64>,
     },
@@ -167,8 +167,8 @@ pub(crate) enum ContractCmd {
         /// Deposit (as in `call`); needs at least one `--signer` (refund address)
         #[arg(long)]
         deposit: Option<String>,
-        #[arg(long, default_value_t = 1_000_000)]
-        fuel: u64,
+        #[arg(long, alias = "fuel", default_value_t = 1_000_000)]
+        gas: u64,
         /// Address to treat as a signer (repeatable; the first is the refund address)
         #[arg(long)]
         signer: Vec<String>,
@@ -256,7 +256,7 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
             println!("wrote {}", out.display());
             Ok(())
         }
-        ContractCmd::Call { rpc, key, cosigner, program, account, ix, deposit, fuel, fuel_price, fee } => {
+        ContractCmd::Call { rpc, key, cosigner, program, account, ix, deposit, gas, gas_price, fee } => {
             let rpc = &rpc.require()?;
             let accounts = account.iter().map(|s| parse_meta(s)).collect::<Result<Vec<_>>>()?;
             let mut body = CallBody {
@@ -264,15 +264,15 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
                 accounts,
                 data: concat(&ix, net)?,
                 deposit: deposit.as_deref().map(parse_deposit).transpose()?,
-                fuel_limit: fuel.unwrap_or(params.max_block_fuel),
-                fuel_price,
+                gas_limit: gas.unwrap_or(params.max_block_gas),
+                gas_price,
             };
             body.check()?;
             let payer = load_key(&key)?;
             let cos = cosigner.iter().map(|p| load_key(p)).collect::<Result<Vec<_>>>()?;
             let cos: Vec<&Keypair> = cos.iter().collect();
-            if fuel.is_none() {
-                checked_fuel(rpc, &mut body, &payer, &cos, params.max_block_fuel)?;
+            if gas.is_none() {
+                checked_gas(rpc, &mut body, &payer, &cos, params.max_block_gas)?;
             }
             let (tx, fee) = call_tx(rpc, chain, &payer, &cos, body, fee)?;
             println!("txid {}\nfee {fee}", submit_tx(rpc, &tx)?);
@@ -297,14 +297,14 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
             println!("txid {}\nfee {fee}", submit_tx(rpc, &tx)?);
             Ok(())
         }
-        ContractCmd::Simulate { rpc, program, account, ix, deposit, fuel, signer } => {
+        ContractCmd::Simulate { rpc, program, account, ix, deposit, gas, signer } => {
             let body = CallBody {
                 program: parse_id(&program)?,
                 accounts: account.iter().map(|s| parse_meta(s)).collect::<Result<Vec<_>>>()?,
                 data: concat(&ix, net)?,
                 deposit: deposit.as_deref().map(parse_deposit).transpose()?,
-                fuel_limit: fuel,
-                fuel_price: bombyx_tx::contract::MIN_FUEL_PRICE,
+                gas_limit: gas,
+                gas_price: bombyx_tx::contract::MIN_GAS_PRICE,
             };
             let signers = signer.iter().map(|s| parse_user_address(s, net)).collect::<Result<Vec<_>>>()?;
             let r = simulate(&rpc.require()?, &body, &signers)?;
@@ -408,15 +408,15 @@ pub fn idl_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(json)
 }
 
-pub fn checked_fuel(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair], max: u64) -> Result<()> {
+pub fn checked_gas(rpc: &Rpc, body: &mut CallBody, payer: &Keypair, cos: &[&Keypair], max: u64) -> Result<()> {
     let signers: Vec<_> = std::iter::once(payer).chain(cos.iter().copied()).map(address_of).collect();
-    let sim = fit_fuel(rpc, body, &signers, max)?;
+    let sim = fit_gas(rpc, body, &signers, max)?;
     if sim.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
         return Ok(());
     }
     let e = sim.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown");
     let code = sim.get("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(0);
-    Err(format!("simulation failed: {e} (exit code {code}); pass --fuel to submit anyway"))
+    Err(format!("simulation failed: {e} (exit code {code}); pass --gas to submit anyway"))
 }
 
 pub fn set_idl_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, program: Hash32, idl: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64, u64)> {
@@ -428,7 +428,7 @@ pub fn set_idl_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, program: H
 
 fn loader_tx(rpc: &Rpc, params: &ConsensusParams, key: &Keypair, ix: LoaderIx, deposit: u64, fee: Option<u64>) -> Result<(Transaction, u64)> {
     let mut body = loader_body(&ix, deposit)?;
-    checked_fuel(rpc, &mut body, key, &[], params.max_block_fuel).map_err(|e| e.replace("; pass --fuel to submit anyway", ""))?;
+    checked_gas(rpc, &mut body, key, &[], params.max_block_gas).map_err(|e| e.replace("; pass --gas to submit anyway", ""))?;
     body.check()?;
     call_tx(rpc, &params.chain_id, key, &[], body, fee)
 }
@@ -453,7 +453,7 @@ pub fn show(rpc: &Rpc, id: &Hash32) -> Result<Option<AccountView>> {
 }
 
 fn print_receipt(r: &bombyx_wallet::rpc::Receipt, net: NetClass, called: Option<&Hash32>, idl: Option<&idl::Idl>) {
-    println!("tx {} ok {} fuel {} appended {} logs {}", r.tx, u8::from(r.ok), r.fuel_used, r.appended.len(), r.logs.len());
+    println!("tx {} ok {} gas {} appended {} logs {}", r.tx, u8::from(r.ok), r.gas_used, r.appended.len(), r.logs.len());
     if let Some(e) = &r.error {
         let name = idl.and_then(|i| i.errors.iter().find(|x| x.code == r.exit_code)).map_or(String::new(), |x| format!(" ({})", x.name));
         println!("  error {e} code {}{name}", r.exit_code);
@@ -628,6 +628,12 @@ pub(crate) mod tests {
             net
         }
 
+        fn gas_back(tx: &Transaction, r: &bombyx_wallet::rpc::Receipt) -> (u64, Option<Address>) {
+            let Transaction::Call { call, .. } = tx else { panic!("not a call") };
+            let back = r.appended.last().map(|(_, o)| o.lock.signer());
+            ((call.gas_limit - r.gas_used) * call.gas_price, back.flatten())
+        }
+
         fn confirm(&self, tx: &Transaction) -> Vec<bombyx_wallet::rpc::Receipt> {
             submit_tx(&self.rpc, tx).unwrap();
             receipts(&self.rpc, &self.node.confirm(tx)).unwrap().unwrap()
@@ -672,21 +678,21 @@ pub(crate) mod tests {
             accounts: accounts.iter().map(|x| parse_meta(x).unwrap()).collect(),
             data: concat(&s(data), dev).unwrap(),
             deposit: deposit.map(|d| parse_deposit(d).unwrap()),
-            fuel_limit: 1_000_000,
-            fuel_price: 1,
+            gas_limit: 1_000_000,
+            gas_price: 1,
         };
-        let max = ConsensusParams::devnet().max_block_fuel;
+        let max = ConsensusParams::devnet().max_block_gas;
         let go = |payer: &Keypair, cos: &[&Keypair], mut body: CallBody| {
             let signers: Vec<Address> = std::iter::once(payer).chain(cos.iter().copied()).map(addr).collect();
-            let sim = fit_fuel(&net.rpc, &mut body, &signers, max).unwrap();
-            let used = sim["fuel_used"].as_u64().unwrap();
-            assert_eq!(body.fuel_limit, (used * 3).div_ceil(2) + 10_000);
+            let sim = fit_gas(&net.rpc, &mut body, &signers, max).unwrap();
+            let used = sim["gas_used"].as_u64().unwrap();
+            assert_eq!(body.gas_limit, (used * 3).div_ceil(2) + 10_000);
             let (tx, _) = call_tx(&net.rpc, &net.chain, payer, cos, body, None).unwrap();
             let r = net.confirm(&tx);
             assert_eq!(r.len(), 1);
             let r = r[0].clone();
             assert_eq!(sim["ok"].as_bool(), Some(r.ok));
-            assert_eq!(sim["fuel_used"].as_u64(), Some(r.fuel_used));
+            assert_eq!(sim["gas_used"].as_u64(), Some(r.gas_used));
             assert_eq!(sim["exit_code"].as_i64(), Some(i64::from(r.exit_code)));
             assert_eq!(sim["error"].as_str(), r.error.as_deref());
             assert_eq!(sim["return_hex"].as_str(), Some(hex::encode(&r.return_data).as_str()));
@@ -708,7 +714,7 @@ pub(crate) mod tests {
 
         let auth_text = addr(&auth).to_text(dev);
         let r = go(&auth, &[], call(&[format!("{mint}:w")], &["u8:0", "short:SILK", &format!("id:{auth_text}"), "u8:8"], Some("0:min:42")));
-        assert!(r.ok && r.fuel_used > 0);
+        assert!(r.ok && r.gas_used > 0);
         assert_eq!(account(&net.rpc, &mint).unwrap().unwrap().owner, prog);
 
         let holder = |k: &Keypair| {
@@ -767,7 +773,9 @@ pub(crate) mod tests {
         let (tx, deposit, _) = set_idl_tx(&net.rpc, &params, &auth, prog, json.clone(), None).unwrap();
         assert_eq!(deposit, min_balance(META_HEADER + json.len()) - min_balance(META_HEADER));
         let r = net.confirm(&tx);
-        assert!(r[0].ok && r[0].appended.is_empty(), "{r:?}");
+        assert!(r[0].ok && r[0].appended.len() == 1, "{r:?}");
+        assert_eq!(r[0].appended[0].1.value.atoms(), Net::gas_back(&tx, &r[0]).0);
+        assert_eq!(Net::gas_back(&tx, &r[0]).1, Some(addr(&auth)));
         assert_eq!(meta(), Meta { authority: Some(addr(&auth)), idl: json.clone() });
         let acc = account(&net.rpc, &mid).unwrap().unwrap();
         assert_eq!(acc.balance, min_balance(META_HEADER + json.len()));
@@ -786,8 +794,9 @@ pub(crate) mod tests {
         let r = net.confirm(&tx);
         assert!(r[0].ok);
         let freed = min_balance(META_HEADER + json.len()) - min_balance(META_HEADER);
-        assert_eq!(r[0].appended.len(), 1);
+        assert_eq!(r[0].appended.len(), 2);
         assert_eq!((r[0].appended[0].1.value.atoms(), r[0].appended[0].1.lock.signer()), (freed, Some(addr(&bob))));
+        assert_eq!((r[0].appended[1].1.value.atoms(), r[0].appended[1].1.lock.signer()), (Net::gas_back(&tx, &r[0]).0, Some(addr(&bob))));
         assert_eq!(meta(), Meta { authority: Some(addr(&bob)), idl: vec![] });
 
         let (tx, _) = loader_tx(&net.rpc, &params, &bob, LoaderIx::SetAuthority { program: prog, authority: None }, 0, None).unwrap();

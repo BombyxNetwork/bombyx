@@ -189,10 +189,10 @@ impl Core {
             format!("pack slot {c} epoch {eb}: offered {offered:?} kept {kept:?}")
         });
 
-        let (room_bytes, room_fuel) = self.chain.window_room(&tip)?;
+        let (room_bytes, room_gas) = self.chain.window_room(&tip)?;
         let aux_bytes = pay_bytes(&[], &aux.votes);
         let max_bytes = MAX_TBLOCK_PAYLOAD.min(usize::try_from(room_bytes).unwrap_or(usize::MAX)).saturating_sub(aux_bytes);
-        let txs = self.mempool.select(max_bytes, room_fuel);
+        let txs = self.mempool.select(max_bytes, room_gas);
 
         let tpl = self.chain.tblock_template(kp.public_key().key_id(), c, mined, txs, aux)?;
         #[cfg(feature = "faults")]

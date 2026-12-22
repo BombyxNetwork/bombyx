@@ -228,10 +228,10 @@ impl Transaction {
         matches!(self, Self::Coinbase { .. })
     }
 
-    pub fn block_fuel(&self) -> u64 {
+    pub fn block_gas(&self) -> u64 {
         match self {
-            Self::Call { call, .. } => call.fuel_limit,
-            Self::Deploy { code, .. } => crate::contract::deploy_fuel(code.len()),
+            Self::Call { call, .. } => call.gas_limit,
+            Self::Deploy { code, .. } => crate::contract::deploy_gas(code.len()),
             _ => 0,
         }
     }

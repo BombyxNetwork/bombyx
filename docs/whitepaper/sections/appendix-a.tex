@@ -71,7 +71,7 @@ Mining blocks per ledger block & at most 8 \\
 Mining-block timestamp & at most 10 s after the including ledger block \\
 Ledger-block slot & at most 1 s ahead of the local clock \\
 Transactions and participation votes & 1 MiB per block \\
-Window of 60 ledger blocks & 15 MiB, $10^9$ fuel \\
+Window of 60 ledger blocks & 15 MiB, $10^9$ gas \\
 Ledger block, encoded & at most 4 MiB \\
 Participation & $3S\ge 2E$; votes included within 3 epochs \\
 Vote signature & ML-DSA-44, context \texttt{bombyx/v1/ml-dsa-44} \\
@@ -84,7 +84,7 @@ Vote public key / signature / vote & 1{,}312 B / 2{,}420 B / 2{,}636 B \\
 For non-genesis height $h$, the era is
 $e=\lfloor(h-1)/262800\rfloor$. Eras 0--10 use the integer lookup rule
 $\lfloor10^9\cdot4^e/5^e\rfloor$ in atomic units; subsequent eras pay
-1~\bomx{} per block. Genesis pays no reward and there is no pre-mine.
+1~\bomx{} per block. Genesis pays no mining reward; it carries the 5 million \bomx{} allocation of \cref{sec:pouw-issuance}.
 
 \begin{table}[H]
 \centering

@@ -101,6 +101,11 @@ pub fn connect(url: &str) -> Result<Rpc> {
     if let Some((addr, path)) = cookie(url)? {
         return Rpc::with_cookie(addr, &path);
     }
+    if let Some(addr) = loopback(url).filter(|a| a.ip() == Ipv4Addr::LOCALHOST) {
+        return Err(format!(
+            "no local node is ready at {addr}. Start `reel node` and wait until it prints the test accounts"
+        ));
+    }
     let target = loopback(url).map_or_else(|| url.to_owned(), |addr| format!("http://{addr}"));
     RpcArgs {
         rpc: Some(target),

@@ -85,6 +85,38 @@ Append blocks in array order, separated by `"\n\n"`, to the `content` of the las
 
 **Verification.** With the pinned values, anyone can fetch reproducible data again, render it by these rules, and compare it byte for byte with the signed input. `code` data is reproducible from the repo and commits. For `chain` data, while the pinned tip remains on the best chain: `getblockhash`, `getblock`, `getblockheader`, `getreceipts`, `gettx`, and `getaddresstxs` can be reproduced at any later tip by excluding everything above the pinned height and calculating `confirmations` from that height; `validateaddress` does not depend on the chain tip. `getaccount` returns only current state, so it can be reproduced only while the node's tip is the pinned tip. `getutxos`, `getorder`, and `getordersof` also depend on the node's mempool and might not be reproducible even at that tip. Canonical vectors are in `chain/crates/bombyx-client/tests/vectors/tools.json`: input line + raw fetched results → expanded line.
 
+### 4.1c Row selection
+
+Counting and summing many rows is unreliable for a model. With `bombyx_select`, the model only lists the matching rows of a pinned array, and the bridge does the arithmetic.
+
+**Request extension.** A line with `bombyx_tools` can include `bombyx_select`, an object with exactly the keys `tool`, `call`, `path`, and optionally `sum` and `pick`:
+
+| Key | Constraints |
+|---|---|
+| `tool` | Index of a `chain` tool in `bombyx_tools` |
+| `call` | Index of a call in that tool |
+| `path` | 0–8 strings: object keys leading from the call's `result` to an array `A` of 0–1024 objects |
+| `sum` | 1–8 distinct strings. Each names a key whose value in every element of `A` is an unsigned integer, or a string of decimal digits without leading zeros (amounts in RPC results are strings); the total over all of `A` is at most 2⁶⁴−1 |
+| `pick` | 1–8 distinct strings. Each names a key present in every element of `A` |
+
+The line must not set `response_format`. These checks run on the fetched data; a failure fails the upload.
+
+**Expansion.** After the tool blocks, the bridge appends `"\n\n"` and the following text to the same user message, where `<T>`, `<C>` and `<P>` are `tool`, `call` and the canonical JSON of `path`:
+
+```text
+[select: tool <T> call <C> path <P>] Answer {"rows":[...]} with the zero-based positions of the matching entries.
+```
+
+It sets `response_format` to `{"json_schema":{"name":"bombyx_select","schema":S,"strict":true},"type":"json_schema"}` with `n = |A|` and
+
+```text
+S = {"additionalProperties":false,"properties":{"rows":{"items":{"maximum":max(n−1,0),"minimum":0,"type":"integer"},"maxItems":n,"type":"array"}},"required":["rows"],"type":"object"}
+```
+
+then removes `bombyx_select`. The bridge keeps `sum`, `pick` and those fields of `A` locally. Canonical vectors are in `chain/crates/bombyx-client/tests/vectors/select.json`.
+
+**Results.** In the batch output file, each successful line with a selection gains the top-level key `bombyx_select`. Its value is `{"count":k,"pick":{key:[values…]},"rows":R,"sum":{key:total}}`, with each total an integer, where `R` is the selected positions in ascending order and `pick` lists values in the order of `R`. If the content is not `{"rows":[…]}` with distinct positions below `n`, the value is `{"error":message}`. Metering, review and `/v1/batches/{id}/review/content` use the delivered bytes unchanged.
+
 ### 4.2 Creating a batch
 
 1. `endpoint` must be `/v1/chat/completions` and `completion_window` must be `24h`. `metadata` is an object with arbitrary values. A BOMX string in `max_price` sets this batch's cap and must be at most `--max-batch-price`. If supplied, `plain_shares` must be `"allow"` or `"forbid"`; other values return 400. With `"forbid"`, every micro-batch upload carries `plain_shares:"forbid"`, asking the provider not to send the winning tile's plaintext witness to the pool when mining (enforced by the provider). The default is to allow this.

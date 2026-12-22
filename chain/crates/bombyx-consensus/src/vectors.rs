@@ -130,8 +130,8 @@ fn samples() -> [(&'static str, Transaction, Vec<TxOut>); 5] {
             accounts: vec![AccountMeta { id: h32(0x51), writable: true }, AccountMeta { id: h32(0x52), writable: false }],
             data: b"hello".to_vec(),
             deposit: Some(Deposit { account: 0, amount: amt(136_000) }),
-            fuel_limit: 1_000_000,
-            fuel_price: 3,
+            gas_limit: 1_000_000,
+            gas_price: 3,
         },
         outputs: vec![pay(700, 0x42)],
     };

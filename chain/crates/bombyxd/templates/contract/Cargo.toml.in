@@ -17,7 +17,7 @@ bombyx-contract-test = { {{test}} }
 # Standalone project, not part of an outer workspace.
 [workspace]
 
-# Optimized for size: code length counts toward load fuel and the storage deposit.
+# Optimized for size: code length counts toward load gas and the storage deposit.
 [profile.release]
 opt-level = "z"
 lto = true

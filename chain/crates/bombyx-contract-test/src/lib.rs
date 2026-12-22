@@ -113,15 +113,15 @@ pub fn r(id: Hash32) -> AccountMeta {
     AccountMeta { id, writable: false }
 }
 
-/// A call body; `deposit = Some((account index, atoms))`. Fuel limit 10 million, price 1.
+/// A call body; `deposit = Some((account index, atoms))`. Gas limit 10 million, price 1.
 pub fn call(program: Hash32, accounts: Vec<AccountMeta>, data: Vec<u8>, deposit: Option<(u8, u64)>) -> CallBody {
     CallBody {
         program,
         accounts,
         data,
         deposit: deposit.map(|(account, a)| Deposit { account, amount: Amount::from_atoms(a).unwrap() }),
-        fuel_limit: 10_000_000,
-        fuel_price: 1,
+        gas_limit: 10_000_000,
+        gas_price: 1,
     }
 }
 
@@ -182,7 +182,7 @@ pub fn events<'a>(rep: &'a Report, name: &str) -> Vec<&'a [u8]> {
 
 /// Typed calls and state on a [`Sandbox`].
 pub trait SandboxExt {
-    /// Calls `program` with an instruction built by the program's `ix` module, signed by `signers`. Fuel limit 10 million, price 1.
+    /// Calls `program` with an instruction built by the program's `ix` module, signed by `signers`. Gas limit 10 million, price 1.
     fn send(&mut self, program: Hash32, ix: Instruction, signers: &[Address]) -> Report;
     /// Decodes account `id` as the `#[state]` type `T`; `None` if the account does not exist.
     ///
@@ -236,7 +236,7 @@ mod tests {
         let mut log = b"EVTmint\0\0\0\0".to_vec();
         log.push(9);
         let logs = [log, b"EVTburn\0\0\0\0x".to_vec(), b"plain".to_vec()].map(|data| bombyx_vm::Log { program: id, data }).to_vec();
-        let rep = Report { failure: None, fuel_used: 0, logs, return_data: vec![], appended: vec![] };
+        let rep = Report { failure: None, gas_used: 0, logs, return_data: vec![], appended: vec![], fee_refund: 0 };
         assert_eq!(events(&rep, "mint"), vec![[9u8].as_slice()]);
         assert!(events(&rep, "transfer").is_empty());
     }

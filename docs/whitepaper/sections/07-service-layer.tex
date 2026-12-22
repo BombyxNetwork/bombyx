@@ -2,11 +2,15 @@
 
 \subsection{Workloads}
 
-The initial service consists of four tool-oriented workloads: chain queries,
-historical summaries, code summaries and structured extraction. The baseline
-model is Qwen3-1.7B in non-thinking mode, from the Qwen3 family~\cite{S7}.
-These tasks supply material in the input and request a bounded response.
-These input-heavy tasks suit inference mining: about 76\% of their FLOPs are minable (\cref{sec:mining-coverage}).
+Bombyx does not operate an AI service. It routes customers' inference
+requests to providers' devices, holds payment in on-chain escrow and releases
+it against signed receipts; the gateway never holds funds. The network does
+not restrict what requests are for. The initial interface is batch chat
+completions in the OpenAI Batch format, served only by models listed in
+official manifests and priced by the manifest. The baseline model is
+Qwen3-1.7B in non-thinking mode, from the Qwen3 family~\cite{S7}. Later
+versions may admit provider-declared models, once a provider can be shown to
+run the model it declares, and provider quotes.
 
 \subsection{Reviewable inputs}
 
@@ -15,10 +19,10 @@ hashes, runtime, quantization, kernel profile, decoding configuration, limits,
 evaluation-set hash and prices. These fields specify the model configuration
 and metering context offered to the customer.
 
-The customer bridge fetches tool data at upload time. It pins the chain-tip
+The customer bridge can optionally fetch on-chain or source data at upload time. It pins the chain-tip
 height, block identifier and source commit, renders the data into messages
 using canonical JSON, and only then requests a quote and signs. The rendered
-tool data is therefore bound by the input commitment. The gateway and
+fetched data is therefore bound by the input commitment. The gateway and
 provider receive the resulting standard rows.
 Pinning identifies the material supplied to inference; it does not establish
 that the generated answer is correct. The certificate's scope remains the

@@ -46,24 +46,24 @@ fn owned(tag: &str, owner: Hash32, len: usize) -> Slot {
     Slot { id: id(tag), account: Some(Account { owner, balance: min_balance(len) + 1_000_000, data: vec![7; len], executable: false }), writable: true }
 }
 
-fn call(slots: &[Slot], input: &[u8], fuel: u64) -> Outcome {
-    execute(Call { slots: slots.to_vec(), program: 0, input: input.to_vec(), signers: vec![], deposit: None, fuel_limit: fuel, env: Env { height: 1, mining_height: 1, time: 1 } })
+fn call(slots: &[Slot], input: &[u8], gas: u64) -> Outcome {
+    execute(Call { slots: slots.to_vec(), program: 0, input: input.to_vec(), signers: vec![], deposit: None, gas_limit: gas, env: Env { height: 1, mining_height: 1, time: 1 } })
 }
 
-fn bench(name: &str, slots: &[Slot], input: &[u8], fuel: u64) {
+fn bench(name: &str, slots: &[Slot], input: &[u8], gas: u64) {
     let reps = 3;
     let mut best = Duration::MAX;
     let mut used = 0;
     let mut res = None;
     for _ in 0..reps {
         let t = Instant::now();
-        let o = call(slots, input, fuel);
+        let o = call(slots, input, gas);
         best = best.min(t.elapsed());
-        used = o.fuel_used;
+        used = o.gas_used;
         res = Some(o.result);
     }
     let ns = best.as_nanos() as f64;
-    println!("{name:<34} fuel {used:>11}  {:>9.2} ms  {:>7.3} ns/fuel  {:?}", ns / 1e6, ns / used.max(1) as f64, res.unwrap());
+    println!("{name:<34} gas {used:>11}  {:>9.2} ms  {:>7.3} ns/gas  {:?}", ns / 1e6, ns / used.max(1) as f64, res.unwrap());
 }
 
 fn fixed(name: &str, n: u32, mut f: impl FnMut()) {
@@ -92,7 +92,7 @@ fn main() {
     let on = |name: &str| filter.is_empty() || name.contains(&filter);
     let f = 200_000_000;
 
-    println!("== instructions (each row runs {f} fuel)");
+    println!("== instructions (each row runs {f} gas)");
     let cases: Vec<(&str, String)> = vec![
         ("alu i64 mul/add/xor", looped("(local $a i64) (local $b i64)", "(local.set $b (i64.const 3))",
             "(local.set $a (i64.add (i64.mul (local.get $a) (local.get $b)) (i64.const 7))) (local.set $b (i64.xor (local.get $b) (local.get $a)))")),
@@ -185,18 +185,18 @@ fn main() {
         }
     }
 
-    println!("== fixed overhead not charged in fuel");
+    println!("== fixed overhead not charged in gas");
     let tiny = program("tiny", module(1, r#"(func (export "entrypoint") (result i32) (i32.const 0))"#));
     if on("floor") {
         let o = call(std::slice::from_ref(&tiny), &[], 1_000_000);
-        println!("  (tiny call uses {} fuel)", o.fuel_used);
+        println!("  (tiny call uses {} gas)", o.gas_used);
         fixed("floor: tiny program, ok", 2_000, || {
             call(std::slice::from_ref(&tiny), &[], 1_000_000);
         });
         fixed("floor: validate tiny", 2_000, || {
             let _ = validate_code(&tiny.account.as_ref().unwrap().data);
         });
-        fixed("floor: tiny program, fuel_limit 1", 2_000, || {
+        fixed("floor: tiny program, gas_limit 1", 2_000, || {
             call(std::slice::from_ref(&tiny), &[], 1);
         });
     }
@@ -205,7 +205,7 @@ fn main() {
         let g1 = program("grow1", module(1, r#"(func (export "entrypoint") (result i32) (i32.const 0))"#));
         let o = call(std::slice::from_ref(&g), &[], 10_000_000);
         let o1 = call(std::slice::from_ref(&g1), &[], 10_000_000);
-        println!("  (grow 63 pages: {} fuel vs {} without, {:?})", o.fuel_used, o1.fuel_used, o.result);
+        println!("  (grow 63 pages: {} gas vs {} without, {:?})", o.gas_used, o1.gas_used, o.result);
         fixed("grow: 1→64 pages", 2_000, || {
             call(std::slice::from_ref(&g), &[], 10_000_000);
         });
@@ -219,7 +219,7 @@ fn main() {
             heavy.push(owned(&format!("h{i}"), id("big"), 65536));
         }
         let o = call(&heavy, &[], u64::MAX / 2);
-        println!("  (heavy ok call uses {} fuel: {:?})", o.fuel_used, o.result);
+        println!("  (heavy ok call uses {} gas: {:?})", o.gas_used, o.result);
         fixed("heavy: 512KiB prog+31×64KiB, limit 1", 50, || {
             call(&heavy, &[], 1);
         });
@@ -241,7 +241,7 @@ fn main() {
                 let _ = validate_code(&code);
             });
             let len = code.len() as u64;
-            println!("{:<34} {:>12} fuel at LOAD_PER_BYTE", "  load fee", len * bombyx_vm::fuel::LOAD_PER_BYTE);
+            println!("{:<34} {:>12} gas at LOAD_PER_BYTE", "  load fee", len * bombyx_vm::gas::LOAD_PER_BYTE);
         }
     }
 }

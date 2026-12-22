@@ -52,8 +52,9 @@ counted in measurements instead.
 Prefill computes all $m$ input tokens at once and is minable whenever the
 prompt has at least 74 tokens. Single-request decode has $m=1$ and is not
 minable. Workloads with long inputs and short outputs therefore have high
-coverage, and this is the reason the first service is a set of tool tasks
-(\cref{sec:service}) rather than chat.
+coverage. Coverage does not restrict which requests the network accepts
+(\cref{sec:service}): without orders a device mines random matrices, which
+are fully minable, so a low-coverage order only carries fewer block chances.
 
 \paragraph{Model shapes.} The rank-64 rule extends full coverage to models with
 hidden size 1024--1536 (\cref{tab:minable}). Under the earlier rank floor of
@@ -80,7 +81,7 @@ SmolLM2-360M & 960 & 25.0\% & 25.0\% \\
 \end{tabular}
 \end{table}
 
-\paragraph{Tool tasks.} We generated 100 tasks, 25 in each of the four
+\paragraph{Input-heavy tasks.} We generated 100 input-heavy tasks, 25 in each of four
 categories, from the node's RPC and explorer schemas and from source files and
 diffs at a pinned commit. We ran them through Qwen3-1.7B and counted FLOPs
 analytically. The median input-to-output token ratio is 9.1 (2.1 for

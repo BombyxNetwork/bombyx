@@ -212,7 +212,7 @@ impl Mempool {
         (dropped, readded)
     }
 
-    pub fn select(&self, max_bytes: usize, max_fuel: u64) -> Vec<Transaction> {
+    pub fn select(&self, max_bytes: usize, max_gas: u64) -> Vec<Transaction> {
         let mut all: Vec<&Entry> = self.txs.values().collect();
         all.sort_by(|a, b| {
             if rate_lt((b.fee, b.size), (a.fee, a.size)) {
@@ -224,13 +224,13 @@ impl Mempool {
             }
         });
         let mut used = 0usize;
-        let mut fuel = 0u64;
+        let mut gas = 0u64;
         let mut out = Vec::new();
         for e in all {
-            let f = fuel.saturating_add(e.tx.block_fuel());
-            if used + e.size <= max_bytes && f <= max_fuel {
+            let f = gas.saturating_add(e.tx.block_gas());
+            if used + e.size <= max_bytes && f <= max_gas {
                 used += e.size;
-                fuel = f;
+                gas = f;
                 out.push(e.tx.clone());
             }
         }
@@ -295,13 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn contract_calls_fee_policy_and_fuel_budget() {
+    fn contract_calls_fee_policy_and_gas_budget() {
         use bombyx_tx::{CallBody, TxIn, placeholder_witness, sign_inputs};
         let c = funded(2);
         let mut mp = Mempool::default();
         let call = |k: &Keypair, fee: u64| {
             let (op, out) = coin(&c, k);
-            let body = CallBody { program: bombyx_primitives::Hash32([9; 32]), accounts: vec![], data: vec![], deposit: None, fuel_limit: 100_000, fuel_price: 1 };
+            let body = CallBody { program: bombyx_primitives::Hash32([9; 32]), accounts: vec![], data: vec![], deposit: None, gas_limit: 100_000, gas_price: 1 };
             let change = out.value.atoms() - fee;
             let mut tx = Transaction::Call {
                 funding: vec![TxIn { prev: op, witness: placeholder_witness(k).unwrap() }],

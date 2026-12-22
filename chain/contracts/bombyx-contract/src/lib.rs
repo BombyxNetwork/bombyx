@@ -811,7 +811,7 @@ impl<'a> Reader<'a> {
 }
 
 /// Copies byte by byte into `dst`. Volatile writes stop LLVM from turning the loop into `memcpy`: wasm 1.0 has no bulk-memory,
-/// so `memcpy` would link a ~1 KiB software implementation, and code bytes count toward load fuel and the deployment deposit.
+/// so `memcpy` would link a ~1 KiB software implementation, and code bytes count toward load gas and the deployment deposit.
 ///
 /// # Safety
 /// The `src.len()` bytes starting at `dst` must be writable.

@@ -1,0 +1,311 @@
+[
+ {
+  "name": "page rows, integer sum and pick",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"s1\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"system\", \"content\": \"只依据所给数据回答。\"}, {\"role\": \"user\", \"content\": \"List the transactions at block index 0.\"}], \"bombyx_tools\": [{\"tool\": \"chain\", \"calls\": [{\"method\": \"getaddresstxs\", \"params\": {\"address\": \"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\", \"limit\": 4}}]}], \"bombyx_select\": {\"tool\": 0, \"call\": 0, \"path\": [\"txs\"], \"sum\": [\"index\"], \"pick\": [\"height\"]}, \"max_tokens\": 64}}",
+  "fetched": [
+   {
+    "height": 254374,
+    "tip": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "results": [
+     {
+      "next": "254278:21",
+      "txs": [
+       {
+        "height": 254346,
+        "index": 23,
+        "txid": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0"
+       },
+       {
+        "height": 254338,
+        "index": 0,
+        "txid": "646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464"
+       },
+       {
+        "height": 254321,
+        "index": 0,
+        "txid": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+       },
+       {
+        "height": 254307,
+        "index": 24,
+        "txid": "bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf"
+       }
+      ]
+     }
+    ]
+   }
+  ],
+  "answers": [
+   {
+    "content": "{\"rows\":[2,1]}",
+    "result": {
+     "count": 2,
+     "rows": [
+      1,
+      2
+     ],
+     "sum": {
+      "index": 0
+     },
+     "pick": {
+      "height": [
+       254338,
+       254321
+      ]
+     }
+    }
+   },
+   {
+    "content": " {\"rows\": []}\n",
+    "result": {
+     "count": 0,
+     "rows": [],
+     "sum": {
+      "index": 0
+     },
+     "pick": {
+      "height": []
+     }
+    }
+   },
+   {
+    "content": "{\"rows\":[1,1]}",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "{\"rows\":[4]}",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "{\"rows\":[-1]}",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "{\"rows\":[1.0]}",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "```json\n{\"rows\":[1]}\n```",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "{\"rows\":[1],\"count\":1}",
+    "result": {
+     "error": true
+    }
+   },
+   {
+    "content": "[1]",
+    "result": {
+     "error": true
+    }
+   }
+  ],
+  "expanded": "{\"body\":{\"max_tokens\":64,\"messages\":[{\"content\":\"只依据所给数据回答。\",\"role\":\"system\"},{\"content\":\"List the transactions at block index 0.\\n\\n[tool: chain @ height 254374 block 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f]\\n{\\\"calls\\\":[{\\\"method\\\":\\\"getaddresstxs\\\",\\\"params\\\":{\\\"address\\\":\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\",\\\"limit\\\":4},\\\"result\\\":{\\\"next\\\":\\\"254278:21\\\",\\\"txs\\\":[{\\\"height\\\":254346,\\\"index\\\":23,\\\"txid\\\":\\\"e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0\\\"},{\\\"height\\\":254338,\\\"index\\\":0,\\\"txid\\\":\\\"646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464\\\"},{\\\"height\\\":254321,\\\"index\\\":0,\\\"txid\\\":\\\"2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e\\\"},{\\\"height\\\":254307,\\\"index\\\":24,\\\"txid\\\":\\\"bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf\\\"}]}}]}\\n\\n[select: tool 0 call 0 path [\\\"txs\\\"]] Answer {\\\"rows\\\":[...]} with the zero-based positions of the matching entries.\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\",\"response_format\":{\"json_schema\":{\"name\":\"bombyx_select\",\"schema\":{\"additionalProperties\":false,\"properties\":{\"rows\":{\"items\":{\"maximum\":3,\"minimum\":0,\"type\":\"integer\"},\"maxItems\":4,\"type\":\"array\"}},\"required\":[\"rows\"],\"type\":\"object\"},\"strict\":true},\"type\":\"json_schema\"}},\"custom_id\":\"s1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}",
+  "stored": {
+   "sum": [
+    "index"
+   ],
+   "pick": [
+    "height"
+   ],
+   "rows": [
+    {
+     "index": 23,
+     "height": 254346
+    },
+    {
+     "index": 0,
+     "height": 254338
+    },
+    {
+     "index": 0,
+     "height": 254321
+    },
+    {
+     "index": 24,
+     "height": 254307
+    }
+   ]
+  }
+ },
+ {
+  "name": "second tool, top-level array, digit-string amounts",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"s2\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"user\", \"content\": \"Which outputs are spendable?\"}], \"bombyx_tools\": [{\"tool\": \"code\", \"repo\": \"https://example.org/r\", \"commit\": \"4b825dc642cb6eb9a060e54bf8d69288fbee4904\", \"paths\": [\"a\"]}, {\"tool\": \"chain\", \"calls\": [{\"method\": \"getaccount\", \"params\": [\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\"]}, {\"method\": \"getutxos\", \"params\": {\"address\": \"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\"}}]}], \"bombyx_select\": {\"tool\": 1, \"call\": 1, \"path\": [], \"sum\": [\"amount\", \"index\"], \"pick\": [\"txid\", \"spendable\"]}}}",
+  "fetched": [
+   {
+    "files": [
+     "x"
+    ]
+   },
+   {
+    "height": 273459,
+    "tip": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "results": [
+     {
+      "balance": "1"
+     },
+     [
+      {
+       "amount": "150572491",
+       "coinbase": false,
+       "height": 267756,
+       "index": 3,
+       "spendable": true,
+       "txid": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d"
+      },
+      {
+       "amount": "18446744073558979124",
+       "coinbase": true,
+       "height": 267700,
+       "index": 0,
+       "spendable": false,
+       "txid": "6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e"
+      },
+      {
+       "amount": "0",
+       "coinbase": false,
+       "height": 267650,
+       "index": 1,
+       "spendable": true,
+       "txid": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+      }
+     ]
+    ]
+   }
+  ],
+  "answers": [
+   {
+    "content": "{\"rows\":[2,0,1]}",
+    "result": {
+     "count": 3,
+     "rows": [
+      0,
+      1,
+      2
+     ],
+     "sum": {
+      "amount": 18446744073709551615,
+      "index": 4
+     },
+     "pick": {
+      "txid": [
+       "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+       "6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e",
+       "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+      ],
+      "spendable": [
+       true,
+       false,
+       true
+      ]
+     }
+    }
+   },
+   {
+    "content": "{\"rows\":[0,2]}",
+    "result": {
+     "count": 2,
+     "rows": [
+      0,
+      2
+     ],
+     "sum": {
+      "amount": 150572491,
+      "index": 4
+     },
+     "pick": {
+      "txid": [
+       "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+       "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+      ],
+      "spendable": [
+       true,
+       true
+      ]
+     }
+    }
+   }
+  ],
+  "expanded": "{\"body\":{\"messages\":[{\"content\":\"Which outputs are spendable?\\n\\n[tool: code @ https://example.org/r 4b825dc642cb6eb9a060e54bf8d69288fbee4904]\\n{\\\"files\\\":[{\\\"content\\\":\\\"x\\\",\\\"path\\\":\\\"a\\\"}]}\\n\\n[tool: chain @ height 273459 block 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f]\\n{\\\"calls\\\":[{\\\"method\\\":\\\"getaccount\\\",\\\"params\\\":[\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\"],\\\"result\\\":{\\\"balance\\\":\\\"1\\\"}},{\\\"method\\\":\\\"getutxos\\\",\\\"params\\\":{\\\"address\\\":\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\"},\\\"result\\\":[{\\\"amount\\\":\\\"150572491\\\",\\\"coinbase\\\":false,\\\"height\\\":267756,\\\"index\\\":3,\\\"spendable\\\":true,\\\"txid\\\":\\\"5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d\\\"},{\\\"amount\\\":\\\"18446744073558979124\\\",\\\"coinbase\\\":true,\\\"height\\\":267700,\\\"index\\\":0,\\\"spendable\\\":false,\\\"txid\\\":\\\"6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e\\\"},{\\\"amount\\\":\\\"0\\\",\\\"coinbase\\\":false,\\\"height\\\":267650,\\\"index\\\":1,\\\"spendable\\\":true,\\\"txid\\\":\\\"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f\\\"}]}]}\\n\\n[select: tool 1 call 1 path []] Answer {\\\"rows\\\":[...]} with the zero-based positions of the matching entries.\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\",\"response_format\":{\"json_schema\":{\"name\":\"bombyx_select\",\"schema\":{\"additionalProperties\":false,\"properties\":{\"rows\":{\"items\":{\"maximum\":2,\"minimum\":0,\"type\":\"integer\"},\"maxItems\":3,\"type\":\"array\"}},\"required\":[\"rows\"],\"type\":\"object\"},\"strict\":true},\"type\":\"json_schema\"}},\"custom_id\":\"s2\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}",
+  "stored": {
+   "sum": [
+    "amount",
+    "index"
+   ],
+   "pick": [
+    "txid",
+    "spendable"
+   ],
+   "rows": [
+    {
+     "amount": "150572491",
+     "index": 3,
+     "txid": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+     "spendable": true
+    },
+    {
+     "amount": "18446744073558979124",
+     "index": 0,
+     "txid": "6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e",
+     "spendable": false
+    },
+    {
+     "amount": "0",
+     "index": 1,
+     "txid": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+     "spendable": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "empty array, no fields",
+  "line": "{\"url\": \"/v1/chat/completions\", \"custom_id\": \"s3\", \"method\": \"POST\", \"body\": {\"model\": \"qwen3-1.7b\", \"messages\": [{\"role\": \"system\", \"content\": \"只依据所给数据回答。\"}, {\"role\": \"user\", \"content\": \"List the transactions at block index 0.\"}], \"bombyx_tools\": [{\"tool\": \"chain\", \"calls\": [{\"method\": \"getaddresstxs\", \"params\": {\"address\": \"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\", \"limit\": 4}}]}], \"bombyx_select\": {\"tool\": 0, \"call\": 0, \"path\": [\"txs\"]}}}",
+  "fetched": [
+   {
+    "height": 1,
+    "tip": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+    "results": [
+     {
+      "next": null,
+      "txs": []
+     }
+    ]
+   }
+  ],
+  "answers": [
+   {
+    "content": "{\"rows\":[]}",
+    "result": {
+     "count": 0,
+     "rows": [],
+     "sum": {},
+     "pick": {}
+    }
+   },
+   {
+    "content": "{\"rows\":[0]}",
+    "result": {
+     "error": true
+    }
+   }
+  ],
+  "expanded": "{\"body\":{\"messages\":[{\"content\":\"只依据所给数据回答。\",\"role\":\"system\"},{\"content\":\"List the transactions at block index 0.\\n\\n[tool: chain @ height 1 block 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f]\\n{\\\"calls\\\":[{\\\"method\\\":\\\"getaddresstxs\\\",\\\"params\\\":{\\\"address\\\":\\\"365ddf73a47fa7a8d23451032049f9e269442194a03996af66cd6dacba1301fd4aa6a5a14a1631d51a875c8525a9e2d3\\\",\\\"limit\\\":4},\\\"result\\\":{\\\"next\\\":null,\\\"txs\\\":[]}}]}\\n\\n[select: tool 0 call 0 path [\\\"txs\\\"]] Answer {\\\"rows\\\":[...]} with the zero-based positions of the matching entries.\",\"role\":\"user\"}],\"model\":\"qwen3-1.7b\",\"response_format\":{\"json_schema\":{\"name\":\"bombyx_select\",\"schema\":{\"additionalProperties\":false,\"properties\":{\"rows\":{\"items\":{\"maximum\":0,\"minimum\":0,\"type\":\"integer\"},\"maxItems\":0,\"type\":\"array\"}},\"required\":[\"rows\"],\"type\":\"object\"},\"strict\":true},\"type\":\"json_schema\"}},\"custom_id\":\"s3\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\"}",
+  "stored": {
+   "sum": [],
+   "pick": [],
+   "rows": []
+  }
+ }
+]

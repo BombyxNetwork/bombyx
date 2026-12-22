@@ -37,8 +37,8 @@ pub enum BlockError {
     TxRoot,
     #[error("duplicate txid in block")]
     DuplicateTx,
-    #[error("contract fuel limits exceed block maximum")]
-    TooMuchFuel,
+    #[error("contract gas limit exceeds block maximum")]
+    TooMuchGas,
     #[error("work: {0}")]
     Work(#[from] WorkError),
 }
@@ -130,9 +130,8 @@ impl Block {
                 return Err(BlockError::DuplicateTx);
             }
         }
-        let fuel = self.txs.iter().try_fold(0u64, |acc, t| acc.checked_add(t.block_fuel()));
-        if fuel.is_none_or(|f| f > params.max_block_fuel) {
-            return Err(BlockError::TooMuchFuel);
+        if self.txs.iter().any(|t| t.block_gas() > params.max_block_gas) {
+            return Err(BlockError::TooMuchGas);
         }
         if tx_root(&self.txs) != h.tx_root {
             return Err(BlockError::TxRoot);

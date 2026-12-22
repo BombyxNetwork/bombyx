@@ -78,7 +78,7 @@ done
 TP=$("$BIN" contract deploy $(RA "$R1") --key "$D/auth" --wasm $WASM/bombyx_example_token.wasm | awk '/^program/{print $2}'); settle "$R1"
 BIG=$(hexof "${PS[0]}" --seed text:big --seed u32:7)
 "$BIN" contract call $(RA "$R1") --program "${PS[0]}" --key "$D/auth" --account "$BIG:w" \
-  --ix u8:0 --ix u32:7 --ix u32:65536 --deposit 0:min:65536 --fuel 50000000 >/dev/null; settle "$R1"
+  --ix u8:0 --ix u32:7 --ix u32:65536 --deposit 0:min:65536 --gas 50000000 >/dev/null; settle "$R1"
 check "big account len" "$("$BIN" contract show $(RA "$R1") --id "$BIG" | awk '/^data /{print length($2)/2}')" 65536
 
 MINT=$(hexof "$TP" --seed text:mint --seed "id:$AUTH" --seed text:SILK)
@@ -92,7 +92,7 @@ tcall --key "$D/auth" --account "$MINT:w" --account "$HA:w" --ix u8:2 --ix u64:1
 check "alice tokens" "$(u64_at "$R1" "$HA" 65)" 1000
 ROOT0=$(field "$R1" state_root)
 
-FUEL=69000000
+GAS=69000000
 attacker() {
   local i=$1 r=$2 n=$3
   while [ ! -f "$D/stop" ]; do
@@ -100,7 +100,7 @@ attacker() {
     id=$(hexof "${PS[0]}" --seed text:p --seed "u64:$seq")
     if "$BIN" contract call $(RA "$r") --program "${PS[0]}" --key "$D/a$i" \
         --account "$id:w" --account "$BIG" --account "${PS[1]}" --account "${PS[2]}" --account "${PS[3]}" --account "${PS[4]}" \
-        --ix u8:1 --ix "u64:$seq" --ix u16:1024 --ix u8:4 --deposit 0:min:1024 --fuel $FUEL >>"$D/a$i.log" 2>&1; then
+        --ix u8:1 --ix "u64:$seq" --ix u16:1024 --ix u8:4 --deposit 0:min:1024 --gas $GAS >>"$D/a$i.log" 2>&1; then
       n=$((n + 1))
     else
       sleep 0.3
@@ -129,13 +129,13 @@ sleep 5
 users "$R1" 3 1000
 users "$R2" 2 970
 H1=$(field "$R1" height)
-echo "== Contract fuel in ledger blocks $((H0 + 1))..$H1 during the attack (fuel cap per 60-block window)"
+echo "== Contract gas in ledger blocks $((H0 + 1))..$H1 during the attack (gas cap per 60-block window)"
 for h in $(seq $((H0 + 1)) "$H1"); do
   "$BIN" contract receipts $(RA "$R1") --block "$h" | awk '/^tx /{if ($6 > 60000000) {s+=1}} END {print s+0}'
 done >"$D/stress.txt"
 MAXW=$(awk '{c[NR]=$1; s+=$1; if (NR > 60) s-=c[NR-60]; if (s > m) m=s} END {print m+0}' "$D/stress.txt")
 echo "  stress calls in ledger blocks: $(awk '{s+=$1} END {print s+0}' "$D/stress.txt") over $((H1 - H0)) blocks; max in a 60-block window: $MAXW"
-[ "$MAXW" -ge 12 ] || { echo "FAIL attack did not fill the fuel window"; exit 1; }
+[ "$MAXW" -ge 12 ] || { echo "FAIL attack did not fill the gas window"; exit 1; }
 check "contract state changed" "$([ "$(field "$R1" state_root)" != "$ROOT0" ] && echo yes)" yes
 
 echo "== Attack stops: three nodes converge (tip + state_root), mempools drain"

@@ -96,9 +96,9 @@ fn actions(script: Script) -> Result<Vec<(String, Action)>> {
                     deposit: s.deposit,
                     idl: None,
                     cosigner: vec![],
-                    fuel: None,
+                    gas: None,
                     fee: None,
-                    fuel_price: 1,
+                    gas_price: 1,
                 })
             }
             _ => {
@@ -142,7 +142,7 @@ fn validate(c: &Client, actions: &[(String, Action)], signer: Address) -> Result
                 }
                 let idl = idls.get(&call.program).ok_or("Missing deployment IDL")?;
                 c.names(&programs, signer)
-                    .body(call, idl, c.params.max_block_fuel)
+                    .body(call, idl, c.params.max_block_gas)
                     .map_err(|e| format!("{id}: {e}"))?;
                 plan.push(json!({"id":id,"call":call.program,"instruction":call.instruction,"args":call.args,"accounts":call.accounts,"deposit":call.deposit,"simulation":"not run, requires the preceding deployment and state"}));
             }

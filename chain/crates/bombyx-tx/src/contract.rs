@@ -7,20 +7,20 @@ pub const MAX_CODE_BYTES: usize = 512 * 1024;
 pub const MAX_CALL_DATA: usize = 16 * 1024;
 pub const MAX_CALL_ACCOUNTS: usize = 31;
 
-pub const MIN_FUEL_PRICE: u64 = 1;
-pub const CALL_BASE_FUEL: u64 = 10_000;
-pub const ACCOUNT_LOAD_FUEL: u64 = 4_000;
-pub const LOAD_PER_BYTE_FUEL: u64 = 28;
-pub const ACCOUNT_WRITE_BASE_FUEL: u64 = 120_000;
-pub const ACCOUNT_WRITE_PER_BYTE_FUEL: u64 = 10;
+pub const MIN_GAS_PRICE: u64 = 1;
+pub const CALL_BASE_GAS: u64 = 10_000;
+pub const ACCOUNT_LOAD_GAS: u64 = 4_000;
+pub const LOAD_PER_BYTE_GAS: u64 = 28;
+pub const ACCOUNT_WRITE_BASE_GAS: u64 = 120_000;
+pub const ACCOUNT_WRITE_PER_BYTE_GAS: u64 = 10;
 pub const ACCOUNT_FIXED_LEN: u64 = 45;
 
 pub const PROGRAM_META_HEADER: u64 = 33;
 
-pub fn deploy_fuel(code_len: usize) -> u64 {
+pub fn deploy_gas(code_len: usize) -> u64 {
     let len = code_len as u64;
-    let write = |n: u64| ACCOUNT_WRITE_BASE_FUEL + ACCOUNT_WRITE_PER_BYTE_FUEL * (ACCOUNT_FIXED_LEN + n);
-    LOAD_PER_BYTE_FUEL * len + write(len) + write(PROGRAM_META_HEADER)
+    let write = |n: u64| ACCOUNT_WRITE_BASE_GAS + ACCOUNT_WRITE_PER_BYTE_GAS * (ACCOUNT_FIXED_LEN + n);
+    LOAD_PER_BYTE_GAS * len + write(len) + write(PROGRAM_META_HEADER)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,8 +41,8 @@ pub struct CallBody {
     pub accounts: Vec<AccountMeta>,
     pub data: Vec<u8>,
     pub deposit: Option<Deposit>,
-    pub fuel_limit: u64,
-    pub fuel_price: u64,
+    pub gas_limit: u64,
+    pub gas_price: u64,
 }
 
 impl CallBody {
@@ -60,7 +60,7 @@ impl CallBody {
                 w.u8(1).u8(d.account).u64(d.amount.atoms());
             }
         }
-        w.u64(self.fuel_limit).u64(self.fuel_price);
+        w.u64(self.gas_limit).u64(self.gas_price);
     }
 
     pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -72,15 +72,15 @@ impl CallBody {
         }
         let data = r.bytes("call data", MAX_CALL_DATA)?.to_vec();
         let deposit = if read_flag(r)? { Some(Deposit { account: r.u8()?, amount: read_amount(r)? }) } else { None };
-        Ok(Self { program, accounts, data, deposit, fuel_limit: r.u64()?, fuel_price: r.u64()? })
+        Ok(Self { program, accounts, data, deposit, gas_limit: r.u64()?, gas_price: r.u64()? })
     }
 
     pub fn check(&self) -> Result<(), &'static str> {
-        if self.fuel_price < MIN_FUEL_PRICE {
-            return Err("fuel_price below minimum");
+        if self.gas_price < MIN_GAS_PRICE {
+            return Err("gas_price below minimum");
         }
-        if self.fuel_limit < self.min_fuel_limit() {
-            return Err("fuel_limit below the call's fixed cost");
+        if self.gas_limit < self.min_gas_limit() {
+            return Err("gas_limit below the call's fixed cost");
         }
         let mut ids: Vec<&Hash32> = self.accounts.iter().map(|a| &a.id).collect();
         ids.push(&self.program);
@@ -103,11 +103,11 @@ impl CallBody {
         self.deposit.map_or(Amount::ZERO, |d| d.amount)
     }
 
-    pub fn min_fuel_limit(&self) -> u64 {
-        CALL_BASE_FUEL + ACCOUNT_LOAD_FUEL * (1 + self.accounts.len() as u64)
+    pub fn min_gas_limit(&self) -> u64 {
+        CALL_BASE_GAS + ACCOUNT_LOAD_GAS * (1 + self.accounts.len() as u64)
     }
 
     pub fn min_fee(&self) -> Option<u64> {
-        self.fuel_limit.checked_mul(self.fuel_price)
+        self.gas_limit.checked_mul(self.gas_price)
     }
 }

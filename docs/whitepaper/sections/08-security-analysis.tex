@@ -102,9 +102,16 @@ identifiers are 256-bit. All are domain separated (\cref{sec:pq-hash}). Inside t
 soundness is 384-bit (\cref{tab:ledger}).
 
 \paragraph{Certificate soundness.} The non-FRI terms of \cref{tab:ledger} are at least 104 quantum bits, under a
-halving of classical bits. The FRI term lies between a conservative 55 and a
-nominal 100, and limits the total. Forging a certificate would let an attacker
-claim work it did not do; it would not let it spend anyone's coins. A full
+halving of classical bits. The FRI term is about 109 classical bits under the proven
+Johnson bound, with query grinding and the errors of the three levels added.
+We do not halve this figure. The certificate challenge is derived from the
+block header, which commits to the parent block, so a forgery must be found
+within one 120-second block interval and cannot be precomputed. A quadratic
+quantum search would need about $2^{54}$ sequential steps in that window, more
+than $10^{14}$ logical operations per second. Halving remains the rule for
+targets that can be attacked offline: keys, identifiers and digests. Forging a
+certificate would let an attacker claim work it did not do; it would not let it
+spend anyone's coins. A full
 analysis
 of the Fiat--Shamir transform in the quantum random-oracle model has not been
 done.

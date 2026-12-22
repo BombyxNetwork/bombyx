@@ -706,7 +706,7 @@ pub fn check_payee(rpc: &Rpc, to: Address) -> Result<()> {
 pub struct Receipt {
     pub tx: u32,
     pub ok: bool,
-    pub fuel_used: u64,
+    pub gas_used: u64,
     pub exit_code: i32,
     pub error: Option<String>,
     pub return_data: Vec<u8>,
@@ -802,7 +802,7 @@ fn parse_receipt(r: &Value) -> Result<Receipt> {
     Ok(Receipt {
         tx: u32::try_from(u64_at(r, "tx")?).map_err(|_| "receipt tx overflow")?,
         ok,
-        fuel_used: u64_at(r, "fuel_used")?,
+        gas_used: u64_at(r, "gas_used")?,
         exit_code: exit,
         error,
         return_data: hex_bytes(str_at(r, "return_hex")?)?,
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn receipt_logs_pair_with_programs() {
         let p = Hash32([3; 32]).to_string();
-        let r = |programs: Value| json!({"tx": 0, "ok": true, "fuel_used": 1, "exit_code": 0, "error": null, "return_hex": "", "appended": [], "logs_hex": ["6869", ""], "log_programs": programs});
+        let r = |programs: Value| json!({"tx": 0, "ok": true, "gas_used": 1, "exit_code": 0, "error": null, "return_hex": "", "appended": [], "logs_hex": ["6869", ""], "log_programs": programs});
         let got = parse_receipt(&r(json!([p, p]))).unwrap();
         assert_eq!(got.logs, vec![bombyx_vm::Log { program: Hash32([3; 32]), data: b"hi".to_vec() }, bombyx_vm::Log { program: Hash32([3; 32]), data: vec![] }]);
         assert!(parse_receipt(&r(json!([p]))).is_err());

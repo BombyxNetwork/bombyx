@@ -130,6 +130,21 @@ fn request_line_rejections() {
     check(&|v| v["body"]["top_p"] = json!(0), "top_p");
     check(&|v| v["body"]["seed"] = json!(1.5), "seed");
     check(&|v| v["body"]["stop"] = json!(["a", "b", "c", "d", "e"]), "stop");
+    check(&|v| v["body"]["response_format"] = json!("json"), "response_format");
+    check(&|v| v["body"]["response_format"] = json!({ "type": "xml" }), "response_format.type");
+    check(&|v| v["body"]["response_format"] = json!({ "type": "json_object", "x": 1 }), "keys");
+    check(&|v| v["body"]["response_format"] = json!({ "type": "json_schema" }), "keys");
+    let schema = |s: Value| json!({ "type": "json_schema", "json_schema": s });
+    check(&|v| v["body"]["response_format"] = schema(json!({ "name": "a b", "schema": {} })), "name");
+    check(&|v| v["body"]["response_format"] = schema(json!({ "name": "a", "schema": [] })), "schema must");
+    check(&|v| v["body"]["response_format"] = schema(json!({ "name": "a", "schema": {}, "strict": 1 })), "strict");
+    check(&|v| v["body"]["response_format"] = schema(json!({ "name": "a", "schema": {}, "extra": 1 })), "keys");
+    check(&|v| v["body"]["response_format"] = schema(json!({ "name": "a", "schema": { "d": "x".repeat(8185) } })), "8192");
+    for f in [json!({ "type": "text" }), json!({ "type": "json_object" }), schema(json!({ "name": "a", "schema": { "d": "x".repeat(8184) }, "strict": true, "description": "d" }))] {
+        let mut v = base();
+        v["body"]["response_format"] = f;
+        mt.quote(&jsonl(&[v.to_string()])).unwrap();
+    }
     check(&|v| v["body"]["messages"] = json!([]), "messages");
     check(&|v| v["body"]["messages"][0]["role"] = json!("tool"), "role");
     check(&|v| v["body"]["messages"][0]["content"] = json!([{ "type": "text", "text": "x" }]), "content");

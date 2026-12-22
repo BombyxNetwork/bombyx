@@ -13,7 +13,7 @@ python3 -I scripts/vectors/sdk_vectors.py vectors
 
 - Every file has top-level `format` (= `bombyx-vectors/1`) and `about` fields.
 - Bytes are always lowercase hex strings; 48-byte hashes (transaction, block, and order IDs, commitments) are 96 hex characters; 32-byte addresses, program IDs, and account IDs are 64.
-- **Every u64 is a decimal string** (amounts, heights, sequence numbers, fuel, and so on), because JavaScript numbers lose precision above 2^53. u8/u16/u32 are JSON numbers, booleans are JSON booleans, and absent optional fields are `null`.
+- **Every u64 is a decimal string** (amounts, heights, sequence numbers, gas, and so on), because JavaScript numbers lose precision above 2^53. u8/u16/u32 are JSON numbers, booleans are JSON booleans, and absent optional fields are `null`.
 - Hashing: `H(tag, data) = SHA-384(len(tag):u8 ‖ tag ‖ data)`, with domain tags such as `bombyx/v1/tx-id`. Addresses, program IDs, and program-derived account IDs use `H32(tag, data) = SHA-256(len(tag):u8 ‖ tag ‖ data)`, with domain tags such as `bombyx/v1/address32`.
 - Signatures are deterministic ML-DSA-87 (FIPS 204, `rnd = 0`, context string `bombyx/v1/ml-dsa-87`). On-chain signatures are hedged and verify under the same rules; SDKs hold no private keys and only need to parse and forward them.
 - Example keys are derived from 32-byte seeds: alice = `01×32`, bob = `02×32`, gateway = `03×32`, arbitrator = `04×32`. The seeds are used only to generate the vectors and do not appear in the files.
@@ -51,7 +51,7 @@ Action   = {type:"checkpoint", receipt}
          | {type:"dispute", auth, anchor}
          | {type:"ruling", for_provider:bool, penalty, auth}
          | {type:"expire"}
-Call     = {program, accounts:[{id, writable}], data:hex, deposit:{account, amount}|null, fuel_limit, fuel_price}
+Call     = {program, accounts:[{id, writable}], data:hex, deposit:{account, amount}|null, gas_limit, gas_price}
 ```
 
 ## 3. Files

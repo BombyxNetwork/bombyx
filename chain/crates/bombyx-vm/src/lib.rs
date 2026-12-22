@@ -2,7 +2,7 @@
 
 pub mod account;
 pub mod exec;
-pub mod fuel;
+pub mod gas;
 pub mod loader;
 
 pub use account::{ACCOUNT_FIXED_LEN, UNOWNED, Account, Slot, encode_seeds, loader_id, min_balance, pda, program_id};

@@ -93,7 +93,7 @@ CALL = Struct(("program", ID),
               ("accounts", List(Struct(("id", ID), ("writable", "bool")), MAX_CALL_ACCOUNTS)),
               ("data", ("bytes", MAX_CALL_DATA, None)),
               ("deposit", Opt(Struct(("account", "u8"), ("amount", AMT)))),
-              ("fuel_limit", U64), ("fuel_price", U64))
+              ("gas_limit", U64), ("gas_price", U64))
 OUTS = List(OUTPUT, MAX_OUTPUTS)
 INS = ("ins", MAX_INPUTS)
 TX = Union("kind",

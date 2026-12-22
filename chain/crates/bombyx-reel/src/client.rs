@@ -171,7 +171,7 @@ impl<'a> Client<'a> {
         let idl = self
             .idl(j, program, call.idl.as_deref())?
             .ok_or("No IDL. Run reel build or supply --idl <file>.")?;
-        let mut body = names.body(call, &idl, self.params.max_block_fuel)?;
+        let mut body = names.body(call, &idl, self.params.max_block_gas)?;
         let keys = call
             .cosigner
             .iter()
@@ -181,10 +181,10 @@ impl<'a> Client<'a> {
             .chain(keys.iter().map(address_of))
             .collect();
         let simulate = |body: &mut CallBody| -> Result<Value> {
-            let v = if call.fuel.is_some() {
+            let v = if call.gas.is_some() {
                 contract::simulate(&self.rpc, body, &signers)?
             } else {
-                contract::fit_fuel(&self.rpc, body, &signers, self.params.max_block_fuel)?
+                contract::fit_gas(&self.rpc, body, &signers, self.params.max_block_gas)?
             };
             if v["ok"] != true {
                 let code = v["exit_code"].as_i64().and_then(|n| i32::try_from(n).ok());
@@ -214,7 +214,7 @@ impl<'a> Client<'a> {
             .collect();
         let input = json!({"kind":"call","program":program.to_string(),"instruction":call.instruction,"arguments":digest(&body.data),"accounts":accounts,
             "deposit":body.deposit.as_ref().map(|d|(d.account,d.amount.atoms())),"payer":signer.to_text(self.net),
-            "cosigners":signers[1..].iter().map(|a|a.to_text(self.net)).collect::<Vec<_>>(),"fee":call.fee,"fuel":call.fuel,"fuel_price":call.fuel_price});
+            "cosigners":signers[1..].iter().map(|a|a.to_text(self.net)).collect::<Vec<_>>(),"fee":call.fee,"gas":call.gas,"gas_price":call.gas_price});
         j.transact(self, id, input, Some(&idl), || {
             simulate(&mut body)?;
             contract::call_tx(
@@ -378,5 +378,5 @@ pub fn receipt(
         })
         .collect();
     let outputs:Vec<_>=r.appended.iter().map(|(n,o)|json!({"index":n,"amount_atoms":o.value.atoms().to_string(),"to":o.lock.signer().map(|a|a.to_text(net))})).collect();
-    json!({"ok":r.ok,"fuel_used":r.fuel_used,"exit_code":r.exit_code,"error":r.error,"return_hex":hex::encode(&r.return_data),"logs":logs,"outputs":outputs})
+    json!({"ok":r.ok,"gas_used":r.gas_used,"exit_code":r.exit_code,"error":r.error,"return_hex":hex::encode(&r.return_data),"logs":logs,"outputs":outputs})
 }

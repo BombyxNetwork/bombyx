@@ -320,7 +320,7 @@ fn select_aux_keeps_only_includable_items() {
 
     let parent = tip_pos(&n.c).id;
     let before = n.c.window_room(&parent).unwrap();
-    assert_eq!(before.1, n.c.params().max_block_fuel);
+    assert_eq!(before.1, n.c.params().max_block_gas);
     let blk = n.step(aux).unwrap();
     assert_eq!(blk.header.final_epochs, 3);
     let after = n.c.window_room(&blk.header.id()).unwrap();

@@ -98,7 +98,7 @@ fn token_mint_transfer_burn() {
     let (a, b) = (t.open(t.mint, &alice), t.open(t.mint, &bob));
     let rep = t.sb.call(&call(t.p, vec![w(t.mint), w(a)], Ix::op(2).u64(1_000).0, None), &[t.auth]);
     ok(&rep);
-    assert!(rep.fuel_used > 0);
+    assert!(rep.gas_used > 0);
     assert_eq!((t.supply(), t.amount(&a)), (1_000, 1_000));
 
     ok(&t.sb.call(&call(t.p, vec![w(a), w(b)], Ix::op(3).u64(400).0, None), &[alice]));
@@ -273,7 +273,7 @@ fn execution_is_deterministic() {
         let mut t = Token::new();
         let a = t.open(t.mint, &user(2));
         let rep = t.sb.call(&call(t.p, vec![w(t.mint), w(a)], Ix::op(2).u64(5).0, None), &[t.auth]);
-        (rep.fuel_used, t.sb.account(&a).cloned(), t.sb.account(&t.mint).cloned())
+        (rep.gas_used, t.sb.account(&a).cloned(), t.sb.account(&t.mint).cloned())
     };
     assert_eq!(run(), run());
 }
@@ -289,7 +289,7 @@ fn stress_contract_worst_shapes() {
     let big = pda_of(&ps[0], &[b"big", &7u32.to_le_bytes()]);
     let ix = Ix::op(0).0.into_iter().chain(7u32.to_le_bytes()).chain(BIG.to_le_bytes()).collect();
     let mut c = call(ps[0], vec![w(big)], ix, Some((0, min_balance(BIG as usize))));
-    c.fuel_limit = 50_000_000;
+    c.gas_limit = 50_000_000;
     ok(&sb.call(&c, &[payer]));
     assert_eq!(sb.account(&big).unwrap().data.len(), BIG as usize);
 
@@ -299,19 +299,19 @@ fn stress_contract_worst_shapes() {
         accts.extend(ps[1..=usize::from(hops)].iter().map(|p| r(*p)));
         let ix = Ix::op(1).u64(n).0.into_iter().chain(1024u16.to_le_bytes()).chain([hops]).collect();
         let mut c = call(ps[0], accts, ix, Some((0, min_balance(1024))));
-        c.fuel_limit = 200_000_000;
+        c.gas_limit = 200_000_000;
         (id, sb.call(&c, &[payer]))
     };
     let (id, rep) = hammer(&mut sb, 1, 0);
     ok(&rep);
     assert_eq!(sb.account(&id).unwrap().data.len(), 1024);
-    let one = rep.fuel_used;
+    let one = rep.gas_used;
     let (_, rep) = hammer(&mut sb, 2, 4);
     ok(&rep);
-    let deep = rep.fuel_used;
+    let deep = rep.gas_used;
     assert!(deep > one + 4 * 28 * 448 * 1024, "one {one} deep {deep}");
     assert!(deep < 100_000_000, "deep {deep}");
-    println!("stress fuel: hammer hops=0 {one}, hops=4 {deep}");
+    println!("stress gas: hammer hops=0 {one}, hops=4 {deep}");
     let (_, rep) = hammer(&mut sb, 2, 0);
     assert!(!rep.ok());
 

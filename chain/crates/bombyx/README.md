@@ -77,7 +77,7 @@ fn main() -> bombyx::Result<()> {
 }
 ```
 
-Each call is simulated first to set its fuel limit. A call that would fail returns `Error::Rejected` with the exit code and the error name from the IDL, and nothing is sent.
+Each call is simulated first to set its gas limit. A call that would fail returns `Error::Rejected` with the exit code and the error name from the IDL, and nothing is sent.
 
 ## Modules
 

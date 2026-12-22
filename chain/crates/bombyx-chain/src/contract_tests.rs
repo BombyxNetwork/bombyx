@@ -1,7 +1,7 @@
 use bombyx_consensus::{ConsensusParams, LedgerParams, SignedTBlock};
 use bombyx_crypto::{Address, Keypair, SpendPolicy};
 use bombyx_primitives::{Amount, Hash32, Hash48};
-use bombyx_tx::contract::deploy_fuel;
+use bombyx_tx::contract::deploy_gas;
 use bombyx_tx::{AccountMeta, CallBody, Deposit, OutPoint, Transaction, TxIn, TxOut, placeholder_witness, sign_inputs};
 use bombyx_vm::{Account, encode_seeds, loader_id, min_balance, pda, program_id};
 
@@ -108,9 +108,13 @@ fn body(program: Hash32, accounts: Vec<AccountMeta>, data: Vec<u8>, deposit: Opt
         accounts,
         data,
         deposit: deposit.map(|a| Deposit { account: 0, amount: amt(a) }),
-        fuel_limit: 1_000_000,
-        fuel_price: 1,
+        gas_limit: 1_000_000,
+        gas_price: 1,
     }
+}
+
+fn unused(rc: &crate::store::ContractReceipt) -> u64 {
+    1_000_000 - rc.gas_used
 }
 
 fn w(id: Hash32) -> AccountMeta {
@@ -138,7 +142,7 @@ fn deploy_call_withdraw_refund_and_reorg() {
     let bob = addr(&kp(2));
     let code = piggy();
 
-    let dfee = deploy_fuel(code.len()) + 50_000;
+    let dfee = deploy_gas(code.len()) + 50_000;
     let dtx = e.deploy(code.clone(), dfee);
     let pid = program_id(&dtx.txid(), 0);
     let b = e.mine(vec![dtx]);
@@ -159,7 +163,7 @@ fn deploy_call_withdraw_refund_and_reorg() {
     let b = e.mine(vec![t]);
     let r = e.c.receipts(&b.id()).unwrap().unwrap();
     assert!(r[0].ok, "{r:?}");
-    assert!(r[0].fuel_used > 0 && r[0].fuel_used <= 1_000_000);
+    assert!(r[0].gas_used > 0 && r[0].gas_used <= 1_000_000);
     let v = e.c.account(&vault).unwrap().unwrap();
     assert_eq!((v.owner, v.balance, v.data.clone()), (pid, 800_000, vec![0; 8]));
     assert_eq!(b.header.state_root, e.c.state_root().unwrap());
@@ -168,7 +172,13 @@ fn deploy_call_withdraw_refund_and_reorg() {
     let t2 = e.call(body(pid, vec![w(vault)], vec![2], None), 1_000_000);
     let b = e.mine(vec![t1, t2]);
     assert_eq!(counter(&e.c, &vault), 2);
-    assert_eq!(e.c.tindex(&b.id()).unwrap().unwrap().fees, 2_000_000);
+    let rc = e.c.receipts(&b.id()).unwrap().unwrap();
+    for r in &rc {
+        assert_eq!(r.appended, vec![TxOut::pay(amt(unused(r)), addr(&e.alice))]);
+    }
+    let used = rc[0].gas_used + rc[1].gas_used;
+    assert_eq!(e.c.tindex(&b.id()).unwrap().unwrap().fees, used);
+    assert_eq!(e.c.tindex(&b.id()).unwrap().unwrap().gas, used);
     let fork = b.clone();
     let fork_root = e.c.state_root().unwrap();
     let vault_at_fork = e.c.account(&vault).unwrap();
@@ -179,7 +189,8 @@ fn deploy_call_withdraw_refund_and_reorg() {
     let got = e.c.utxo(&take_op).unwrap().unwrap();
     assert_eq!((got.out, got.coinbase), (TxOut::pay(amt(300_000), bob), false));
     assert_eq!(e.c.account(&vault).unwrap().unwrap().balance, 500_000);
-    assert_eq!(e.c.receipts(&main1.id()).unwrap().unwrap()[0].appended, vec![TxOut::pay(amt(300_000), bob)]);
+    let rc = &e.c.receipts(&main1.id()).unwrap().unwrap()[0];
+    assert_eq!(rc.appended, vec![TxOut::pay(amt(300_000), bob), TxOut::pay(amt(unused(rc)), addr(&e.alice))]);
     let bob_hist = e.c.addr_txs(&bob, None, 10).unwrap();
     assert_eq!(bob_hist.iter().map(|h| h.txid).collect::<Vec<_>>(), vec![take_op.txid]);
 
@@ -187,16 +198,17 @@ fn deploy_call_withdraw_refund_and_reorg() {
     let bad_op = OutPoint { txid: t.txid(), index: 1 };
     let main2 = e.mine(vec![t]);
     let rc = e.c.receipts(&main2.id()).unwrap().unwrap();
-    assert!(!rc[0].ok && rc[0].appended.is_empty());
-    assert!(e.c.utxo(&bad_op).unwrap().is_none());
-    assert_eq!(e.c.tindex(&main2.id()).unwrap().unwrap().fees, 1_000_000);
+    assert!(!rc[0].ok && rc[0].appended == vec![TxOut::pay(amt(unused(&rc[0])), addr(&e.alice))]);
+    assert_eq!(e.c.utxo(&bad_op).unwrap().unwrap().out, rc[0].appended[0]);
+    assert_eq!(e.c.tindex(&main2.id()).unwrap().unwrap().fees, rc[0].gas_used);
 
     let t = e.call(body(pid, vec![w(vault)], vec![4], Some(70_000)), 1_000_000);
     let refund_op = OutPoint { txid: t.txid(), index: 1 };
     let main3 = e.mine(vec![t]);
     let rc = e.c.receipts(&main3.id()).unwrap().unwrap();
-    assert!(!rc[0].ok && rc[0].appended == vec![TxOut::pay(amt(70_000), addr(&e.alice))]);
-    assert_eq!(e.c.utxo(&refund_op).unwrap().unwrap().out, TxOut::pay(amt(70_000), addr(&e.alice)));
+    let back = TxOut::pay(amt(70_000 + unused(&rc[0])), addr(&e.alice));
+    assert!(!rc[0].ok && rc[0].appended == vec![back.clone()]);
+    assert_eq!(e.c.utxo(&refund_op).unwrap().unwrap().out, back);
     assert_eq!(counter(&e.c, &vault), 2);
     assert_eq!(e.c.account(&vault).unwrap().unwrap().balance, 500_000);
 
@@ -210,7 +222,7 @@ fn deploy_call_withdraw_refund_and_reorg() {
     assert_eq!(last, Some(AcceptOutcome::NewTip { disconnected: 3 }));
     assert_eq!(e.c.state_root().unwrap(), fork_root);
     assert_eq!(e.c.account(&vault).unwrap(), vault_at_fork);
-    for op in [take_op, refund_op] {
+    for op in [take_op, bad_op, refund_op] {
         assert!(e.c.utxo(&op).unwrap().is_none(), "appended outputs are removed on reorg");
     }
     assert!(e.c.receipts(&main1.id()).unwrap().is_none(), "disconnected block has no receipts");
@@ -223,10 +235,10 @@ fn deploy_call_withdraw_refund_and_reorg() {
 fn contract_validity_rules() {
     let mut e = Env::new();
     let saved = e.coin.clone();
-    let t = e.deploy(piggy(), deploy_fuel(piggy().len()) - 1);
+    let t = e.deploy(piggy(), deploy_gas(piggy().len()) - 1);
     assert_eq!(e.block(&addr(&e.miner), vec![t]).unwrap_err(), ChainError::FeeTooLow { tx: 1 });
     e.coin = saved;
-    let dtx = e.deploy(piggy(), deploy_fuel(piggy().len()));
+    let dtx = e.deploy(piggy(), deploy_gas(piggy().len()));
     let pid = program_id(&dtx.txid(), 0);
     e.mine(vec![dtx]);
 
@@ -235,7 +247,7 @@ fn contract_validity_rules() {
     assert_eq!(e.block(&addr(&e.miner), vec![t]).unwrap_err(), ChainError::FeeTooLow { tx: 1 });
     e.coin = saved.clone();
     let mut huge = body(pid, vec![], vec![0], None);
-    huge.fuel_price = u64::MAX;
+    huge.gas_price = u64::MAX;
     let t = e.call(huge, 0);
     assert_eq!(e.block(&addr(&e.miner), vec![t]).unwrap_err(), ChainError::FeeTooLow { tx: 1 });
     e.coin = saved.clone();
@@ -247,7 +259,7 @@ fn contract_validity_rules() {
     sign_inputs(&e.c.params().chain_id, &mut t, std::slice::from_ref(&saved.1), &[&e.alice]).unwrap();
     assert_eq!(e.block(&addr(&e.miner), vec![t]).unwrap_err(), ChainError::InsufficientInputs { tx: 1 });
     e.coin = saved.clone();
-    let t = e.deploy(b"\0asm\x01\0\0\0".to_vec(), deploy_fuel(8));
+    let t = e.deploy(b"\0asm\x01\0\0\0".to_vec(), deploy_gas(8));
     assert!(matches!(e.block(&addr(&e.miner), vec![t]).unwrap_err(), ChainError::BadCode { tx: 1, .. }));
     e.coin = saved;
 
@@ -258,8 +270,11 @@ fn contract_validity_rules() {
     let parked = Hash32([5; 32]);
     let t3 = e.call(body(pid, vec![w(parked)], vec![0], Some(min_balance(0))), 1_000_000);
     let b = e.mine(vec![t1, t2, t3]);
-    let r: Vec<(bool, usize)> = e.c.receipts(&b.id()).unwrap().unwrap().iter().map(|r| (r.ok, r.appended.len())).collect();
-    assert_eq!(r, vec![(false, 1), (false, 1), (true, 0)]);
+    let rc = e.c.receipts(&b.id()).unwrap().unwrap();
+    let r: Vec<(bool, usize)> = rc.iter().map(|r| (r.ok, r.appended.len())).collect();
+    assert_eq!(r, vec![(false, 1), (false, 1), (true, 1)]);
+    assert_eq!(rc[0].appended, vec![TxOut::pay(amt(5_000 + unused(&rc[0])), addr(&e.alice))]);
+    assert_eq!(rc[2].appended, vec![TxOut::pay(amt(unused(&rc[2])), addr(&e.alice))]);
     assert!(e.c.account(&Hash32([8; 32])).unwrap().is_none());
     assert!(e.c.account(&dust).unwrap().is_none());
     assert_eq!(e.c.account(&parked).unwrap(), Some(Account::unowned(min_balance(0))));
@@ -268,10 +283,10 @@ fn contract_validity_rules() {
 }
 
 #[test]
-fn block_fuel_counts_calls_and_deploys() {
+fn block_gas_counts_calls_and_deploys() {
     let base = crate::testkit::params();
-    let mut e = Env::with(ConsensusParams { max_block_fuel: 2_000_000, ledger: LedgerParams { window_blocks: 1, ..base.ledger }, ..base });
-    let dtx = e.deploy(piggy(), deploy_fuel(piggy().len()));
+    let mut e = Env::with(ConsensusParams { max_block_gas: 2_000_000, ledger: LedgerParams { window_blocks: 1, ..base.ledger }, ..base });
+    let dtx = e.deploy(piggy(), deploy_gas(piggy().len()));
     let pid = program_id(&dtx.txid(), 0);
     e.mine(vec![dtx]);
     let t1 = e.call(body(pid, vec![], vec![0], None), 1_000_000);
@@ -279,9 +294,18 @@ fn block_fuel_counts_calls_and_deploys() {
     e.mine(vec![t1, t2]);
     let t1 = e.call(body(pid, vec![], vec![0], None), 1_000_000);
     let t2 = e.call(body(pid, vec![], vec![0], None), 1_000_000);
-    let t3 = e.deploy(piggy(), deploy_fuel(piggy().len()));
+    let t3 = e.deploy(piggy(), deploy_gas(piggy().len()));
+    let b = e.mine(vec![t1, t2, t3]);
+    let rc = e.c.receipts(&b.id()).unwrap().unwrap();
+    assert_eq!(e.c.tindex(&b.id()).unwrap().unwrap().gas, rc[0].gas_used + rc[1].gas_used + deploy_gas(piggy().len()));
+
+    let t1 = e.call(body(pid, vec![], vec![0], None), 1_000_000);
+    let t2 = e.call(CallBody { gas_limit: 2_000_000, ..body(pid, vec![], vec![0], None) }, 2_000_000);
     let m = crate::testkit::mine_m(&e.c, &addr(&e.miner));
-    let blk = crate::testkit::next_t(&e.c, vec![m], vec![t1, t2, t3]).unwrap();
+    assert_eq!(crate::testkit::next_t(&e.c, vec![m.clone()], vec![t1.clone(), t2.clone()]).unwrap_err(), ChainError::Window);
+    let mut blk = crate::testkit::next_t(&e.c, vec![m], vec![t1]).unwrap();
+    blk.txs.push(t2);
+    let blk = crate::testkit::resign(blk);
     assert_eq!(e.c.accept_tblock(&blk, NOW), Err(ChainError::Window));
 }
 
@@ -291,13 +315,13 @@ fn limits_match_executor() {
     assert_eq!(bombyx_tx::contract::MAX_CALL_DATA, bombyx_vm::MAX_INPUT);
     assert_eq!(bombyx_tx::contract::MAX_CALL_ACCOUNTS + 1, bombyx_vm::MAX_ACCOUNTS);
     use bombyx_tx::contract as tc;
-    use bombyx_vm::fuel as vf;
-    assert_eq!((tc::CALL_BASE_FUEL, tc::ACCOUNT_LOAD_FUEL, tc::LOAD_PER_BYTE_FUEL), (vf::CALL_BASE, vf::ACCOUNT_LOAD, vf::LOAD_PER_BYTE));
-    assert_eq!((tc::ACCOUNT_WRITE_BASE_FUEL, tc::ACCOUNT_WRITE_PER_BYTE_FUEL), (vf::ACCOUNT_WRITE_BASE, vf::ACCOUNT_WRITE_PER_BYTE));
+    use bombyx_vm::gas as vf;
+    assert_eq!((tc::CALL_BASE_GAS, tc::ACCOUNT_LOAD_GAS, tc::LOAD_PER_BYTE_GAS), (vf::CALL_BASE, vf::ACCOUNT_LOAD, vf::LOAD_PER_BYTE));
+    assert_eq!((tc::ACCOUNT_WRITE_BASE_GAS, tc::ACCOUNT_WRITE_PER_BYTE_GAS), (vf::ACCOUNT_WRITE_BASE, vf::ACCOUNT_WRITE_PER_BYTE));
     assert_eq!(tc::ACCOUNT_FIXED_LEN, bombyx_vm::ACCOUNT_FIXED_LEN as u64);
     assert_eq!(tc::PROGRAM_META_HEADER, bombyx_vm::META_HEADER as u64);
     assert_eq!(
-        tc::deploy_fuel(100),
+        tc::deploy_gas(100),
         vf::LOAD_PER_BYTE * 100
             + vf::account_write(bombyx_vm::ACCOUNT_FIXED_LEN + 100)
             + vf::account_write(bombyx_vm::ACCOUNT_FIXED_LEN + bombyx_vm::META_HEADER)
@@ -308,7 +332,7 @@ fn limits_match_executor() {
 #[ignore = "timing; run in release"]
 fn worst_block_connect_time() {
     let mut e = Env::new();
-    let dtx = e.deploy(piggy(), deploy_fuel(piggy().len()));
+    let dtx = e.deploy(piggy(), deploy_gas(piggy().len()));
     let pid = program_id(&dtx.txid(), 0);
     e.mine(vec![dtx]);
     let open = |i: u32| {
@@ -320,7 +344,7 @@ fn worst_block_connect_time() {
     let (id0, ix0) = open(0);
     let t = e.call(body(pid, vec![w(id0)], ix0, Some(min_balance(8))), 1_000_000);
     let b = e.mine(vec![t]);
-    let per = e.c.receipts(&b.id()).unwrap().unwrap()[0].fuel_used;
+    let per = e.c.receipts(&b.id()).unwrap().unwrap()[0].gas_used;
     let n = 500u32;
     let connect = |e: &mut Env, txs: Vec<Transaction>| {
         let m = crate::testkit::mine_m(&e.c, &addr(&e.miner));
@@ -333,8 +357,8 @@ fn worst_block_connect_time() {
     let base: Vec<_> = (0..n)
         .map(|i| {
             let mut bd = body(nowhere, vec![w(Hash32([10; 32]))], i.to_le_bytes().to_vec(), None);
-            bd.fuel_limit = bd.min_fuel_limit();
-            let f = bd.fuel_limit;
+            bd.gas_limit = bd.min_gas_limit();
+            let f = bd.gas_limit;
             e.call(bd, f + 2_000)
         })
         .collect();
@@ -344,21 +368,21 @@ fn worst_block_connect_time() {
         .map(|i| {
             let (id, ix) = open(i);
             let mut bd = body(pid, vec![w(id)], ix, Some(min_balance(8)));
-            bd.fuel_limit = per;
+            bd.gas_limit = per;
             e.call(bd, per + 2_000)
         })
         .collect();
     let (t_worst, r) = connect(&mut e, worst);
     assert!(r.iter().all(|x| x.ok));
-    let fuel = u128::from(per) * u128::from(n);
+    let gas = u128::from(per) * u128::from(n);
     let ns = t_worst.saturating_sub(t_base);
     println!(
-        "{n} calls × {per} fuel = {fuel} fuel; connect {} ms, signature-only baseline {} ms; contract part {} ps/fuel",
+        "{n} calls × {per} gas = {gas} gas; connect {} ms, signature-only baseline {} ms; contract part {} ps/gas",
         t_worst / 1_000_000,
         t_base / 1_000_000,
-        ns * 1_000 / fuel
+        ns * 1_000 / gas
     );
-    assert!(ns <= fuel, "contract part {ns} ns > 1 ns/fuel × {fuel}");
+    assert!(ns <= gas, "contract part {ns} ns > 1 ns/gas × {gas}");
 }
 
 #[test]
@@ -378,7 +402,7 @@ fn receipts_record_exit_code_error_and_return_data() {
    (i32.const 0)))"#;
     let mut e = Env::new();
     let code = wat::parse_str(RET).unwrap();
-    let dtx = e.deploy(code.clone(), deploy_fuel(code.len()) + 50_000);
+    let dtx = e.deploy(code.clone(), deploy_gas(code.len()) + 50_000);
     let pid = program_id(&dtx.txid(), 0);
     let b = e.mine(vec![dtx]);
     let d = &e.c.receipts(&b.id()).unwrap().unwrap()[0];
@@ -400,7 +424,7 @@ fn receipts_record_exit_code_error_and_return_data() {
 #[test]
 fn receipt_codec_rejects_inconsistent_status() {
     use crate::store::{ContractReceipt, MAX_RECEIPT_ERROR, decode_receipts, encode_receipts, receipt_error};
-    let ok = ContractReceipt { tx: 0, ok: true, fuel_used: 1, exit_code: 0, error: None, return_data: vec![], appended: vec![], logs: vec![] };
+    let ok = ContractReceipt { tx: 0, ok: true, gas_used: 1, exit_code: 0, error: None, return_data: vec![], appended: vec![], logs: vec![] };
     let bad = [
         ContractReceipt { error: Some("x".into()), ..ok.clone() },
         ContractReceipt { exit_code: 1, ..ok.clone() },
@@ -424,7 +448,7 @@ fn receipt_codec_pins_log_programs() {
     let r = ContractReceipt {
         tx: 2,
         ok: true,
-        fuel_used: 5,
+        gas_used: 5,
         exit_code: 0,
         error: None,
         return_data: vec![],
@@ -450,7 +474,7 @@ fn simulate_matches_block_execution() {
     let alice = addr(&e.alice);
     let bob = addr(&kp(2));
     let code = piggy();
-    let dtx = e.deploy(code.clone(), deploy_fuel(code.len()) + 50_000);
+    let dtx = e.deploy(code.clone(), deploy_gas(code.len()) + 50_000);
     let pid = program_id(&dtx.txid(), 0);
     e.mine(vec![dtx]);
     let seeds = encode_seeds(&[b"piggy"]).unwrap();
@@ -476,7 +500,7 @@ fn simulate_matches_block_execution() {
         let t = e.call(b, 1_000_000);
         let blk = e.mine(vec![t]);
         let rc = &e.c.receipts(&blk.id()).unwrap().unwrap()[0];
-        assert_eq!((rc.ok, rc.fuel_used, &rc.logs, &rc.return_data, &rc.appended), (ok, sim.fuel_used, &sim.logs, &sim.return_data, &sim.appended), "step {i}");
+        assert_eq!((rc.ok, rc.gas_used, &rc.logs, &rc.return_data, &rc.appended), (ok, sim.gas_used, &sim.logs, &sim.return_data, &sim.appended), "step {i}");
         for (id, a) in &sim.changed {
             assert_eq!(&e.c.account(id).unwrap(), a, "step {i}");
         }
@@ -484,10 +508,10 @@ fn simulate_matches_block_execution() {
     assert_eq!(counter(&e.c, &vault), 1);
 
     let mut big = body(pid, vec![w(vault)], vec![2], None);
-    big.fuel_limit = e.c.params().max_block_fuel + 1;
+    big.gas_limit = e.c.params().max_block_gas + 1;
     let dep = body(pid, vec![w(vault)], vec![2], Some(1));
     let mut free = body(pid, vec![w(vault)], vec![2], None);
-    free.fuel_price = 0;
+    free.gas_price = 0;
     let long = body(pid, vec![w(vault)], vec![2; bombyx_tx::contract::MAX_CALL_DATA + 1], None);
     let many = body(pid, (0..=bombyx_tx::contract::MAX_CALL_ACCOUNTS as u8).map(|i| AccountMeta { id: Hash32([i; 32]), writable: false }).collect(), vec![2], None);
     for (b, signers) in [(big, vec![alice]), (dep, vec![]), (free, vec![alice]), (long, vec![alice]), (many, vec![alice])] {
@@ -507,12 +531,12 @@ fn loader_registers_idl_on_chain() {
     let code = piggy();
     let old = {
         let locked = min_balance(code.len());
-        e.contract_tx(|funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs }, locked, deploy_fuel(code.len()))
+        e.contract_tx(|funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs }, locked, deploy_gas(code.len()))
     };
     assert_eq!(e.block(&addr(&e.miner), vec![old]).unwrap_err(), ChainError::InsufficientInputs { tx: 1 });
     e.coin = saved;
 
-    let dtx = e.deploy(code.clone(), deploy_fuel(code.len()));
+    let dtx = e.deploy(code.clone(), deploy_gas(code.len()));
     let pid = program_id(&dtx.txid(), 0);
     let mid = program_meta_id(&pid);
     e.mine(vec![dtx]);
@@ -522,8 +546,8 @@ fn loader_registers_idl_on_chain() {
         accounts: vec![w(mid)],
         data: ix.encode(),
         deposit: deposit.map(|a| Deposit { account: 0, amount: amt(a) }),
-        fuel_limit: 1_000_000,
-        fuel_price: 1,
+        gas_limit: 1_000_000,
+        gas_price: 1,
     };
 
     let idl = br#"{"name":"piggy"}"#.to_vec();
@@ -531,7 +555,7 @@ fn loader_registers_idl_on_chain() {
     let b = e.mine(vec![t]);
     let rc = &e.c.receipts(&b.id()).unwrap().unwrap()[0];
     assert!(rc.ok, "{rc:?}");
-    assert_eq!(rc.appended, vec![TxOut::pay(amt(5), alice)]);
+    assert_eq!(rc.appended, vec![TxOut::pay(amt(5), alice), TxOut::pay(amt(unused(rc)), alice)]);
     assert_eq!(b.header.state_root, e.c.state_root().unwrap());
     let acc = e.c.account(&mid).unwrap().unwrap();
     assert_eq!(acc, Meta { authority: Some(alice), idl: idl.clone() }.account());
@@ -544,7 +568,7 @@ fn loader_registers_idl_on_chain() {
     let t = e.call(loader_call(LoaderIx::SetIdl { program: pid, idl: vec![] }, None), 1_000_000);
     let b = e.mine(vec![t]);
     let rc = &e.c.receipts(&b.id()).unwrap().unwrap()[0];
-    assert!(!rc.ok && rc.appended.is_empty(), "old authority can no longer edit");
+    assert!(!rc.ok && rc.appended == vec![TxOut::pay(amt(unused(rc)), alice)], "old authority can no longer edit");
     assert_eq!(e.c.account(&mid).unwrap().unwrap(), Meta { authority: Some(bob), idl }.account());
 }
 
@@ -568,7 +592,7 @@ fn deploy_onto_occupied_id_fails_and_refunds_deposit() {
         let txn = db.begin_write().unwrap();
         state::apply(&txn, &StateChanges::from([(occupied, Some(squatter.clone()))])).unwrap();
         let mut ov = Overlay::new(&txn);
-        let r = run(&mut ov, 1, &tx, &spent, bombyx_vm::Env::default()).unwrap();
+        let r = run(&mut ov, 1, &tx, &spent, bombyx_vm::Env::default()).unwrap().0;
         assert!(!r.ok);
         assert_eq!(r.error.as_deref(), Some(DEPLOY_OCCUPIED));
         assert_eq!(r.appended, vec![TxOut::pay(amt(bombyx_vm::deploy_deposit(code.len())), payer)]);
@@ -581,7 +605,39 @@ fn deploy_onto_occupied_id_fails_and_refunds_deposit() {
     let txn = db.begin_write().unwrap();
     state::apply(&txn, &StateChanges::from([(pid, Some(unowned))])).unwrap();
     let mut ov = Overlay::new(&txn);
-    let r = run(&mut ov, 1, &tx, &spent, bombyx_vm::Env::default()).unwrap();
+    let r = run(&mut ov, 1, &tx, &spent, bombyx_vm::Env::default()).unwrap().0;
     assert!(r.ok && r.appended.is_empty());
     assert_eq!(ov.into_changes()[&pid].as_ref().unwrap().balance, min_balance(code.len()) + 7);
+}
+
+#[test]
+fn gas_refund_vectors() {
+    let mut e = Env::new();
+    let dtx = e.deploy(piggy(), deploy_gas(piggy().len()));
+    let pid = program_id(&dtx.txid(), 0);
+    e.mine(vec![dtx]);
+    let seeds = encode_seeds(&[b"piggy"]).unwrap();
+    let vault = pda(&pid, &seeds).unwrap();
+    let mut open = vec![1];
+    open.extend_from_slice(&seeds);
+    let t = e.call(body(pid, vec![w(vault)], open, Some(800_000)), 1_000_000);
+    e.mine(vec![t]);
+    let alice = addr(&e.alice);
+    let priced = |data: Vec<u8>, deposit: Option<u64>, limit: u64| CallBody { gas_limit: limit, gas_price: 3, ..body(pid, vec![w(vault)], data, deposit) };
+    let ok = e.call(priced(vec![2], None, 1_000_000), 3_000_000);
+    let failed = e.call(priced(vec![4], Some(70_000), 1_000_000), 3_000_000);
+    let starved = e.call(priced(vec![2], None, 20_000), 60_000);
+    let b = e.mine(vec![ok, failed, starved]);
+    let rc = e.c.receipts(&b.id()).unwrap().unwrap();
+    let got: Vec<(bool, u64, Vec<TxOut>)> = rc.iter().map(|r| (r.ok, r.gas_used, r.appended.clone())).collect();
+    assert_eq!(
+        got,
+        vec![
+            (true, 171_626, vec![TxOut::pay(amt(2_485_122), alice)]),
+            (false, 51_096, vec![TxOut::pay(amt(2_916_712), alice)]),
+            (false, 20_000, vec![]),
+        ]
+    );
+    let entry = e.c.tindex(&b.id()).unwrap().unwrap();
+    assert_eq!((entry.fees, entry.gas), (728_166, 242_722));
 }
