@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
 use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::order::{avail_msg, receipt_msg};
@@ -142,6 +143,8 @@ pub struct Conn {
     /// Sign via `wallet serve` (when set, no local key is used; see `bombyx_wallet::signer`)
     #[arg(skip)]
     pub wallet: Option<bombyx_wallet::signer::WalletLink>,
+    #[arg(skip)]
+    pub service: Arc<OnceLock<bombyx_crypto::Address>>,
 }
 
 #[derive(Subcommand)]
@@ -324,9 +327,14 @@ pub enum ProviderCmd {
         #[command(flatten)]
         conn: Conn,
         /// Model command; stdout must be OpenAI Batch output lines (see `bombyx-gw dev-echo`). Environment: BOMBYX_ORDER, BOMBYX_SEQ, BOMBYX_WORKER,
+        /// BOMBYX_MANIFEST (the batch's manifest ID), BOMBYX_MODEL and BOMBYX_MODEL_DIR (name and directory of the matching `--manifest`),
         /// and BOMBYX_PLAIN_SHARES (`allow`/`forbid`: whether the customer allows plain witness shares)
         #[arg(long)]
         cmd: String,
+        /// Manifest file of a model you serve (repeatable); its directory is passed to the command as BOMBYX_MODEL_DIR.
+        /// The gateway routes only these models to you. Without it you are listed as serving every model of the gateway
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifests: Vec<PathBuf>,
         /// Number of parallel workers (for example, one per GPU, selected in the command with BOMBYX_WORKER)
         #[arg(long, default_value_t = 1)]
         workers: u32,
@@ -450,7 +458,8 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("avail {}", fetch_avail(&conn, &parse_hash(&order)?, seq)?.display());
             Ok(())
         }
-        Cmd::Provider(ProviderCmd::Work { conn, cmd, workers, once, interval_ms, heartbeat_secs, accept }) => {
+        Cmd::Provider(ProviderCmd::Work { conn, cmd, manifests, workers, once, interval_ms, heartbeat_secs, accept }) => {
+            let models = manifests.iter().map(|p| crate::provider::Served::load(p)).collect::<Result<Vec<_>>>()?;
             let watch = match accept.rpc.connect()? {
                 Some(rpc) => {
                     let p = bombyx_consensus::ConsensusParams::named(&conn.network).ok_or_else(|| format!("unknown network {:?}", conn.network))?;
@@ -462,7 +471,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 }
             };
             let accept = accept.policy(&conn.network)?;
-            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, workers, once, interval_ms, heartbeat_secs, accept, watch })
+            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, models, workers, once, interval_ms, heartbeat_secs, accept, watch })
         }
         Cmd::Provider(ProviderCmd::StatusServe { conn, listen }) => crate::status::serve(conn, listen),
         Cmd::Arbitrator(ArbitratorCmd::Disputes { conn }) => {
@@ -624,17 +633,23 @@ fn serve_cmd(
 }
 
 pub fn connect(conn: &Conn) -> Result<Client> {
-    let i = info(conn.gateway)?;
     let chain = ChainId::from_network(&conn.network);
-    if i.chain != chain {
-        return Err(format!("gateway serves chain {}, expected {}", i.chain.0, conn.network));
-    }
+    let service = match conn.service.get() {
+        Some(a) => *a,
+        None => {
+            let i = info(conn.gateway)?;
+            if i.chain != chain {
+                return Err(format!("gateway serves chain {}, expected {}", i.chain.0, conn.network));
+            }
+            *conn.service.get_or_init(|| i.gateway)
+        }
+    };
     let signer = match (&conn.wallet, &conn.unlocked) {
         (Some(w), _) => Signer::Wallet(w.clone()),
         (None, Some(k)) => Signer::Local(k()),
         (None, None) => Signer::Local(load_key(&conn.key)?),
     };
-    Ok(Client { addr: conn.gateway, chain, service: i.gateway, signer })
+    Ok(Client { addr: conn.gateway, chain, service, signer })
 }
 
 pub fn file(conn: &Conn, order: &Hash48, seq: u64, ext: &str) -> PathBuf {
@@ -887,6 +902,7 @@ pub fn fetch_input(conn: &Conn, order: &Hash48, seq: u64) -> Result<Vec<u8>> {
 }
 
 pub struct Task {
+    pub manifest: Hash48,
     pub input: Vec<u8>,
     pub forbid_plain: bool,
 }
@@ -902,7 +918,7 @@ pub fn fetch_task(conn: &Conn, order: &Hash48, seq: u64) -> Result<Task> {
     if input_commitment(&m, order, seq, &input) != b.input_commitment {
         return Err("input does not match the customer's authorized input commitment".into());
     }
-    Ok(Task { input, forbid_plain })
+    Ok(Task { manifest: m, input, forbid_plain })
 }
 
 pub fn fetch_receipt(conn: &Conn, order: &Hash48, seq: u64) -> Result<PathBuf> {
@@ -939,15 +955,20 @@ pub fn fetch_avail(conn: &Conn, order: &Hash48, seq: u64) -> Result<PathBuf> {
     Ok(p)
 }
 
-pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: &Task) -> Result<Vec<u8>> {
+pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: &Task, served: Option<&crate::provider::Served>) -> Result<Vec<u8>> {
     use std::io::Write;
-    let mut ch = Command::new("sh")
-        .arg("-c")
+    let mut c = Command::new("sh");
+    c.arg("-c")
         .arg(cmd)
         .env("BOMBYX_ORDER", order.to_string())
         .env("BOMBYX_SEQ", seq.to_string())
         .env("BOMBYX_WORKER", worker.to_string())
-        .env("BOMBYX_PLAIN_SHARES", crate::rules::plain_shares_str(task.forbid_plain))
+        .env("BOMBYX_MANIFEST", task.manifest.to_string())
+        .env("BOMBYX_PLAIN_SHARES", crate::rules::plain_shares_str(task.forbid_plain));
+    if let Some(m) = served {
+        c.env("BOMBYX_MODEL", &m.name).env("BOMBYX_MODEL_DIR", &m.dir);
+    }
+    let mut ch = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -965,7 +986,7 @@ pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: 
 
 pub fn conn(gateway: impl Into<Endpoint>, key: &Path, dir: &Path) -> Conn {
     let gateway = gateway.into();
-    Conn { gateway, key: key.to_path_buf(), network: DEFAULT_NETWORK.into(), dir: dir.to_path_buf(), unlocked: None, wallet: None }
+    Conn { gateway, key: key.to_path_buf(), network: DEFAULT_NETWORK.into(), dir: dir.to_path_buf(), unlocked: None, wallet: None, service: Default::default() }
 }
 
 #[cfg(test)]

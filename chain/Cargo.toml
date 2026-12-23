@@ -4,33 +4,33 @@ exclude = ["pouw-node"]
 members = ["crates/bombyx-primitives", "crates/bombyx-crypto", "crates/bombyx-tx", "crates/bombyx-consensus", "crates/bombyx-orders", "crates/bombyx-chain", "crates/bombyx-pouw", "crates/bombyx-channel", "crates/bombyx-net", "crates/bombyx-wallet", "crates/bombyx-gateway", "crates/bombyx-client", "crates/bombyxd", "crates/bombyx-reel", "crates/bombyx-prover", "crates/bombyx-pool", "crates/bombyx-vm", "crates/bombyx-contract-test", "crates/bombyx-contract-tests", "crates/bombyx", "crates/bombyx-sdk"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/BombyxNetwork/bombyx"
 homepage = "https://bombyx.network"
 
 [workspace.dependencies]
-bombyx-primitives = { path = "crates/bombyx-primitives", version = "0.4.1" }
-bombyx-crypto = { path = "crates/bombyx-crypto", version = "0.4.1" }
-bombyx-tx = { path = "crates/bombyx-tx", version = "0.4.1" }
-bombyx-consensus = { path = "crates/bombyx-consensus", version = "0.4.1" }
-bombyx-orders = { path = "crates/bombyx-orders", version = "0.4.1" }
-bombyx-chain = { path = "crates/bombyx-chain", version = "0.4.1" }
-bombyx-pouw = { path = "crates/bombyx-pouw", version = "0.4.1" }
-bombyx-channel = { path = "crates/bombyx-channel", version = "0.4.1" }
-bombyx-net = { path = "crates/bombyx-net", version = "0.4.1" }
-bombyx-wallet = { path = "crates/bombyx-wallet", version = "0.4.1" }
-bombyx-gateway = { path = "crates/bombyx-gateway", version = "0.4.1" }
-bombyx-client = { path = "crates/bombyx-client", version = "0.4.1" }
-bombyxd = { path = "crates/bombyxd", version = "0.4.1" }
-bombyx-reel = { path = "crates/bombyx-reel", version = "0.4.1" }
-bombyx-prover = { path = "crates/bombyx-prover", version = "0.4.1" }
-bombyx-pool = { path = "crates/bombyx-pool", version = "0.4.1" }
-bombyx-vm = { path = "crates/bombyx-vm", version = "0.4.1" }
-bombyx-contract-test = { path = "crates/bombyx-contract-test", version = "0.4.1" }
-bombyx-contract = { path = "contracts/bombyx-contract", version = "0.4.1" }
-bombyx = { path = "crates/bombyx", version = "0.4.1" }
+bombyx-primitives = { path = "crates/bombyx-primitives", version = "0.4.2" }
+bombyx-crypto = { path = "crates/bombyx-crypto", version = "0.4.2" }
+bombyx-tx = { path = "crates/bombyx-tx", version = "0.4.2" }
+bombyx-consensus = { path = "crates/bombyx-consensus", version = "0.4.2" }
+bombyx-orders = { path = "crates/bombyx-orders", version = "0.4.2" }
+bombyx-chain = { path = "crates/bombyx-chain", version = "0.4.2" }
+bombyx-pouw = { path = "crates/bombyx-pouw", version = "0.4.2" }
+bombyx-channel = { path = "crates/bombyx-channel", version = "0.4.2" }
+bombyx-net = { path = "crates/bombyx-net", version = "0.4.2" }
+bombyx-wallet = { path = "crates/bombyx-wallet", version = "0.4.2" }
+bombyx-gateway = { path = "crates/bombyx-gateway", version = "0.4.2" }
+bombyx-client = { path = "crates/bombyx-client", version = "0.4.2" }
+bombyxd = { path = "crates/bombyxd", version = "0.4.2" }
+bombyx-reel = { path = "crates/bombyx-reel", version = "0.4.2" }
+bombyx-prover = { path = "crates/bombyx-prover", version = "0.4.2" }
+bombyx-pool = { path = "crates/bombyx-pool", version = "0.4.2" }
+bombyx-vm = { path = "crates/bombyx-vm", version = "0.4.2" }
+bombyx-contract-test = { path = "crates/bombyx-contract-test", version = "0.4.2" }
+bombyx-contract = { path = "contracts/bombyx-contract", version = "0.4.2" }
+bombyx = { path = "crates/bombyx", version = "0.4.2" }
 sha2 = "0.11"
 primitive-types = { version = "0.14", default-features = false }
 thiserror = "2"

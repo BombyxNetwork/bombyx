@@ -152,7 +152,7 @@ pub fn config(a: &ServeArgs) -> Result<Config> {
         }
         _ => return Err("give either --key or --wallet with --wallet-token-file".into()),
     };
-    let conn = Conn { gateway: a.gateway, key, network: a.network.clone(), dir: a.data.join("evidence"), unlocked, wallet };
+    let conn = Conn { gateway: a.gateway, key, network: a.network.clone(), dir: a.data.join("evidence"), unlocked, wallet, service: Default::default() };
     let policy = OrderPolicy {
         provider: parse_user_address(&a.provider, net)?,
         arbitrator: parse_user_address(arbitrator(a)?, net)?,

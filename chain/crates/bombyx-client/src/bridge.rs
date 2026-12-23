@@ -200,6 +200,16 @@ impl Bridge {
         cli::meter(&self.cfg.conn, manifest)
     }
 
+    fn provider_serves(&self, manifest: &Hash48) -> Result<Option<bool>> {
+        let v = http(self.cfg.conn.gateway, "GET", "/v1/providers", &[], b"")?.json()?;
+        let me = self.cfg.policy.provider.0.to_string();
+        let Some(p) = v.as_array().and_then(|a| a.iter().find(|p| p["provider"].as_str() == Some(me.as_str()))) else {
+            return Ok(None);
+        };
+        let m = manifest.to_string();
+        Ok(Some(p["manifests"].as_array().is_none_or(|l| l.iter().any(|x| x.as_str() == Some(m.as_str())))))
+    }
+
     pub fn plan(&self, input_file_id: &str) -> Result<Plan> {
         let f = self.store.file(input_file_id)?.ok_or_else(|| format!("no such file {input_file_id}"))?;
         if f.purpose != "batch" {
@@ -214,6 +224,9 @@ impl Bridge {
             .find(|(n, _)| *n == model)
             .map(|(_, m)| *m)
             .ok_or_else(|| format!("the gateway does not serve model {model:?}"))?;
+        if self.provider_serves(&manifest)? == Some(false) {
+            return Err(format!("the provider does not serve model {model:?}"));
+        }
         let manifest_bytes = self.manifest_bytes(&manifest)?;
         let meter = self.meter(&manifest_bytes)?;
         let max_lines = meter.manifest.max_lines.min(self.gw.max_lines);

@@ -131,8 +131,25 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
     Ok(done)
 }
 
+pub struct Served {
+    pub manifest: Hash48,
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+impl Served {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let name = crate::pricing::Manifest::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?.name;
+        let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = path.parent().ok_or_else(|| format!("{}: no parent directory", path.display()))?.to_path_buf();
+        Ok(Self { manifest: bombyx_wallet::service::manifest_hash(&bytes), name, dir })
+    }
+}
+
 pub struct WorkOpts {
     pub cmd: String,
+    pub models: Vec<Served>,
     pub workers: u32,
     pub once: bool,
     pub interval_ms: u64,
@@ -235,9 +252,47 @@ pub fn watch(conn: &Conn, rpc: &Rpc, dev_fund: Address) -> Result<Vec<Hash48>> {
     Ok(sent)
 }
 
-fn heartbeat(conn: &Conn, workers: u32, idle: u32) -> Result<()> {
-    connect(conn)?.call("POST", "/v1/provider/heartbeat", json!({ "workers": workers, "idle": idle }).to_string().as_bytes())?.json()?;
+fn heartbeat(conn: &Conn, workers: u32, idle: u32, models: &[Served]) -> Result<()> {
+    let mut body = json!({ "workers": workers, "idle": idle });
+    if !models.is_empty() {
+        body["manifests"] = json!(models.iter().map(|m| m.manifest.to_string()).collect::<Vec<_>>());
+    }
+    connect(conn)?.call("POST", "/v1/provider/heartbeat", body.to_string().as_bytes())?.json()?;
     Ok(())
+}
+
+fn check_served(conn: &Conn, models: &[Served]) -> Result<()> {
+    let info = connect(conn)?.call("GET", "/v1/info", b"")?.json()?;
+    let listed: Vec<&str> = info["manifests"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_str).collect()).unwrap_or_default();
+    match models.iter().find(|m| !listed.contains(&m.manifest.to_string().as_str())) {
+        Some(m) => Err(format!("the gateway does not serve model {} (manifest {})", m.name, m.manifest)),
+        None => Ok(()),
+    }
+}
+
+fn serve_task(conn: &Conn, cmd: &str, models: &[Served], o: &Hash48, s: u64, i: u32) -> Result<u64> {
+    let t = fetch_task(conn, o, s)?;
+    let served = models.iter().find(|m| m.manifest == t.manifest);
+    if served.is_none() && !models.is_empty() {
+        return Err(format!("model manifest {} is not served by this provider", t.manifest));
+    }
+    let r = run_model(cmd, o, s, i, &t, served)?;
+    upload(conn, o, s, &r)
+}
+
+const UPLOAD_TRIES: u32 = 5;
+
+fn upload(conn: &Conn, o: &Hash48, s: u64, r: &[u8]) -> Result<u64> {
+    let mut wait = Duration::from_secs(1);
+    for _ in 1..UPLOAD_TRIES {
+        match submit_result(conn, o, s, r) {
+            Ok(h) => return Ok(h),
+            Err(e) => eprintln!("[provider] upload {o} {s}: {e}; retrying in {}s", wait.as_secs()),
+        }
+        std::thread::sleep(wait);
+        wait *= 2;
+    }
+    submit_result(conn, o, s, r)
 }
 
 type Job = (Hash48, u64);
@@ -248,7 +303,7 @@ struct Shared {
     idle: AtomicU32,
 }
 
-fn worker(i: u32, conn: Conn, cmd: String, rx: Arc<Mutex<mpsc::Receiver<Job>>>, sh: Arc<Shared>) {
+fn worker(i: u32, conn: Conn, cmd: String, models: Arc<Vec<Served>>, rx: Arc<Mutex<mpsc::Receiver<Job>>>, sh: Arc<Shared>) {
     loop {
         let job = match rx.lock().map(|r| r.recv()) {
             Ok(Ok(j)) => j,
@@ -256,8 +311,7 @@ fn worker(i: u32, conn: Conn, cmd: String, rx: Arc<Mutex<mpsc::Receiver<Job>>>, 
         };
         sh.idle.fetch_sub(1, Ordering::SeqCst);
         let (o, s) = job;
-        let res = fetch_task(&conn, &o, s).and_then(|t| run_model(&cmd, &o, s, i, &t)).and_then(|r| submit_result(&conn, &o, s, &r));
-        match res {
+        match serve_task(&conn, &cmd, &models, &o, s, i) {
             Ok(h) => println!("done {o} {s} avail_after {h}"),
             Err(e) => {
                 eprintln!("[provider] worker {i}: {o} {s}: {e}");
@@ -277,13 +331,17 @@ pub fn work(conn: &Conn, o: WorkOpts) -> Result<()> {
     if conn.unlocked.is_none() {
         conn.unlocked = Some(bombyx_wallet::account::key_source(&conn.key)?);
     }
+    if !o.models.is_empty() {
+        check_served(&conn, &o.models)?;
+    }
+    let models = Arc::new(o.models);
     let sh = Arc::new(Shared { inflight: Mutex::default(), failed: Mutex::default(), idle: AtomicU32::new(o.workers) });
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
     let handles: Vec<_> = (0..o.workers)
         .map(|i| {
-            let (conn, cmd, rx, sh) = (conn.clone(), o.cmd.clone(), rx.clone(), sh.clone());
-            std::thread::spawn(move || worker(i, conn, cmd, rx, sh))
+            let (conn, cmd, models, rx, sh) = (conn.clone(), o.cmd.clone(), models.clone(), rx.clone(), sh.clone());
+            std::thread::spawn(move || worker(i, conn, cmd, models, rx, sh))
         })
         .collect();
     let mut rejected = HashSet::new();
@@ -299,7 +357,7 @@ pub fn work(conn: &Conn, o: WorkOpts) -> Result<()> {
             next_watch = Instant::now() + WATCH_EVERY;
         }
         if Instant::now() >= next_beat {
-            if let Err(e) = heartbeat(&conn, o.workers, sh.idle.load(Ordering::SeqCst)) {
+            if let Err(e) = heartbeat(&conn, o.workers, sh.idle.load(Ordering::SeqCst), &models) {
                 eprintln!("[provider] heartbeat: {e}");
             }
             next_beat = Instant::now() + Duration::from_secs(o.heartbeat_secs.max(1));
@@ -344,9 +402,19 @@ mod tests {
         let o = Hash48([7; 48]);
         let cmd = r#"printf '%s %s %s ' "$BOMBYX_PLAIN_SHARES" "$BOMBYX_SEQ" "$BOMBYX_WORKER"; cat"#;
         for (forbid, want) in [(false, "allow 3 1 in"), (true, "forbid 3 1 in")] {
-            let t = crate::cli::Task { input: b"in".to_vec(), forbid_plain: forbid };
-            assert_eq!(run_model(cmd, &o, 3, 1, &t).unwrap(), want.as_bytes());
+            let t = crate::cli::Task { manifest: Hash48([9; 48]), input: b"in".to_vec(), forbid_plain: forbid };
+            assert_eq!(run_model(cmd, &o, 3, 1, &t, None).unwrap(), want.as_bytes());
         }
+    }
+
+    #[test]
+    fn model_command_sees_the_batch_model() {
+        let (o, m) = (Hash48([7; 48]), Hash48([9; 48]));
+        let cmd = r#"printf '%s|%s|%s' "$BOMBYX_MANIFEST" "${BOMBYX_MODEL-unset}" "${BOMBYX_MODEL_DIR-unset}""#;
+        let t = crate::cli::Task { manifest: m, input: Vec::new(), forbid_plain: false };
+        assert_eq!(run_model(cmd, &o, 1, 0, &t, None).unwrap(), format!("{m}|unset|unset").as_bytes());
+        let s = Served { manifest: m, name: "qwen3.5-4b".into(), dir: PathBuf::from("/models/qwen3.5-4b") };
+        assert_eq!(run_model(cmd, &o, 1, 0, &t, Some(&s)).unwrap(), format!("{m}|qwen3.5-4b|/models/qwen3.5-4b").as_bytes());
     }
     use bombyx_crypto::Keypair;
     use bombyx_wallet::address_of;

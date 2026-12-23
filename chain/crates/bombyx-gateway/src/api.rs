@@ -302,6 +302,10 @@ async fn upload_batch(
         if who != e.terms.customer {
             return Err(forbidden("only the order's customer may upload batches"));
         }
+        if app.presence.serves(&e.terms.provider, &manifest, now) == Some(false) {
+            let name = app.store.gw.model(&manifest).map_err(bad)?.meter.manifest.name.clone();
+            return Err(bad(format!("the order's provider does not serve model {name}")));
+        }
         let b = app.store.submit_batch(&e, tip, &auth, &manifest, input, forbid_plain, now).map_err(bad)?;
         Ok(json_resp(json!({ "seq": b.seq, "cumulative": b.cumulative.atoms(), "input_commitment": b.input_commitment.to_string() })))
     })
@@ -322,7 +326,11 @@ async fn providers(State(app): State<Arc<App>>) -> Response {
         let mut out = Vec::new();
         for (a, b) in app.presence.live(t) {
             let queued = app.store.todo_for_provider(&a).map_err(bad)?.len();
-            out.push(json!({ "provider": a.0.to_string(), "workers": b.workers, "idle": b.idle, "queued": queued, "last_seen": b.last_seen }));
+            let manifests: Vec<String> = match &b.models {
+                Some(m) => m.iter().map(ToString::to_string).collect(),
+                None => app.store.gw.models.iter().map(|m| m.meter.hash.to_string()).collect(),
+            };
+            out.push(json!({ "provider": a.0.to_string(), "workers": b.workers, "idle": b.idle, "queued": queued, "last_seen": b.last_seen, "manifests": manifests }));
         }
         Ok(json_resp(Value::Array(out)))
     })
@@ -342,11 +350,30 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
         if workers == 0 || workers > crate::presence::MAX_WORKERS || idle > workers {
             return Err(bad(format!("need 1 <= workers <= {} and idle <= workers", crate::presence::MAX_WORKERS)));
         }
+        let models = declared_models(app, v.get("manifests"))?;
         let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty() || !app.store.inbox(&who, now).map_err(bad)?.is_empty();
-        app.presence.beat(who, workers, idle, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
+        app.presence.beat(who, workers, idle, models, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
         Ok(json_resp(json!({ "ttl_secs": crate::presence::HEARTBEAT_TTL_SECS })))
     })
     .await
+}
+
+fn declared_models(app: &App, v: Option<&Value>) -> Result<Option<Vec<Hash48>>, ApiError> {
+    let Some(v) = v else { return Ok(None) };
+    let list = v.as_array().ok_or_else(|| bad("manifests must be an array of manifest IDs"))?;
+    if list.is_empty() || list.len() > app.store.gw.models.len() {
+        return Err(bad(format!("manifests must list 1 to {} models this gateway serves", app.store.gw.models.len())));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for m in list {
+        let h = parse_hash(m.as_str().ok_or_else(|| bad("manifests must be an array of manifest IDs"))?).map_err(bad)?;
+        app.store.gw.model(&h).map_err(bad)?;
+        if out.contains(&h) {
+            return Err(bad(format!("manifest {h} is listed twice")));
+        }
+        out.push(h);
+    }
+    Ok(Some(out))
 }
 
 pub const MAX_STATS_ORDERS: usize = 10_000;
@@ -782,7 +809,7 @@ mod tests {
     use super::*;
     use crate::client::{Client, http, info};
     use crate::pricing::tests::{TOY_TOKENIZER, ok_line};
-    use crate::rules::tests::{M, Q, input, result, toy_model};
+    use crate::rules::tests::{M, Q, input, result, toy_model, toy_model_2};
     use crate::rules::{Gateway, Limits};
 
     fn kp(i: u8) -> Keypair {
@@ -833,9 +860,12 @@ mod tests {
     }
 
     fn setup(tag: &str, limits: Limits) -> T {
+        setup_models(tag, limits, vec![toy_model()])
+    }
+
+    fn setup_models(tag: &str, limits: Limits, models: Vec<crate::rules::Model>) -> T {
         let chain = ChainId::from_network("devnet");
-        let model = toy_model();
-        let m = model.meter.hash;
+        let m = models[0].meter.hash;
         let gk = kp(4);
         let gw = addr(&gk);
         let terms = OrderTerms {
@@ -862,7 +892,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("bombyx-gw-api-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = Store::open(&dir, Gateway::new(chain, gk, vec![model], limits).unwrap()).unwrap();
+        let store = Store::open(&dir, Gateway::new(chain, gk, models, limits).unwrap()).unwrap();
         let mock = Arc::new(Mock(Mutex::new((10, Some(e), false))));
         let app = App::new(store, Box::new(mock.clone()));
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
@@ -1001,7 +1031,7 @@ mod tests {
         std::fs::write(&res, result()).unwrap();
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(t.addr, &key, &pd) };
         let cmd = format!("echo \"$BOMBYX_WORKER $BOMBYX_SEQ\" >> '{}'; cat '{}'", log.display(), res.display());
-        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), models: Vec::new(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts()).unwrap();
         crate::provider::work(&conn, opts()).unwrap();
         let lines = std::fs::read_to_string(&log).unwrap();
@@ -1012,7 +1042,34 @@ mod tests {
         assert_eq!(t.client(1).call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), result());
         let l = http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
         assert_eq!((l[0]["workers"].as_u64(), l[0]["queued"].as_u64()), (Some(3), Some(0)));
+        assert_eq!(l[0]["manifests"], json!([t.m.to_string()]));
         assert!(crate::provider::work(&conn, crate::provider::WorkOpts { workers: 0, ..opts() }).is_err());
+    }
+
+    #[test]
+    fn uploads_follow_the_models_a_provider_declares() {
+        let t = setup_models("models", Limits::default(), vec![toy_model(), toy_model_2()]);
+        let m2 = toy_model_2().meter.hash;
+        let (cust, prov) = (t.client(1), t.client(2));
+        let beat = |ms: Option<Vec<String>>| {
+            let mut b = json!({ "workers": 1, "idle": 1 });
+            if let Some(ms) = ms {
+                b["manifests"] = json!(ms);
+            }
+            prov.call("POST", "/v1/provider/heartbeat", b.to_string().as_bytes()).unwrap().status
+        };
+        for bad in [Some(vec![]), Some(vec![Hash48([9; 48]).to_string()]), Some(vec![m2.to_string(), m2.to_string()])] {
+            assert_eq!(beat(bad), 400);
+        }
+        assert_eq!(beat(Some(vec![m2.to_string()])), 200);
+        let listed = || http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap()[0]["manifests"].clone();
+        assert_eq!(listed(), json!([m2.to_string()]));
+        let r = cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap();
+        assert_eq!(r.status, 400);
+        assert!(String::from_utf8_lossy(&r.body).contains("does not serve model toy-1"), "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(beat(None), 200);
+        assert_eq!(listed(), json!([t.m.to_string(), m2.to_string()]));
+        cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
     }
 
     #[test]
@@ -1230,6 +1287,72 @@ mod tests {
         let cust = t.client(1);
         let big = vec![b'a'; 1024 * 6 + (256 << 10) + 1];
         assert_eq!(cust.call("POST", &t.p("/batches"), &big).unwrap().status, 413);
+    }
+
+    fn relay(back: std::net::SocketAddr, trip: std::path::PathBuf) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let opened = Arc::new(AtomicUsize::new(0));
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let via = front.local_addr().unwrap();
+        let n = opened.clone();
+        std::thread::spawn(move || {
+            let mut dropped = 0;
+            for c in front.incoming().flatten() {
+                n.fetch_add(1, SeqCst);
+                if trip.exists() {
+                    dropped += 1;
+                    if dropped == 2 {
+                        std::fs::remove_file(&trip).unwrap();
+                    }
+                    continue;
+                }
+                let s = std::net::TcpStream::connect(back).unwrap();
+                let (mut up_r, mut up_w, mut down_r, mut down_w) = (c.try_clone().unwrap(), s.try_clone().unwrap(), s, c);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut up_r, &mut up_w);
+                    let _ = up_w.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut down_r, &mut down_w);
+                    let _ = down_w.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        (via, opened)
+    }
+
+    #[test]
+    fn connections_learn_the_gateway_identity_once() {
+        let t = setup("once", Limits::default());
+        let (via, opened) = relay(t.addr, t.dir.join("never"));
+        let key = t.dir.join("once.key");
+        std::fs::write(&key, hex::encode([2u8; 32])).unwrap();
+        let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(via, &key, &t.dir) };
+        let copy = conn.clone();
+        for c in [&conn, &copy, &conn] {
+            crate::cli::poll(c).unwrap();
+        }
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let other = crate::cli::Conn { network: "bombyx-devnet".into(), ..crate::cli::conn(t.addr, &key, &t.dir) };
+        assert!(crate::cli::poll(&other).unwrap_err().contains("gateway serves chain"));
+    }
+
+    #[test]
+    fn provider_retries_a_result_the_gateway_did_not_take() {
+        let t = setup("retry", Limits::default());
+        t.client(1).call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+        let pd = t.dir.join("prov");
+        std::fs::create_dir_all(&pd).unwrap();
+        let (key, res, trip) = (pd.join("key"), pd.join("result"), pd.join("trip"));
+        std::fs::write(&key, hex::encode([2u8; 32])).unwrap();
+        std::fs::write(&res, result()).unwrap();
+        let (via, _) = relay(t.addr, trip.clone());
+        let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(via, &key, &pd) };
+        let cmd = format!("touch '{}'; cat '{}'", trip.display(), res.display());
+        let opts = crate::provider::WorkOpts { cmd, models: Vec::new(), workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        crate::provider::work(&conn, opts).unwrap();
+        assert!(!trip.exists());
+        assert_eq!(t.client(1).call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), result());
     }
 
     #[test]

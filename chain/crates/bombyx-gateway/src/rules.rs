@@ -330,6 +330,12 @@ pub(crate) mod tests {
         Model::new(toy_manifest(1_000, 2_000, 16).encode().into_bytes(), TOY_TOKENIZER.as_bytes().to_vec()).unwrap()
     }
 
+    pub(crate) fn toy_model_2() -> Model {
+        let mut f = toy_manifest(2_500, 5_000, 16);
+        f.name = "toy-2".into();
+        Model::new(f.encode().into_bytes(), TOY_TOKENIZER.as_bytes().to_vec()).unwrap()
+    }
+
     pub(crate) fn input() -> Vec<u8> {
         format!("{}\n{}\n", req("1", "a", Some(4)), req("2", "b", Some(4))).into_bytes()
     }

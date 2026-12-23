@@ -85,7 +85,9 @@ fn world(tag: &str) -> World {
     let mut m = dev::manifest(P_IN, P_OUT, 4);
     m.max_lines = 2;
     let model = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
-    let g = rules::Gateway::new(p.chain_id, kp(4), vec![model], rules::Limits::default()).unwrap();
+    m.name = "toy-2".into();
+    let model2 = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    let g = rules::Gateway::new(p.chain_id, kp(4), vec![model, model2], rules::Limits::default()).unwrap();
     let app = gapi::App::new(gstore::Store::open(&dir.join("gw"), g).unwrap(), Box::new(gapi::RpcChain(rpc.clone())));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -146,6 +148,7 @@ impl World {
             dir: data.join("evidence"),
             unlocked: Some(bombyx_wallet::account::key_source(&key_file(&self.dir, 1)).unwrap()),
             wallet: None,
+            service: Default::default(),
         };
         let cfg = Config {
             data: data.clone(),
@@ -507,6 +510,23 @@ fn escrow(w: &World, oid: &bombyx_primitives::Hash48) -> Option<bombyx_tx::Escro
         Some(Lock::Escrow(e)) => Some(*e),
         _ => None,
     }
+}
+
+#[test]
+fn bridge_refuses_a_model_its_provider_does_not_serve() {
+    let mut w = world("unserved");
+    let info = http(Endpoint::from(w.gw), "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+    let toy2 = info["models"].as_array().unwrap().iter().find(|m| m["name"] == "toy-2").unwrap()["manifest"].clone();
+    w.client(2).call("POST", "/v1/provider/heartbeat", json!({ "workers": 1, "idle": 1, "manifests": [toy2] }).to_string().as_bytes()).unwrap().json().unwrap();
+    let (_b, addr, key) = w.bridge(false);
+    let api = Api { addr, key };
+    let f = api.upload(&input(&["k1"]));
+    let (code, v) = api.create(&f, Value::Null);
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["message"], "the provider does not serve model \"toy-1\"");
+    let f2 = api.upload(&format!("{}\n", dev::request("k2", "toy-2", "a a", Some(4))));
+    let (code, v) = api.create(&f2, Value::Null);
+    assert!((200..300).contains(&code), "{v}");
 }
 
 #[test]
