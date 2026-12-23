@@ -308,5 +308,43 @@
       "instruction": "nope",
       "why": "unknown instruction"
     }
+  ],
+  "types": [
+    {
+      "size": 1,
+      "type": "array(1)",
+      "valid": true
+    },
+    {
+      "size": 4627,
+      "type": "array(4627)",
+      "valid": true
+    },
+    {
+      "size": 8192,
+      "type": "array(8192)",
+      "valid": true
+    },
+    {
+      "type": "array(0)",
+      "valid": false
+    },
+    {
+      "type": "array(8193)",
+      "valid": false
+    },
+    {
+      "type": "array(01)",
+      "valid": false
+    },
+    {
+      "size": 256,
+      "type": "bytes(255)",
+      "valid": true
+    },
+    {
+      "type": "bytes(256)",
+      "valid": false
+    }
   ]
 }

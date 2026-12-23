@@ -45,7 +45,7 @@ fn transfer(ctx: &Ctx, from: Acc, to: Acc, amount: u64) -> Result { … }
 - On `wasm32`, the macro generates `entrypoint`; the contract must not also invoke `entrypoint!`, because the duplicate definition fails to compile.
 - Events generate `events::name(ctx: &Ctx, fields…) -> Result`, which emits a log in the form `EVT ‖ topic:8 ‖ encoded_fields` (§5).
 - Errors generate `pub const name: Error = Error::custom(n)`.
-- Compile-time checks reject duplicate tags, instruction names, event names, error names, or error codes; duplicate account and argument names within an instruction; names that do not match `[A-Za-z_][A-Za-z0-9_]*` or exceed 64 bytes; event names over 8 bytes; variable-length event fields; `bytes(N)` outside 1 ≤ N ≤ 255; `array(N)` outside 1 ≤ N ≤ 1024; and an IDL larger than 16 KiB.
+- Compile-time checks reject duplicate tags, instruction names, event names, error names, or error codes; duplicate account and argument names within an instruction; names that do not match `[A-Za-z_][A-Za-z0-9_]*` or exceed 64 bytes; event names over 8 bytes; variable-length event fields; `bytes(N)` outside 1 ≤ N ≤ 255; `array(N)` outside 1 ≤ N ≤ 8192; and an IDL larger than 16 KiB.
 
 ## 3. JSON format
 

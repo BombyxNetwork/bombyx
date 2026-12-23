@@ -375,8 +375,31 @@ pub fn run_work(work: &dyn Work, blocks: Option<u64>, interval_ms: u64, sealer: 
     Ok(won)
 }
 
+fn exit_on_signal() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().map_err(|e| e.to_string())?;
+    let (mut term, mut int) = {
+        let _g = rt.enter();
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::terminate()).map_err(|e| e.to_string())?, signal(SignalKind::interrupt()).map_err(|e| e.to_string())?)
+    };
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let s = rt.block_on(async {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                }
+            });
+            eprintln!("[prover] {s}: exiting");
+            std::process::exit(0);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn main_with(sealer: &dyn Sealer) {
-    if let Err(e) = run(&Cli::parse(), sealer) {
+    if let Err(e) = exit_on_signal().and_then(|()| run(&Cli::parse(), sealer)) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }

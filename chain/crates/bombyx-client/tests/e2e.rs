@@ -13,7 +13,7 @@ use bombyx_crypto::{Address, Keypair};
 use bombyx_gateway::cli::{self as gcli, Conn};
 use bombyx_gateway::client::{Client, Endpoint, http};
 use bombyx_gateway::pricing::dev;
-use bombyx_gateway::provider::{Policy, auto_accept, committed};
+use bombyx_gateway::provider::{Policy, auto_accept, committed, watch};
 use bombyx_gateway::{api as gapi, rules, store as gstore};
 use bombyx_net::NodeHandle;
 use bombyx_primitives::Amount;
@@ -107,11 +107,12 @@ impl World {
     }
 
     fn provider_mode(&self, deliver: bool) {
-        let (rpc, prov, stop) = (self.rpc.clone(), self.prov.clone(), self.stop.clone());
+        let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
         let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
         let mut rejected = std::collections::HashSet::new();
         let mut round = move || -> bombyx_wallet::Result<()> {
             auto_accept(&prov, &rpc, &policy, &mut rejected)?;
+            watch(&prov, &rpc, dev_fund)?;
             if !deliver {
                 return Ok(());
             }
@@ -499,6 +500,72 @@ fn provider_timeout_then_unilateral_refund() {
     assert_eq!(bond_back, bond_value, "no penalty: bond fully returned");
     wait_until("refund spendable", 30, || coins(&w, cust) == c0 + refund);
     assert_eq!(coins(&w, prov), p0 + bond_value);
+}
+
+fn escrow(w: &World, oid: &bombyx_primitives::Hash48) -> Option<bombyx_tx::EscrowLock> {
+    match state(&w.rpc, oid).unwrap().escrow.map(|(_, o)| o.lock) {
+        Some(Lock::Escrow(e)) => Some(*e),
+        _ => None,
+    }
+}
+
+#[test]
+fn bridge_closes_with_its_latest_receipt_and_finalizes() {
+    let mut w = world("close");
+    w.provider();
+    let (b, addr, key) = w.bridge_with(false, 120, 20);
+    let api = Api { addr, key };
+    let f = api.upload(&input(&["k1", "k2"]));
+    let id = api.create(&f, Value::Null).1["id"].as_str().unwrap().to_string();
+    let v = api.wait(&id, "completed", |v| v["status"] == "completed");
+    let metered = atoms(&v["bombyx"]["metered"]);
+    let order = b.store.orders().unwrap()[0].order.clone();
+    let oid = parse_hash(&order).unwrap();
+    let budget = escrow(&w, &oid).unwrap().terms.budget.atoms();
+    assert_eq!(api.json("POST", "/v1/orders/nope/close", Value::Null).0, 404);
+    let r = api.ok("POST", &format!("/v1/orders/{order}/close"), Value::Null);
+    assert_eq!(r["close_requested"], true);
+    assert_eq!(api.ok("GET", "/v1/billing", Value::Null)["orders"][0]["closing"], true);
+    wait_until("closing at the receipted amount", 60, || escrow(&w, &oid).and_then(|e| e.closing).is_some_and(|c| c.cumulative.atoms() == metered));
+    let cust = address_of(&kp(1));
+    let c0 = coins(&w, cust);
+    wait_until("finalized by the bridge", 120, || state(&w.rpc, &oid).unwrap().escrow.is_none());
+    wait_until("refund spendable", 30, || coins(&w, cust) == c0 + budget - metered);
+    wait_until("close request cleared", 10, || !b.store.orders().unwrap()[0].close_requested);
+}
+
+#[test]
+fn provider_challenges_an_under_reported_close() {
+    let mut w = world("challenge");
+    w.provider();
+    let (b, addr, key) = w.bridge_with(false, 120, 20);
+    let api = Api { addr, key };
+    let f = api.upload(&input(&["c1", "c2"]));
+    let id = api.create(&f, Value::Null).1["id"].as_str().unwrap().to_string();
+    let v = api.wait(&id, "completed", |v| v["status"] == "completed");
+    let metered = atoms(&v["bombyx"]["metered"]);
+    assert!(metered > 0);
+    let oid = parse_hash(&b.store.orders().unwrap()[0].order).unwrap();
+    let e = escrow(&w, &oid).unwrap();
+    assert_eq!((e.settled, e.closing), (Amount::ZERO, None), "the receipt is held off chain");
+
+    let start = bombyx_wallet::auth::sign(&w.p.chain_id, &kp(1), oid, bombyx_wallet::auth::AuthRequest::Start { party: bombyx_tx::Party::Customer }).unwrap();
+    let action = OrderAction::StartClose { initiator: bombyx_tx::Party::Customer, auth: start.auth, receipt: None, anchor: 0 };
+    let (tx, _, _) = build_action(&w.rpc, &w.p.chain_id, w.p.dev_fund, &oid, &action, None).unwrap();
+    submit_tx(&w.rpc, &tx).unwrap();
+    wait_until("close raised to the receipt", 60, || escrow(&w, &oid).and_then(|e| e.closing).is_some_and(|c| c.cumulative.atoms() == metered));
+    let close = escrow(&w, &oid).unwrap().closing.unwrap();
+    assert!(close.seq >= 1);
+    assert!(w.prov.dir.join(format!("{oid}-{}.receipt", close.seq)).exists());
+
+    wait_until("challenge window over", 120, || state(&w.rpc, &oid).unwrap().mining_height > close.deadline);
+    let bond = state(&w.rpc, &oid).unwrap().bond.unwrap().1.value.atoms();
+    let (tx, _, _) = build_action(&w.rpc, &w.p.chain_id, w.p.dev_fund, &oid, &OrderAction::Finalize, None).unwrap();
+    submit_tx(&w.rpc, &tx).unwrap();
+    wait_until("finalized", 30, || state(&w.rpc, &oid).unwrap().escrow.is_none());
+    let to = |a: Address| tx.outputs().iter().filter(|o| o.lock == Lock::Pay(a)).map(|o| o.value.atoms()).sum::<u64>();
+    assert!(to(address_of(&kp(2))) > bond, "provider is paid for the receipted work");
+    wait_until("watcher marks the order closed", 30, || w.prov.dir.join(format!("{oid}.closed")).exists());
 }
 
 #[test]

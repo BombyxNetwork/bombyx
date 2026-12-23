@@ -26,7 +26,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn bad(e: String) -> Response {
     let status = if e.starts_with("no such") {
         StatusCode::NOT_FOUND
-    } else if e.starts_with("idempotency key reused") || e.starts_with("review changed") {
+    } else if e.starts_with("idempotency key reused") || e.starts_with("review changed") || e.starts_with("a batch is still using") {
         StatusCode::CONFLICT
     } else {
         StatusCode::BAD_REQUEST
@@ -231,6 +231,7 @@ pub fn router(b: Arc<Bridge>) -> Router {
         .route("/v1/batches/{id}/review", get(review))
         .route("/v1/batches/{id}/review/content", get(review_content))
         .route("/v1/billing", get(billing))
+        .route("/v1/orders/{id}/close", post(close))
         .layer(middleware::from_fn_with_state(b.clone(), auth))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD + (1 << 20)))
         .layer(middleware::from_fn_with_state(b.clone(), guard))
@@ -409,6 +410,10 @@ async fn accept(State(b): State<Arc<Bridge>>, Path(id): Path<String>, body: Byte
 
 async fn dispute(State(b): State<Arc<Bridge>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
     decide(b, id, body, Decision::Dispute).await
+}
+
+async fn close(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+    Ok(ok(blocking(&b, move |b| b.request_close(&id)).await?))
 }
 
 async fn billing(State(b): State<Arc<Bridge>>) -> ApiResult {

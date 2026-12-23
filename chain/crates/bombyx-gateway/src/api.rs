@@ -1001,7 +1001,7 @@ mod tests {
         std::fs::write(&res, result()).unwrap();
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(t.addr, &key, &pd) };
         let cmd = format!("echo \"$BOMBYX_WORKER $BOMBYX_SEQ\" >> '{}'; cat '{}'", log.display(), res.display());
-        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None };
+        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts()).unwrap();
         crate::provider::work(&conn, opts()).unwrap();
         let lines = std::fs::read_to_string(&log).unwrap();

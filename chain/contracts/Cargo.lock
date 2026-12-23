@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "bombyx-contract"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bombyx-contract-macros",
 ]
 
 [[package]]
 name = "bombyx-contract-macros"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -59,6 +59,10 @@ pub const KERNEL_POUW_V2_PQ_M21: u32 = 3;
 pub const KERNEL_POUW_V2_PQ_DEVNET: u32 = 4;
 
 impl ConsensusParams {
+    pub fn named(network: &str) -> Option<Self> {
+        [Self::devnet(), Self::devnet_pouw(), Self::testnet()].into_iter().find(|p| p.network == network)
+    }
+
     pub fn devnet() -> Self {
         let pow_limit = U256::from(0x7f_ffffu64) << 216;
         Self {

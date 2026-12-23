@@ -7,8 +7,9 @@ use bombyx_gateway::cli::{self, Conn};
 use bombyx_gateway::pricing::Meter;
 use bombyx_gateway::rules;
 use bombyx_primitives::{Amount, Hash48};
-use bombyx_tx::{OrderTerms, Transaction};
-use bombyx_wallet::auth::AuthFile;
+use bombyx_tx::{Lock, OrderAction, OrderTerms, Party, Transaction};
+use bombyx_wallet::action::build_action;
+use bombyx_wallet::auth::{AuthFile, AuthRequest};
 use bombyx_wallet::http::{http, now};
 use bombyx_wallet::open::Draft;
 use bombyx_wallet::rpc::{Rpc, mempool, spendable, state, submit_tx};
@@ -364,6 +365,9 @@ impl Bridge {
         if let Err(e) = self.watch_disputes() {
             eprintln!("[client] disputes: {e}");
         }
+        if let Err(e) = self.watch_closes() {
+            eprintln!("[client] closes: {e}");
+        }
     }
 
     fn set_phase(&self, id: &str, phase: Phase, f: impl FnOnce(&mut BatchRec)) -> Result<BatchRec> {
@@ -483,7 +487,7 @@ impl Bridge {
             return self.finish(b, "failed", Some(("order_rejected", "the provider returned a draft with different order terms".into())));
         }
         let tx = c.signer.finish_open(&self.cfg.params.chain_id, theirs)?;
-        self.store.put_order(&OrderRec { order: order.into(), created_at: now(), retired: false, dispute: None })?;
+        self.store.put_order(&OrderRec { order: order.into(), created_at: now(), retired: false, dispute: None, close_requested: false })?;
         self.set_phase(&b.id, Phase::Opening { order: order.into(), tx: hex::encode(tx.encode()), since: now() }, |_| {})?;
         if let Err(e) = submit_tx(&self.cfg.rpc, &tx) {
             eprintln!("[client] {}: open tx: {e} (will retry)", b.id);
@@ -649,6 +653,61 @@ impl Bridge {
         Ok(())
     }
 
+    pub fn request_close(&self, order: &str) -> Result<Value> {
+        let rec = self.store.orders()?.into_iter().find(|o| o.order == order).ok_or_else(|| format!("no such order {order}"))?;
+        self.store.update_order(order, |r| {
+            r.retired = true;
+            r.close_requested = true;
+        })?;
+        if self.leased("")?.contains(order) {
+            self.store.update_order(order, |r| {
+                r.retired = rec.retired;
+                r.close_requested = rec.close_requested;
+            })?;
+            return Err("a batch is still using this order; wait for it to finish or cancel it".into());
+        }
+        Ok(json!({ "order": order, "close_requested": true }))
+    }
+
+    fn close_step(&self, o: &OrderRec) -> Result<()> {
+        let oid = parse_hash(&o.order)?;
+        let st = state(&self.cfg.rpc, &oid)?;
+        let e = match st.escrow.as_ref().map(|(_, out)| &out.lock) {
+            Some(Lock::Escrow(e)) => **e,
+            _ => return self.store.update_order(&o.order, |r| r.close_requested = false),
+        };
+        if st.pending_in_mempool || e.pending.is_some() {
+            return Ok(());
+        }
+        let p = &self.cfg.params;
+        let (action, what) = match e.closing {
+            None => {
+                let receipt = match cli::latest_receipt(&self.cfg.conn, &oid)? {
+                    Some((seq, path)) if seq > e.seq => Some(AuthFile::load(&path, "receipt", &oid)?.receipt()?),
+                    _ => None,
+                };
+                let auth = cli::connect(&self.cfg.conn)?.signer.sign_auth(&p.chain_id, oid, AuthRequest::Start { party: Party::Customer })?;
+                (OrderAction::StartClose { initiator: Party::Customer, auth: auth.auth, receipt, anchor: 0 }, "started closing")
+            }
+            Some(c) if st.mining_height > c.deadline => (OrderAction::Finalize, "finalized"),
+            Some(_) => return Ok(()),
+        };
+        let (tx, _, _) = build_action(&self.cfg.rpc, &p.chain_id, p.dev_fund, &oid, &action, None)?;
+        let txid = submit_tx(&self.cfg.rpc, &tx)?;
+        eprintln!("[client] order {}: {what} (tx {txid})", o.order);
+        Ok(())
+    }
+
+    fn watch_closes(&self) -> Result<()> {
+        let leased = self.leased("")?;
+        for o in self.store.orders()?.into_iter().filter(|o| o.close_requested && !leased.contains(&o.order)) {
+            if let Err(e) = self.close_step(&o) {
+                eprintln!("[client] order {}: close: {e}", o.order);
+            }
+        }
+        Ok(())
+    }
+
     fn watch_disputes(&self) -> Result<()> {
         for o in self.store.orders()? {
             let Some(w) = o.dispute.filter(|w| !w.submitted) else { continue };
@@ -782,6 +841,7 @@ impl Bridge {
                 "authorized_unsettled": authorized.to_string(),
                 "refundable": refundable.to_string(),
                 "disputing": o.dispute.is_some(),
+                "closing": o.close_requested,
             }));
         }
         let batches: Vec<Value> = self

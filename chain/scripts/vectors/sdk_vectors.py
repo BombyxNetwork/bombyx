@@ -494,7 +494,7 @@ def idl_type(s):
     fixed = {"u8": 1, "u16": 2, "u32": 4, "u64": 8, "bool": 1, "id": 32}
     if s in fixed:
         return (s, fixed[s])
-    for p, mx in (("bytes", 255), ("array", 1024)):
+    for p, mx in (("bytes", 255), ("array", 8192)):
         if isinstance(s, str) and s.startswith(p + "(") and s.endswith(")"):
             n = s[len(p) + 1:-1]
             if n and all(c in "0123456789" for c in n) and not (len(n) > 1 and n[0] == "0") and 1 <= int(n) <= mx:
@@ -694,6 +694,14 @@ def idl_decode_event(events, log: bytes):
 
 def check_idl(f, ck, _):
     ixs, events, states = idl_parse(f["idl"])
+    for c in f["types"]:
+        text = f["idl"].replace('"type":"bytes(32)"', '"type":"' + c["type"] + '"')
+        if c["valid"]:
+            kind, n = idl_type(c["type"])
+            ck.eq(n + (kind == "bytes"), c["size"], f"types {c['type']} encoded size")
+            idl_parse(text)
+        else:
+            ck.rejects(lambda: idl_parse(text), f"types {c['type']}")
     ck.n += 1
     for c in f["encode"]:
         ck.eq(idl_encode(ixs, c["instruction"], c["args"]).hex(), c["data"], f"encode {c['instruction']} {c['args']}")

@@ -26,6 +26,7 @@ bombyx-crypto = { workspace = true }
 getrandom = "0.4"
 clap = { version = "4", features = ["derive"] }
 hex.workspace = true
+tokio = { version = "1.54", features = ["rt", "macros", "signal"] }
 
 [dev-dependencies]
 bombyx-chain = { workspace = true, features = ["testkit"] }

@@ -16,7 +16,7 @@ pub const VERSION: u32 = 2;
 pub const MAX_NAME: usize = 64;
 /// Maximum N for `bytes(N)` and `array(N)`.
 pub const MAX_BYTES: usize = 255;
-pub const MAX_ARRAY: usize = 1024;
+pub const MAX_ARRAY: usize = 8192;
 /// Maximum event name length (= topic length).
 pub const TOPIC_LEN: usize = 8;
 
@@ -218,7 +218,7 @@ const fn pkg(s: &str) -> bool {
 const fn check_ty(ty: Ty) {
     match ty {
         Ty::Bytes(n) => assert!(n >= 1 && n <= MAX_BYTES, "bytes(N) requires 1 <= N <= 255"),
-        Ty::Array(n) => assert!(n >= 1 && n <= MAX_ARRAY, "array(N) requires 1 <= N <= 1024"),
+        Ty::Array(n) => assert!(n >= 1 && n <= MAX_ARRAY, "array(N) requires 1 <= N <= 8192"),
         _ => {}
     }
 }

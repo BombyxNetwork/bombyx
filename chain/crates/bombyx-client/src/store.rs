@@ -118,6 +118,8 @@ pub struct OrderRec {
     pub created_at: u64,
     pub retired: bool,
     pub dispute: Option<DisputeWatch>,
+    #[serde(default)]
+    pub close_requested: bool,
 }
 
 pub struct Store {

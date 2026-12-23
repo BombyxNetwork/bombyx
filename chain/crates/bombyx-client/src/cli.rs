@@ -60,9 +60,9 @@ pub struct ServeArgs {
     /// Provider address for new orders
     #[arg(long)]
     pub provider: String,
-    /// Arbitrator address for new orders
+    /// Arbitrator address for new orders. On `bombyx-devnet-pouw` it defaults to the official devnet arbitrator
     #[arg(long)]
-    pub arbitrator: String,
+    pub arbitrator: Option<String>,
     /// Provider bond required for new orders (BOMX)
     #[arg(long)]
     pub bond: String,
@@ -121,10 +121,17 @@ pub enum KeysCmd {
 }
 
 pub fn params_for(network: &str) -> Result<ConsensusParams> {
-    [ConsensusParams::devnet(), ConsensusParams::devnet_pouw(), ConsensusParams::testnet()]
-        .into_iter()
-        .find(|p| p.network == network)
-        .ok_or_else(|| format!("unknown network {network:?}"))
+    ConsensusParams::named(network).ok_or_else(|| format!("unknown network {network:?}"))
+}
+
+pub const DEVNET_ARBITRATOR: &str = "dbx1qmnpdw9cn945a20uwx02jaard73kqx3t8auyg4wxtmxshxd3szaysqjqm9d";
+
+fn arbitrator(a: &ServeArgs) -> Result<&str> {
+    match (&a.arbitrator, a.network.as_str()) {
+        (Some(x), _) => Ok(x),
+        (None, "bombyx-devnet-pouw") => Ok(DEVNET_ARBITRATOR),
+        (None, n) => Err(format!("give --arbitrator: network {n:?} has no default arbitrator")),
+    }
 }
 
 pub fn config(a: &ServeArgs) -> Result<Config> {
@@ -148,7 +155,7 @@ pub fn config(a: &ServeArgs) -> Result<Config> {
     let conn = Conn { gateway: a.gateway, key, network: a.network.clone(), dir: a.data.join("evidence"), unlocked, wallet };
     let policy = OrderPolicy {
         provider: parse_user_address(&a.provider, net)?,
-        arbitrator: parse_user_address(&a.arbitrator, net)?,
+        arbitrator: parse_user_address(arbitrator(a)?, net)?,
         bond: parse_bomx(&a.bond)?,
         deposit: parse_bomx(&a.deposit)?,
         max_penalty: parse_bomx(&a.max_penalty)?,
@@ -236,5 +243,31 @@ pub fn run(cli: Cli) -> Result<()> {
             };
             keys_cmd(&k, &data)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct T {
+        #[command(flatten)]
+        s: ServeArgs,
+    }
+
+    fn args(extra: &[&str]) -> ServeArgs {
+        let base = ["t", "--data", "d", "--key", "k", "--gateway", "127.0.0.1:1", "--provider", "p", "--bond", "1", "--deposit", "1", "--max-penalty", "1", "--min-budget", "1", "--max-batch-price", "1"];
+        T::parse_from(base.iter().chain(extra)).s
+    }
+
+    #[test]
+    fn arbitrator_defaults_only_on_the_public_devnet() {
+        assert_eq!(arbitrator(&args(&["--network", "bombyx-devnet-pouw"])).unwrap(), DEVNET_ARBITRATOR);
+        assert_eq!(arbitrator(&args(&["--network", "bombyx-devnet-pouw", "--arbitrator", "x"])).unwrap(), "x");
+        assert!(arbitrator(&args(&[])).unwrap_err().contains("give --arbitrator"));
+        assert!(parse_user_address(DEVNET_ARBITRATOR, bombyx_wallet::hd::NetClass::of("bombyx-devnet-pouw").unwrap()).is_ok());
     }
 }

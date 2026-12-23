@@ -50,6 +50,7 @@ Send `Authorization: Bearer <key>`. Requests with a missing or invalid key retur
 | GET | `/v1/batches/{id}/review` | Read-only acceptance preview. Requires `bombyx.phase = "review"`; otherwise, returns 400 `no result is awaiting review`. Returns `{object:"batch.review", batch_id, order, seq, micro_batch, lines:{start,end}, request_counts, input_tokens, output_tokens, metered, authorized_price, receipt_cumulative, deliver_by, unit:"atom"}`. The amounts are computed from the same stored result, using the same function as `accept`. `receipt_cumulative` is the cumulative receipt amount to be signed; `metered` is this micro-batch's metered charge. |
 | GET | `/v1/batches/{id}/review/content` | Returns result JSONL for the micro-batch awaiting review: the exact bytes being metered. The same conditions as above apply. |
 | GET | `/v1/billing` | Returns billing information (§7). |
+| POST | `/v1/orders/{order}/close` | Stops using the order, starts closing it at the latest receipt, and finalizes after the challenge period. 404 for an unknown order, 409 while a batch still uses it. |
 
 ### 4.1 Upload validation
 
@@ -167,7 +168,7 @@ Constraints: an order is occupied by at most one batch at a time. Only one batch
 
 ## 6. Known limitations (v1)
 
-- Orders retired because of timeouts or disputes are not closed automatically. Recover the balance with `bombyxd order sign … start --party customer` and `bombyxd order act … start-close`, then `finalize` after the challenge period. After a timeout retires an order, expired preauthorizations no longer count toward `authorized_unsettled`. Without settlement, `refundable` equals the entire budget, which is returned in full when the order closes. Order actions have no per-byte fee; miners receive only 2% of newly settled amounts.
+- Orders retired because of timeouts or disputes are not closed automatically. `POST /v1/orders/{order}/close` closes one at the latest receipt and finalizes it after the challenge period; `closing` stays true until then. After a timeout retires an order, expired preauthorizations no longer count toward `authorized_unsettled`. Without settlement, `refundable` equals the entire budget, which is returned in full when the order closes. Order actions have no per-byte fee; miners receive only 2% of newly settled amounts.
 - Only orders opened by the bridge itself are reused.
 - If the gateway returns a result with an invalid signature, the micro-batch remains in `submitted` and repeatedly records `last_error`, without signing anything. Manual intervention is required.
 - `completion_window` expresses only OpenAI semantics; `--deliver-in` determines the on-chain deadline.
@@ -176,7 +177,7 @@ Constraints: an order is occupied by at most one batch at a time. Only one batch
 
 ```json
 {"object":"billing","unit":"atom","wallet":"…","settled":"…","authorized_unsettled":"…","refundable":"…",
- "orders":[{"order","open":true,"retired","budget","settled","authorized_unsettled","refundable","disputing"}
+ "orders":[{"order","open":true,"retired","budget","settled","authorized_unsettled","refundable","disputing","closing"}
           | {"order","open":false,"budget","settled","refunded","penalty_received","closed_height","closing_txid"}],
  "batches":[{"batch","status","quote","metered"}]}
 ```

@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use bombyx_crypto::Address;
 use bombyx_primitives::{Amount, Hash48};
-use bombyx_tx::OrderTerms;
-use bombyx_tx::OutPoint;
+use bombyx_tx::order::receipt_msg;
+use bombyx_tx::{EscrowLock, Lock, OrderAction, OrderTerms, OutPoint};
+use bombyx_wallet::action::build_action;
+use bombyx_wallet::auth::AuthFile;
 use bombyx_wallet::open::{Draft, accept_from};
-use bombyx_wallet::rpc::{Rpc, TxCheck, spendable, state, tx_check};
+use bombyx_wallet::rpc::{Rpc, TxCheck, spendable, state, submit_tx, tx_check};
 use bombyx_wallet::{Result, parse_hash};
 use serde_json::json;
 
-use crate::cli::{Conn, connect, fetch_task, poll, run_model, submit_result};
+use crate::client::Client;
+use crate::cli::{Conn, connect, fetch_task, file, latest_receipt, order_view, poll, run_model, submit_result};
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -135,6 +138,101 @@ pub struct WorkOpts {
     pub interval_ms: u64,
     pub heartbeat_secs: u64,
     pub accept: Option<(Rpc, Policy)>,
+    pub watch: Option<(Rpc, Address)>,
+}
+
+const WATCH_EVERY: Duration = Duration::from_secs(60);
+
+fn closed_file(dir: &Path, order: &Hash48) -> PathBuf {
+    dir.join(format!("{order}.closed"))
+}
+
+fn sync_receipts(conn: &Conn, c: &Client, order: &Hash48, e: &EscrowLock) -> Result<()> {
+    let Some(v) = order_view(c, order)? else { return Ok(()) };
+    let seqs = v["batches"].as_array().ok_or("gateway order view: bad batches")?.iter().filter(|b| b["receipted"] == true).filter_map(|b| b["seq"].as_u64());
+    for seq in seqs {
+        let p = file(conn, order, seq, "receipt");
+        if p.exists() {
+            continue;
+        }
+        let f = AuthFile::decode(&c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/receipt"), b"")?.text()?)?;
+        let r = f.receipt()?;
+        let ok = f.kind == "receipt"
+            && f.order == *order
+            && r.seq == seq
+            && r.auth.policy.address() == e.terms.customer
+            && r.auth.policy.authorizes(&receipt_msg(&c.chain, order, r.seq, r.cumulative), &r.auth.signature) == Ok(true);
+        if !ok {
+            return Err(format!("gateway receipt {order} {seq} is not signed by the order's customer"));
+        }
+        bombyx_wallet::write_new(&p, &f.encode())?;
+    }
+    Ok(())
+}
+
+fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Hash48, accepted: &Path) -> Result<Option<Hash48>> {
+    let st = state(rpc, order)?;
+    let Some((_, out)) = st.escrow else {
+        let d = Draft::decode(&std::fs::read_to_string(accepted).map_err(|e| format!("read {}: {e}", accepted.display()))?)?;
+        if matches!(tx_check(rpc, &d.tx)?, TxCheck::Confirmed { .. }) {
+            bombyx_wallet::write_new(&closed_file(&conn.dir, order), "")?;
+        }
+        return Ok(None);
+    };
+    let Lock::Escrow(e) = out.lock else { return Ok(None) };
+    if e.terms.provider != c.signer.address() {
+        return Ok(None);
+    }
+    sync_receipts(conn, c, order, &e)?;
+    let Some(close) = e.closing else { return Ok(None) };
+    if st.mining_height > close.deadline || st.pending_in_mempool {
+        return Ok(None);
+    }
+    let Some((seq, path)) = latest_receipt(conn, order)? else { return Ok(None) };
+    let receipt = AuthFile::load(&path, "receipt", order)?.receipt()?;
+    if seq <= close.seq || receipt.cumulative <= close.cumulative {
+        return Ok(None);
+    }
+    if e.pending.is_some() {
+        return Err(format!("close of {order} under-reports receipt {seq}, but batch {} is pending on chain", e.pending.map_or(0, |p| p.seq)));
+    }
+    let cumulative = receipt.cumulative;
+    let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &OrderAction::Challenge { receipt }, None)?;
+    let id = submit_tx(rpc, &tx)?;
+    println!("challenged {order}: close at {} (seq {}) raised to {} with receipt {seq}, txid {id}", close.cumulative.atoms(), close.seq, cumulative.atoms());
+    Ok(Some(id))
+}
+
+pub fn watch(conn: &Conn, rpc: &Rpc, dev_fund: Address) -> Result<Vec<Hash48>> {
+    let rd = match std::fs::read_dir(&conn.dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {e}", conn.dir.display())),
+    };
+    let mut orders = Vec::new();
+    for ent in rd {
+        let p = ent.map_err(|e| e.to_string())?.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("accepted") {
+            continue;
+        }
+        let Some(o) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| parse_hash(s).ok()) else { continue };
+        if !closed_file(&conn.dir, &o).exists() {
+            orders.push((o, p));
+        }
+    }
+    if orders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = connect(conn)?;
+    let mut sent = Vec::new();
+    for (o, p) in orders {
+        match watch_order(conn, &c, rpc, dev_fund, &o, &p) {
+            Ok(Some(id)) => sent.push(id),
+            Ok(None) => {}
+            Err(e) => eprintln!("[provider] watch {o}: {e}"),
+        }
+    }
+    Ok(sent)
 }
 
 fn heartbeat(conn: &Conn, workers: u32, idle: u32) -> Result<()> {
@@ -190,7 +288,16 @@ pub fn work(conn: &Conn, o: WorkOpts) -> Result<()> {
         .collect();
     let mut rejected = HashSet::new();
     let mut next_beat = Instant::now();
+    let mut next_watch = Instant::now();
     loop {
+        if let Some((rpc, dev_fund)) = &o.watch
+            && Instant::now() >= next_watch
+        {
+            if let Err(e) = watch(&conn, rpc, *dev_fund) {
+                eprintln!("[provider] watch: {e}");
+            }
+            next_watch = Instant::now() + WATCH_EVERY;
+        }
         if Instant::now() >= next_beat {
             if let Err(e) = heartbeat(&conn, o.workers, sh.idle.load(Ordering::SeqCst)) {
                 eprintln!("[provider] heartbeat: {e}");

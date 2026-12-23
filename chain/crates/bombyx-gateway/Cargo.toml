@@ -11,6 +11,7 @@ homepage.workspace = true
 bombyx-primitives = { workspace = true }
 bombyx-crypto = { workspace = true }
 bombyx-tx = { workspace = true }
+bombyx-consensus = { workspace = true }
 bombyx-orders = { workspace = true }
 bombyx-wallet = { workspace = true, features = ["clap"] }
 bombyx-channel = { workspace = true, features = ["server"] }

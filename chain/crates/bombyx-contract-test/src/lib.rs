@@ -98,6 +98,13 @@ pub fn user(i: u8) -> Address {
     addr(&keypair(i))
 }
 
+/// Signs `msg` with `k` for `program`, the signature `Ctx::verify_mldsa` accepts there and nowhere else.
+pub fn contract_sign(program: &Hash32, k: &Keypair, msg: &[u8; 48]) -> [u8; 4627] {
+    let mut h = bombyx_primitives::TaggedHasher::new(bombyx_primitives::domain::CONTRACT_SIG);
+    h.update(program.as_bytes()).update(msg);
+    *k.sign(&h.finalize()).expect("ML-DSA signing").as_bytes()
+}
+
 /// The PDA of `program` under the given seeds.
 pub fn pda_of(program: &Hash32, seeds: &[&[u8]]) -> Hash32 {
     pda(program, &encode_seeds(seeds).unwrap()).unwrap()

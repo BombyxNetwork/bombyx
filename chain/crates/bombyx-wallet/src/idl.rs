@@ -7,7 +7,7 @@ pub const MAX_LEN: usize = 16 * 1024;
 pub const FORMAT_VERSION: u64 = 2;
 const MAX_NAME: usize = 64;
 const MAX_BYTES: usize = 255;
-const MAX_ARRAY: usize = 1024;
+const MAX_ARRAY: usize = 8192;
 const TOPIC_LEN: usize = 8;
 const MAX_EVENT_DATA: usize = 1024;
 const CUSTOM_BASE: i64 = 100;
@@ -123,12 +123,12 @@ impl State {
         }
     }
 
-    pub fn len(&self) -> usize {
+    fn encoded_len(&self) -> usize {
         usize::from(self.tag.is_some()) + self.fields.iter().map(|f| Self::field_len(f.ty)).sum::<usize>()
     }
 
     fn matches(&self, data: &[u8]) -> bool {
-        let n = self.len();
+        let n = self.encoded_len();
         (data.len() == n || (self.trailing && data.len() > n)) && self.tag.is_none_or(|t| data.first() == Some(&t))
     }
 }
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn states_decode_accounts() {
         let idl = Idl::parse(TOKEN).unwrap();
-        assert_eq!(idl.states.iter().map(|s| (s.name.as_str(), s.len())).collect::<Vec<_>>(), [("Mint", 42), ("TokenAccount", 73)]);
+        assert_eq!(idl.states.iter().map(|s| (s.name.as_str(), s.encoded_len())).collect::<Vec<_>>(), [("Mint", 42), ("TokenAccount", 73)]);
         let mut acct = vec![b'A'];
         acct.extend_from_slice(&[1; 32]);
         acct.extend_from_slice(&[2; 32]);

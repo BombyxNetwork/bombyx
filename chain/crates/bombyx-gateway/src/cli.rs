@@ -214,7 +214,8 @@ pub enum CustomerCmd {
 /// Automatic order acceptance policy (signs and locks bonds)
 #[derive(Args, Clone, Default)]
 pub struct AcceptArgs {
-    /// Automatically accept proposals relayed by the gateway under this policy; needs --rpc, --arbitrator, --max-budget, --max-bond-ratio, and --max-bond-total
+    /// Automatically accept proposals relayed by the gateway under this policy; needs --rpc, --arbitrator, --max-budget, --max-bond-ratio, and --max-bond-total.
+    /// With --rpc, the provider also watches its orders and challenges a unilateral close that reports less than the latest customer receipt
     #[arg(long)]
     pub auto_accept: bool,
     /// Accepted arbitrator address (repeatable). Arbitrators can slash bonds, so any other arbitrator is rejected
@@ -450,8 +451,18 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Provider(ProviderCmd::Work { conn, cmd, workers, once, interval_ms, heartbeat_secs, accept }) => {
+            let watch = match accept.rpc.connect()? {
+                Some(rpc) => {
+                    let p = bombyx_consensus::ConsensusParams::named(&conn.network).ok_or_else(|| format!("unknown network {:?}", conn.network))?;
+                    Some((rpc, p.dev_fund))
+                }
+                None => {
+                    eprintln!("[provider] no --rpc: unilateral closes of your orders are not watched, and an under-reported close cannot be challenged");
+                    None
+                }
+            };
             let accept = accept.policy(&conn.network)?;
-            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, workers, once, interval_ms, heartbeat_secs, accept })
+            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, workers, once, interval_ms, heartbeat_secs, accept, watch })
         }
         Cmd::Provider(ProviderCmd::StatusServe { conn, listen }) => crate::status::serve(conn, listen),
         Cmd::Arbitrator(ArbitratorCmd::Disputes { conn }) => {
@@ -628,6 +639,24 @@ pub fn connect(conn: &Conn) -> Result<Client> {
 
 pub fn file(conn: &Conn, order: &Hash48, seq: u64, ext: &str) -> PathBuf {
     conn.dir.join(format!("{order}-{seq}.{ext}"))
+}
+
+pub fn latest_receipt(conn: &Conn, order: &Hash48) -> Result<Option<(u64, PathBuf)>> {
+    let prefix = format!("{order}-");
+    let rd = match std::fs::read_dir(&conn.dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", conn.dir.display())),
+    };
+    let mut best: Option<u64> = None;
+    for ent in rd {
+        let name = ent.map_err(|e| e.to_string())?.file_name();
+        let seq = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".receipt")).and_then(|n| n.parse::<u64>().ok());
+        if let Some(s) = seq.filter(|s| best.is_none_or(|b| *s > b)) {
+            best = Some(s);
+        }
+    }
+    Ok(best.map(|s| (s, file(conn, order, s, "receipt"))))
 }
 
 fn save(p: &Path, s: &str) -> Result<()> {

@@ -319,6 +319,7 @@ fn run_node(
     };
     let n = std::sync::Arc::new(bombyx_net::start_with(c, cfg, voter).map_err(|e| e.to_string())?);
     let svc = std::sync::Arc::new(Service::new(n.clone()));
+    stop_on_signal(svc.clone())?;
     if let Some(a) = n.local_addr() {
         eprintln!("[node] {} listening on {a}", n.params().network);
     }
@@ -336,7 +337,30 @@ fn run_node(
     if let Some(p) = cookie {
         let _ = std::fs::remove_file(p);
     }
-    eprintln!("[node] stopped by rpc");
+    eprintln!("[node] stopped");
+    Ok(())
+}
+
+fn stop_on_signal(svc: std::sync::Arc<Service>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().map_err(|e| e.to_string())?;
+    let (mut term, mut int) = {
+        let _g = rt.enter();
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::terminate()).map_err(|e| e.to_string())?, signal(SignalKind::interrupt()).map_err(|e| e.to_string())?)
+    };
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let s = rt.block_on(async {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                }
+            });
+            eprintln!("[node] {s}: shutting down");
+            svc.stop.request();
+        })
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

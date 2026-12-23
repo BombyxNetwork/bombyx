@@ -708,6 +708,27 @@ fn idl_file() -> Value {
                 .collect(),
         ),
     );
+    let types: Vec<(&str, Option<usize>)> = vec![
+        ("array(1)", Some(1)),
+        ("array(4627)", Some(4627)),
+        ("array(8192)", Some(8192)),
+        ("array(0)", None),
+        ("array(8193)", None),
+        ("array(01)", None),
+        ("bytes(255)", Some(256)),
+        ("bytes(256)", None),
+    ];
+    for (t, size) in &types {
+        let parsed = Idl::parse(&TOKEN_IDL.replace("\"type\":\"bytes(32)\"", &format!("\"type\":\"{t}\"")));
+        assert_eq!(parsed.is_ok(), size.is_some(), "{t}");
+    }
+    m.insert(
+        "types".into(),
+        Value::Array(types.iter().map(|(t, size)| match size {
+            Some(n) => json!({"type": t, "valid": true, "size": n}),
+            None => json!({"type": t, "valid": false}),
+        }).collect()),
+    );
     let mut log = b"EVTtransfer".to_vec();
     log.extend_from_slice(&[1; 32]);
     log.extend_from_slice(&[2; 32]);
