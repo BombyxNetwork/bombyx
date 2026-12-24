@@ -354,7 +354,7 @@ fn cpi_permissions_signers_and_failure() {
 const VERIFIER: &str = r#"
  (func (export "entrypoint") (result i32)
    (call $input_read (i32.const 0))
-   (i32.sub (i32.const 1) (call $verify_mldsa (i32.const 0) (i32.const 2592) (i32.const 2640))))
+   (i32.sub (i32.const 1) (call $verify_mldsa (i32.const 0) (i32.const 1952) (i32.const 2000))))
 "#;
 
 #[test]

@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::cast_possible_truncation))]
 
-use bombyx_crypto::Address;
+use bombyx_crypto::{Address, SpendPolicy};
 use bombyx_primitives::{Amount, AmountError, Hash48};
 use bombyx_tx::order::{avail_msg, batch_msg, close_msg, dispute_msg, order_id, receipt_msg, ruling_msg, start_msg};
 use bombyx_tx::{
@@ -155,6 +155,11 @@ pub fn creates_order_outputs(tx: &Transaction) -> bool {
 }
 
 pub fn check_open(tx: &Transaction, spent: &[TxOut]) -> Result<(), OrderError> {
+    let policies: Vec<Option<&SpendPolicy>> = tx.signed_inputs().iter().map(|i| i.witness.policy.as_ref()).collect();
+    check_open_with(tx, spent, &policies)
+}
+
+pub fn check_open_with(tx: &Transaction, spent: &[TxOut], policies: &[Option<&SpendPolicy>]) -> Result<(), OrderError> {
     let Transaction::Transfer { inputs, outputs } = tx else {
         return Err(OrderError::Open("must be a transfer"));
     };
@@ -213,7 +218,7 @@ pub fn check_open(tx: &Transaction, spent: &[TxOut]) -> Result<(), OrderError> {
         return Err(OrderError::Open("provider did not sign"));
     }
     let single = |who: &Address| {
-        inputs.iter().zip(spent).any(|(i, o)| o.lock.signer() == Some(*who) && i.witness.policy.is_single_key())
+        spent.iter().zip(policies).any(|(o, p)| o.lock.signer() == Some(*who) && p.is_some_and(SpendPolicy::is_single_key))
     };
     if !single(&t.customer) {
         return Err(OrderError::Open("customer must sign with a single-key policy"));

@@ -60,7 +60,7 @@ mod tests {
         let k = Keypair::from_seed(&[seed; 32]);
         Transaction::Coinbase {
             height,
-            outputs: vec![TxOut::pay(block_reward(height), SpendPolicy::MlDsa87(k.public_key().clone()).address())],
+            outputs: vec![TxOut::pay(block_reward(height), SpendPolicy::MlDsa65(k.public_key().clone()).address())],
         }
     }
 
@@ -192,7 +192,7 @@ mod tests {
         let b = mined(vec![coinbase_to(1, 2)], 1);
         assert_eq!(b.check_stateless(&p, &DevHashWork), Err(BlockError::CoinbaseHeight { got: 2, expected: 1 }));
         let k = Keypair::from_seed(&[1; 32]);
-        let o = TxOut::pay(Amount::from_atoms(5).unwrap(), SpendPolicy::MlDsa87(k.public_key().clone()).address());
+        let o = TxOut::pay(Amount::from_atoms(5).unwrap(), SpendPolicy::MlDsa65(k.public_key().clone()).address());
         let t = build_signed_transfer(&p.chain_id, &[(OutPoint { txid: Hash48::ZERO, index: 0 }, o.clone(), &k)], vec![o]).unwrap();
         let no_cb = mined(vec![t.clone()], 1);
         assert_eq!(no_cb.check_stateless(&p, &DevHashWork), Err(BlockError::CoinbasePlacement));

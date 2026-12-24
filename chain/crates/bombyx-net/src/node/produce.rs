@@ -183,16 +183,21 @@ impl Core {
         let evidence = self.pool.evidence()?;
         let proof = self.chain.final_proof(self.chain.proof_epoch(&mined)?)?;
         let offered: Vec<(u64, u64)> = votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();
-        let aux = self.chain.select_aux(c, &mined, votes, evidence, proof)?;
+        let mut aux = self.chain.select_aux(c, &mined, votes, evidence, proof)?;
+        let (room_bytes, room_gas) = self.chain.window_room(&tip)?;
+        let limit = MAX_TBLOCK_PAYLOAD.min(usize::try_from(room_bytes).unwrap_or(usize::MAX));
+        while !aux.votes.is_empty() && pay_bytes(&[], &aux.votes) > limit {
+            aux.votes.pop();
+        }
         self.log(|| {
             let kept: Vec<(u64, u64)> = aux.votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();
             format!("pack slot {c} epoch {eb}: offered {offered:?} kept {kept:?}")
         });
-
-        let (room_bytes, room_gas) = self.chain.window_room(&tip)?;
-        let aux_bytes = pay_bytes(&[], &aux.votes);
-        let max_bytes = MAX_TBLOCK_PAYLOAD.min(usize::try_from(room_bytes).unwrap_or(usize::MAX)).saturating_sub(aux_bytes);
-        let txs = self.mempool.select(max_bytes, room_gas);
+        let mut txs = self.mempool.select(limit.saturating_sub(pay_bytes(&[], &aux.votes)), room_gas);
+        self.chain.canonicalize(&mut txs)?;
+        while !txs.is_empty() && pay_bytes(&txs, &aux.votes) > limit {
+            txs.pop();
+        }
 
         let tpl = self.chain.tblock_template(kp.public_key().key_id(), c, mined, txs, aux)?;
         #[cfg(feature = "faults")]

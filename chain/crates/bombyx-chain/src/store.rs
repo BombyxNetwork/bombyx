@@ -1,3 +1,4 @@
+use bombyx_crypto::SpendPolicy;
 use bombyx_primitives::{Hash32, Hash48, ID_LEN, Target, U256};
 use bombyx_tx::{Lock, OutPoint, TxOut};
 use bombyx_tx::codec::{DecodeError, Reader, Writer};
@@ -30,6 +31,7 @@ pub const VOIDED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("voided")
 pub const AUXUNDO: TableDefinition<&[u8], &[u8]> = TableDefinition::new("auxundo");
 pub const TCHILDREN: TableDefinition<&[u8], ()> = TableDefinition::new("tchildren");
 pub const FINALPROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("finalproofs");
+pub const POLICIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("policies");
 pub const META_TIP: &str = "tip";
 pub const META_PRUNED: &str = "pruned";
 pub const META_FINAL: &str = "final";
@@ -37,7 +39,7 @@ pub const META_NEXT_SEQ: &str = "next_seq";
 pub const META_INDEX_VERSION: &str = "index_version";
 pub const META_FORMAT: &str = "ledger_format";
 pub const META_CONFLICT: &str = "conflict";
-pub const LEDGER_FORMAT: u8 = 6;
+pub const LEDGER_FORMAT: u8 = 7;
 pub const INDEX_VERSION: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -398,6 +400,17 @@ pub fn decode_block_fees(b: &[u8]) -> Result<Vec<FeeSample>, DecodeError> {
     }
     r.finish()?;
     Ok(v)
+}
+
+pub fn encode_policy(height: u64, policy: &SpendPolicy) -> Vec<u8> {
+    let mut v = height.to_be_bytes().to_vec();
+    v.extend_from_slice(&policy.to_bytes());
+    v
+}
+
+pub fn decode_policy(b: &[u8]) -> Result<(SpendPolicy, u64), String> {
+    let (h, p) = b.split_first_chunk::<8>().ok_or("policy entry too short")?;
+    Ok((SpendPolicy::from_bytes(p).map_err(|e| e.to_string())?, u64::from_be_bytes(*h)))
 }
 
 pub fn encode_undo(spent: &[(OutPoint, UtxoEntry)]) -> Vec<u8> {

@@ -26,7 +26,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub use account::load_key;
 
 pub fn address_of(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 pub fn parse_address_hex(s: &str) -> Result<Address> {
@@ -96,6 +96,11 @@ pub fn txout_from(b: &[u8]) -> Result<TxOut> {
     let o = TxOut::read(&mut r).map_err(|e| e.to_string())?;
     r.finish().map_err(|e| e.to_string())?;
     Ok(o)
+}
+
+pub fn canonical(mut tx: bombyx_tx::Transaction, registered: &std::collections::HashSet<Address>) -> bombyx_tx::Transaction {
+    let Ok(()) = bombyx_tx::canonicalize(std::slice::from_mut(&mut tx), |a| Ok::<_, std::convert::Infallible>(registered.contains(a)));
+    tx
 }
 
 pub fn read_file(p: &Path) -> Result<String> {

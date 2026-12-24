@@ -169,7 +169,8 @@ fn create(store: &Store, w: &HotWallet<'_>, pc: &PayoutConfig, tip: u64, now: u6
     if balance <= liabilities {
         return Ok(insolvent(liabilities));
     }
-    let Some(Batch { tx, fee, pays: due }) = build_batch(w.chain, w.key, w.address, coins, &due, pc.min_payout)? else {
+    let reg = bombyx_wallet::rpc::registered(rpc, [w.address])?;
+    let Some(Batch { tx, fee, pays: due }) = build_batch(w.chain, w.key, &reg, w.address, coins, &due, pc.min_payout)? else {
         return Ok(insolvent(liabilities));
     };
     let need = liabilities.checked_add(fee).map_err(|e| e.to_string())?;
@@ -211,6 +212,7 @@ pub struct Batch {
 pub fn build_batch(
     chain: &ChainId,
     key: &Keypair,
+    registered: &std::collections::HashSet<Address>,
     change: Address,
     mut coins: Vec<(OutPoint, TxOut)>,
     due: &[(Address, Amount)],
@@ -230,10 +232,10 @@ pub fn build_batch(
             return Err(format!("hot wallet too fragmented: its {limit} largest coins hold {total}, short of the minimum payout {min} plus fees"));
         }
         let with_key: Vec<_> = used.iter().map(|(op, o)| (*op, o.clone(), key)).collect();
-        let size = build_payment_many(chain, &with_key, &pays, Some(fee_bound), change)?.0.encode().len();
+        let size = build_payment_many(chain, &with_key, registered, &pays, Some(fee_bound), change)?.0.encode().len();
         if size <= MAX_TX_BYTES {
             let fee = Amount::from_atoms((size as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
-            let (tx, fee) = build_payment_many(chain, &with_key, &pays, Some(fee), change)?;
+            let (tx, fee) = build_payment_many(chain, &with_key, registered, &pays, Some(fee), change)?;
             return Ok(Some(Batch { tx, fee, pays }));
         }
         if limit == 1 {

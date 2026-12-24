@@ -411,7 +411,8 @@ fn node_send(rpc: &Rpc, key: &Path, to: &str, amount: &str, fee: Option<u64>, ch
     let fee = fee.map(Amount::from_atoms).transpose().map_err(|e| e.to_string())?;
     let to = parse_user_address(to, net)?;
     bombyx_wallet::rpc::check_payee(rpc, to)?;
-    let (tx, fee) = build_payment(chain, &coins, to, parse_bomx(amount)?, fee, from_addr)?;
+    let reg = bombyx_wallet::rpc::registered(rpc, [from_addr])?;
+    let (tx, fee) = build_payment(chain, &coins, &reg, to, parse_bomx(amount)?, fee, from_addr)?;
     println!("txid {}\nfee {fee} size {}", submit_tx(rpc, &tx)?, tx.encode().len());
     Ok(())
 }

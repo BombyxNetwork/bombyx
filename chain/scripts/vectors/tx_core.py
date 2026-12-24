@@ -74,8 +74,8 @@ def bond_unbound(value: int, provider: bytes) -> bytes:
     return le(value, 8) + b"\x01" + provider + b"\x00"
 
 
-POLICY = bytes([0x01, 0x01]) + bytes([0x77]) * 2592
-SIG = bytes([0x88]) * 4627
+POLICY = bytes([0x01, 0x03]) + bytes([0x77]) * 1952
+SIG = bytes([0x88]) * 3309
 WITNESS = byts(POLICY) + byts(SIG)
 
 

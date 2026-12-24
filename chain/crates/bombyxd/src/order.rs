@@ -469,7 +469,7 @@ mod tests {
         Keypair::from_seed(&[i; 32])
     }
     fn addr(k: &Keypair) -> Address {
-        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+        SpendPolicy::MlDsa65(k.public_key().clone()).address()
     }
     fn bomx(milli: u64) -> Amount {
         Amount::from_atoms(milli * 100_000).unwrap()

@@ -34,7 +34,7 @@ use bombyx::{Client, Network, keys};
 fn main() -> bombyx::Result<()> {
     let client = Client::public_devnet()?;
     let key = keys::load("wallet.json", 0, "your password")?;
-    let to = bombyx::address("dbx1q6y9gwzp43wwj8d4jn338flr0pdlfkq4aukjmtr82067y54xfk4hsw8nkza")?;
+    let to = bombyx::address("dbx1q4lnc2vkyuma0u3vdwjgkh8ymc8pmfkv2xkm3xueqmacn3sjf7q4q307yd8")?;
     let sent = client.send(&key, &to, bombyx::bomx("1.5")?)?;
     println!("confirmed in block {} at height {}", sent.block, sent.height);
     let _ = Network::DevnetPouw;

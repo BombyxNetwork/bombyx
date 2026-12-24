@@ -84,9 +84,9 @@ pub const MAX_PDA_SIGNERS: usize = 8;
 /// Event log prefix and maximum data size per event (full log entry = 3 + 8 + data).
 pub const EVENT_PREFIX: &[u8; 3] = b"EVT";
 pub const MAX_EVENT_DATA: usize = 1024;
-/// ML-DSA-87 public key and signature lengths.
-pub const MLDSA_PK_LEN: usize = 2592;
-pub const MLDSA_SIG_LEN: usize = 4627;
+/// ML-DSA-65 public key and signature lengths.
+pub const MLDSA_PK_LEN: usize = 1952;
+pub const MLDSA_SIG_LEN: usize = 3309;
 
 /// Program error code (nonzero). Returning it from `entrypoint` fails the call.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,7 +448,7 @@ impl Ctx {
         out
     }
 
-    /// ML-DSA-87 signature verification. The signed message is `H(CONTRACT_SIG, program ID ‖ msg)`, so transaction signatures are never accepted by a contract.
+    /// ML-DSA-65 signature verification. The signed message is `H(CONTRACT_SIG, program ID ‖ msg)`, so transaction signatures are never accepted by a contract.
     pub fn verify_mldsa(&self, pk: &[u8; MLDSA_PK_LEN], msg: &Hash, sig: &[u8; MLDSA_SIG_LEN]) -> bool {
         // SAFETY: fixed-size buffers.
         unsafe { sys::verify_mldsa(pk.as_ptr(), msg.as_ptr(), sig.as_ptr()) == 1 }

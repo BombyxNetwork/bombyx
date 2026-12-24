@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn rejects_bad_lengths_and_encodings() {
         assert_eq!(VotePublicKey::from_bytes(&[0; 10]), Err(MlDsaError::PublicKeyLength(10)));
-        assert_eq!(VoteSignature::from_bytes(&[0; 4_627]), Err(MlDsaError::SignatureLength(4_627)));
+        assert_eq!(VoteSignature::from_bytes(&[0; crate::SIGNATURE_LEN]), Err(MlDsaError::SignatureLength(crate::SIGNATURE_LEN)));
         let k = VoteKeypair::from_seed(&[7; 32]);
         let m = msg(b"v");
         let mut b = *k.sign_deterministic(&m).as_bytes();

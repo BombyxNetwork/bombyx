@@ -45,10 +45,10 @@ Median-time-past window & 11 blocks \\
 Future timestamp allowance & 2 h \\
 Mainnet half-life simulation points & 1 h, 6 h, 24 h, 48 h \\
 Address, program and account identifiers & 32 B each \\
-ML-DSA-87 public key & 2{,}592 B \\
-ML-DSA-87 signature & 4{,}627 B \\
-Public key plus signature & 7{,}219 B \\
-FIPS 204 signature context & \texttt{bombyx/v1/ml-dsa-87} \\
+ML-DSA-65 public key & 1{,}952 B \\
+ML-DSA-65 signature & 3{,}309 B \\
+Public key plus signature & 5{,}261 B \\
+FIPS 204 signature context & \texttt{bombyx/v1/ml-dsa-65} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -71,7 +71,7 @@ Mining blocks per ledger block & at most 8 \\
 Mining-block timestamp & at most 10 s after the including ledger block \\
 Ledger-block slot & at most 1 s ahead of the local clock \\
 Transactions and participation votes & 1 MiB per block \\
-Window of 60 ledger blocks & 15 MiB, $10^9$ gas \\
+Window of 60 ledger blocks & 60 MiB, $10^9$ gas \\
 Ledger block, encoded & at most 4 MiB \\
 Participation & $3S\ge 2E$; votes included within 3 epochs \\
 Vote signature & ML-DSA-44, context \texttt{bombyx/v1/ml-dsa-44} \\

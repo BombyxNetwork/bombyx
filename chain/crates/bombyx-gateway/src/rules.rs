@@ -66,7 +66,7 @@ impl Gateway {
         if let Some(m) = models.iter().find(|m| !seen.insert(m.meter.hash)) {
             return Err(format!("manifest {} listed twice", m.meter.hash));
         }
-        let address = SpendPolicy::MlDsa87(key.public_key().clone()).address();
+        let address = SpendPolicy::MlDsa65(key.public_key().clone()).address();
         Ok(Self { chain, key: std::sync::Arc::new(key), address, models, limits })
     }
 
@@ -320,7 +320,7 @@ pub(crate) mod tests {
         Keypair::from_seed(&[i; 32])
     }
     fn addr(k: &Keypair) -> Address {
-        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+        SpendPolicy::MlDsa65(k.public_key().clone()).address()
     }
     fn amt(v: u64) -> Amount {
         Amount::from_atoms(v).unwrap()

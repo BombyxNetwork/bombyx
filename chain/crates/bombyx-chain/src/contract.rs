@@ -103,8 +103,8 @@ pub(crate) fn run(ov: &mut Overlay<'_>, ti: usize, tx: &Transaction, spent: &[Ut
         logs,
     };
     match tx {
-        Transaction::Deploy { code, funding, .. } => {
-            let authority = funding.first().map(|i| i.witness.policy.address());
+        Transaction::Deploy { code, .. } => {
+            let authority = spent.first().and_then(|e| e.out.lock.signer());
             if deploy(ov, program_id(&tx.txid(), 0), code, authority)? {
                 return Ok((receipt(true, 0, vec![], vec![]), 0));
             }
@@ -113,8 +113,8 @@ pub(crate) fn run(ov: &mut Overlay<'_>, ti: usize, tx: &Transaction, spent: &[Ut
             rc.error = Some(DEPLOY_OCCUPIED.to_string());
             Ok((rc, 0))
         }
-        Transaction::Call { funding, call: body, .. } => {
-            let signers = funding.iter().map(|i| i.witness.policy.address().0).collect();
+        Transaction::Call { call: body, .. } => {
+            let signers = spent.iter().filter_map(|e| e.out.lock.signer()).map(|a| a.0).collect();
             let refund = spent.first().and_then(|e| e.out.lock.signer());
             let r = call(ov, body, signers, refund, env)?;
             let mut rc = receipt(r.ok(), r.outcome.gas_used, r.appended(), r.outcome.logs);

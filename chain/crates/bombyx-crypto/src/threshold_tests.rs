@@ -26,13 +26,13 @@ fn encoding_roundtrip_layout_and_address_space() {
     let (p, _) = two_of_three();
     let b = p.to_bytes();
     assert_eq!(b.len(), 4 + 3 * PUBLIC_KEY_LEN);
-    assert_eq!(&b[..4], &[POLICY_V2, 2, 3, 1]);
+    assert_eq!(&b[..4], &[POLICY_V2, 2, 3, 3]);
     assert_eq!(SpendPolicy::from_bytes(&b).unwrap(), p);
     let q = SpendPolicy::Threshold(Threshold::new(2, vec![pk(3), pk(1), pk(2)]).unwrap());
     assert_eq!(p.address(), q.address());
     let r = SpendPolicy::Threshold(Threshold::new(3, vec![pk(1), pk(2), pk(3)]).unwrap());
     assert_ne!(p.address(), r.address());
-    assert_ne!(p.address(), SpendPolicy::MlDsa87(pk(1)).address());
+    assert_ne!(p.address(), SpendPolicy::MlDsa65(pk(1)).address());
     let seven = SpendPolicy::Threshold(Threshold::new(7, (1..=7).map(pk).collect()).unwrap());
     assert_eq!(seven.to_bytes().len(), MAX_POLICY_LEN);
 }
@@ -98,7 +98,7 @@ fn m_of_n_spend_rules() {
 #[test]
 fn single_key_spend_and_authorization_scope() {
     let k = kp(5);
-    let p = SpendPolicy::MlDsa87(k.public_key().clone());
+    let p = SpendPolicy::MlDsa65(k.public_key().clone());
     assert_eq!(p.authorizes_spend(&m(), &[(0, sig(&k))]), Ok(true));
     assert!(matches!(p.authorizes_spend(&m(), &[(1, sig(&k))]), Err(PolicyError::Witness(_))));
     assert!(matches!(p.authorizes_spend(&m(), &[(0, sig(&k)), (0, sig(&k))]), Err(PolicyError::Witness(_))));

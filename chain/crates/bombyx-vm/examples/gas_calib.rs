@@ -157,7 +157,7 @@ fn main() {
         ("sha384 0 B", "", "(call $sha384 (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))", vec![], vec![]),
         ("sha384 4 MiB", "", "(call $sha384 (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 4194304) (i32.const 0))", vec![], vec![]),
         ("pda_derive 16×32 seeds", "(call $input_read (i32.const 1024))", "(call $pda_derive (i32.const 0) (i32.const 1024) (i32.const 529) (i32.const 0))", vec![], seeds.clone()),
-        ("verify_mldsa valid", "(call $input_read (i32.const 0))", "(drop (call $verify_mldsa (i32.const 0) (i32.const 2592) (i32.const 2640)))", vec![], sig_input.clone()),
+        ("verify_mldsa valid", "(call $input_read (i32.const 0))", "(drop (call $verify_mldsa (i32.const 0) (i32.const 1952) (i32.const 2000)))", vec![], sig_input.clone()),
         ("set_return 1 KiB", "", "(call $set_return (i32.const 0) (i32.const 1024))", vec![], vec![]),
         ("input_read 16 KiB", "", "(call $input_read (i32.const 0))", vec![], vec![1; 16 * 1024]),
     ];

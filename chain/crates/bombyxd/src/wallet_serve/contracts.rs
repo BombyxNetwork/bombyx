@@ -195,9 +195,13 @@ impl WalletServer {
         {
             return err(400, format!("simulation rejected: {e}"));
         }
+        let reg = match bombyx_wallet::rpc::registered(&self.rpc, coins.iter().filter_map(|(_, o, _)| o.lock.signer())) {
+            Ok(r) => r,
+            Err(e) => return err(502, e),
+        };
         let built = match &call {
-            Some(c) => build_call(&self.params.chain_id, &coins, &[], change, c.clone(), fee),
-            None => build_deploy(&self.params.chain_id, &coins, change, code.clone(), fee),
+            Some(c) => build_call(&self.params.chain_id, &coins, &[], &reg, change, c.clone(), fee),
+            None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), fee),
         };
         let (tx, fee) = match built {
             Ok(v) => v,

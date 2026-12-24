@@ -12,7 +12,7 @@ struct Net {
 }
 
 fn payee(i: usize) -> Address {
-    bombyx_crypto::SpendPolicy::MlDsa87(bombyx_crypto::Keypair::from_seed(&[u8::try_from(i).unwrap() + 1; 32]).public_key().clone()).address()
+    bombyx_crypto::SpendPolicy::MlDsa65(bombyx_crypto::Keypair::from_seed(&[u8::try_from(i).unwrap() + 1; 32]).public_key().clone()).address()
 }
 
 impl Net {
@@ -344,7 +344,7 @@ impl Net {
         for d in 0..1000u16 {
             let mut seed = [0x33; 32];
             seed[..2].copy_from_slice(&d.to_be_bytes());
-            let to = bombyx_crypto::SpendPolicy::MlDsa87(bombyx_crypto::Keypair::from_seed(&seed).public_key().clone()).address();
+            let to = bombyx_crypto::SpendPolicy::MlDsa65(bombyx_crypto::Keypair::from_seed(&seed).public_key().clone()).address();
             let m = mine_m_at(&self.c, &t.id, &t.last_m, &to, 0, key);
             let slot = slot_after(&t, std::slice::from_ref(&m));
             if participation_slot(&self.c.params().chain_id, &m.id(), first_slot, slot) != first_slot {

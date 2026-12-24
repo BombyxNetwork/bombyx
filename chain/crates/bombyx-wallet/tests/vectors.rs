@@ -21,7 +21,7 @@ fn kp(i: u8) -> Keypair {
     Keypair::from_seed(&[i; 32])
 }
 fn policy(k: &Keypair) -> SpendPolicy {
-    SpendPolicy::MlDsa87(k.public_key().clone())
+    SpendPolicy::MlDsa65(k.public_key().clone())
 }
 fn addr(k: &Keypair) -> Address {
     policy(k).address()
@@ -145,11 +145,15 @@ fn action_json(a: &OrderAction) -> Value {
 fn inputs_json(v: &[TxIn]) -> Value {
     Value::Array(
         v.iter()
-            .map(|i| {
-                json!({
+            .map(|i| match &i.witness.policy {
+                Some(p) => json!({
                     "txid": hs(&i.prev.txid), "index": i.prev.index,
-                    "policy": hx(&i.witness.policy.to_bytes()), "signature": hx(i.witness.sigs[0].1.as_bytes()),
-                })
+                    "policy": hx(&p.to_bytes()), "signature": hx(i.witness.sigs[0].1.as_bytes()),
+                }),
+                None => json!({
+                    "txid": hs(&i.prev.txid), "index": i.prev.index,
+                    "sigs": i.witness.sigs.iter().map(|(k, s)| json!({"key_index": k, "signature": hx(s.as_bytes())})).collect::<Vec<_>>(),
+                }),
             })
             .collect(),
     )
@@ -260,7 +264,10 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
     };
     let spent_t = vec![pay_a.clone(), bond_b.clone()];
     sign_all(&chain, &mut t, &spent_t, &[a, b]);
-    cases.push(("transfer", "two inputs (Pay by alice, unbound Bond by bob), three outputs", t, spent_t));
+    let mut r = t.clone();
+    r.signed_inputs_mut()[1].witness = r.signed_inputs()[1].witness.to_reference();
+    cases.push(("transfer", "two inputs (Pay by alice, unbound Bond by bob), three outputs", t, spent_t.clone()));
+    cases.push(("transfer_reference", "the transfer above with bob's policy already registered: his witness references it (same txid)", r, spent_t));
 
     let opening = EscrowLock {
         order_id: oid,
@@ -583,12 +590,12 @@ fn sighash_file(cases: &[Case]) -> Value {
     m.insert("network".into(), json!("bombyx-devnet"));
     m.insert("chain_id".into(), hs(&chain.0));
     let mut out = Vec::new();
-    for (name, _, tx, spent) in cases {
+    for (name, _, tx, spent) in cases.iter().filter(|c| c.2.signed_inputs().iter().all(|i| !i.witness.is_reference())) {
         for i in 0..tx.signed_inputs().len() {
             let digest = sighash(&chain, tx, spent, i).unwrap();
             let inp = &tx.signed_inputs()[i];
-            assert_eq!(inp.witness.policy.authorizes_spend(&digest, &inp.witness.sigs), Ok(true), "{name}#{i}");
-            assert_eq!(inp.witness.policy.address(), spent[i].lock.signer().unwrap(), "{name}#{i} signer");
+            assert_eq!(inp.witness.policy.as_ref().unwrap().authorizes_spend(&digest, &inp.witness.sigs), Ok(true), "{name}#{i}");
+            assert_eq!(inp.witness.policy.as_ref().unwrap().address(), spent[i].lock.signer().unwrap(), "{name}#{i} signer");
             let enc = |o: &TxOut| {
                 let mut w = bombyx_tx::codec::Writer::new();
                 o.write(&mut w);

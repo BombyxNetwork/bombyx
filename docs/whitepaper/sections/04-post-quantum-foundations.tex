@@ -62,25 +62,25 @@ so the root also commits to every policy and signature.
 
 \subsection{Authorization}\label{sec:pq-auth}
 
-\paragraph{Scheme.} Ordinary accounts use ML-DSA-87~\cite{S1}, the NIST
-category-5 parameter set: public keys are 2{,}592~bytes and signatures
-4{,}627~bytes. All Bombyx signatures use the FIPS~204 context string
-\texttt{bombyx/v1/ml-dsa-87}, which separates them from ML-DSA signatures of
+\paragraph{Scheme.} Ordinary accounts use ML-DSA-65~\cite{S1}, the NIST
+category-3 parameter set: public keys are 1{,}952~bytes and signatures
+3{,}309~bytes. All Bombyx signatures use the FIPS~204 context string
+\texttt{bombyx/v1/ml-dsa-65}, which separates them from ML-DSA signatures of
 any other protocol. Signing is \emph{hedged}, mixing 32 fresh random bytes into
 every signature as FIPS~204 recommends. The deterministic variant is used only
 to generate test vectors, and verification does not distinguish the two.
 
 \paragraph{Outputs bind the whole policy.} An output commits to an address,
 $\Hshort{address32}{\mathit{policy}}$, where the version-1 policy encoding is
-$\texttt{0x01}\parallel\texttt{0x01}\parallel\mathit{pk}$ (policy version,
-algorithm ML-DSA-87, public key; 2{,}594~bytes). An unknown version or algorithm is invalid, not
+$\texttt{0x01}\parallel\texttt{0x03}\parallel\mathit{pk}$ (policy version,
+algorithm ML-DSA-65, public key; 1{,}954~bytes). An unknown version or algorithm is invalid, not
 anyone-can-spend. The public key is revealed only when the output is spent.
 
-\paragraph{Threshold policies.} A version-2 policy names $n$ ML-DSA-87 keys, of
+\paragraph{Threshold policies.} A version-2 policy names $n$ ML-DSA-65 keys, of
 which any $m$ must sign:
 \[
 \texttt{0x02}\parallel m_{\mathrm{u8}}\parallel n_{\mathrm{u8}}\parallel
-\texttt{0x01}\parallel \mathit{pk}_1\parallel\dots\parallel\mathit{pk}_n,
+\texttt{0x03}\parallel \mathit{pk}_1\parallel\dots\parallel\mathit{pk}_n,
 \qquad 2\le n\le 7,\quad 1\le m\le n.
 \]
 Keys must appear in strictly increasing byte order, so a set of keys has one
@@ -113,17 +113,24 @@ spent values and locks lets an offline signer confirm what it is spending
 without trusting the caller. Including the input index makes signatures by
 the same key for different inputs of one transaction non-interchangeable.
 
-\paragraph{Size.} One authorization is 7{,}219~bytes, about 75 times a
+\paragraph{Size.} One authorization is 5{,}261~bytes, about 55 times a
 Schnorr public key and signature (96~bytes). A ledger block carries at most
-1~MiB of transactions and any 60 consecutive blocks at most 15~MiB
-(\cref{sec:fin-committee}), so the sustained capacity is about 2{,}180
-authorizations every two minutes, about 18 per second, before counting any
-other transaction bytes. Two design decisions follow.
-First, native AI orders are channelized, so that the normal path costs two
-on-chain transactions per order rather than several per batch
-(\cref{sec:service}). Second, ML-DSA-65 (5{,}261~bytes, category~3, about 27\%
-smaller) is being evaluated in parallel. Policies are versioned, so the
-choice can change without a flag day for existing outputs.
+1~MiB of transactions and any 60 consecutive blocks at most 60~MiB
+(\cref{sec:fin-committee}), so the sustained capacity is about 11{,}960
+authorizations every two minutes, about 100 per second, before counting any
+other transaction bytes. Three design decisions follow.
+First, the category-3 parameter set is used rather than ML-DSA-87
+(7{,}219~bytes, category~5): it is 27\% smaller, and signature bytes dominate
+both throughput and fees. Second, a policy goes on chain once. An address
+registers its policy with its first signed spend, and later spends reference
+it, so a repeat single-key spend carries only the 3{,}309-byte signature.
+Consensus admits one form per input: inline while the address is unregistered,
+a reference once it is registered. A typical transfer shrinks from 5{,}409 to
+3{,}457~bytes, and sustained capacity rises from about 97 to about 150
+transfers per second. Third, native AI orders are channelized, so that the
+normal path costs two on-chain transactions per order rather than several per
+batch (\cref{sec:service}). Policies carry an algorithm number, so a new
+scheme can be added without a flag day for existing outputs.
 
 \subsection{Deterministic key derivation}\label{sec:pq-hd}
 
@@ -141,7 +148,7 @@ index $\iota$ (little-endian integers),
 \begin{gather*}
 \xi = \Hdom{wallet-key}{S \parallel a_{\mathrm{u16}} \parallel \nu_{\mathrm{u32}}
 \parallel \alpha_{\mathrm{u32}} \parallel \iota_{\mathrm{u32}}}[0..32),\\
-(\mathit{pk},\mathit{sk}) = \text{ML-DSA-87.KeyGen\_internal}(\xi).
+(\mathit{pk},\mathit{sk}) = \text{ML-DSA-65.KeyGen\_internal}(\xi).
 \end{gather*}
 \end{definition}
 

@@ -3,43 +3,43 @@
   "accounts": [
     {
       "key": "dev:0",
-      "address": "dbx1q6y9gwzp43wwj8d4jn338flr0pdlfkq4aukjmtr82067y54xfk4hsw8nkza"
+      "address": "dbx1q4lnc2vkyuma0u3vdwjgkh8ymc8pmfkv2xkm3xueqmacn3sjf7q4q307yd8"
     },
     {
       "key": "dev:1",
-      "address": "dbx1qqaxct4jjhurspk632efc9s5je3hc2x7pnsvkh94nd6qyatevd0pqw4lhak"
+      "address": "dbx1qtcuvdksj503g7wgcntl5av22kf2al45ru4wedara66muk2rxp4dsl33gc7"
     },
     {
       "key": "dev:2",
-      "address": "dbx1q6dhh80akn500m54cenn4stfly7r6zu3gz30q05sg34ncylv0e6ysuq72dd"
+      "address": "dbx1qhwed4reat3d6cpyk7z0cfdzcwccu0l6f280qup2fxzxzng9nfxtqr8f4u9"
     },
     {
       "key": "dev:3",
-      "address": "dbx1qj02e6w0g59e9dx8cn6hzz8eed9juvmfu5w86mmcqynmruua5z8uscsvq5u"
+      "address": "dbx1q0zpcfz4fntylnzy8smpn9qhrc4vs3da2spxkxapefdc4m76paqsqfztsku"
     },
     {
       "key": "dev:4",
-      "address": "dbx1qjzhy3wczv3kp3tnet7dfjp6zrhr7n7zx7yp0fuudhmad3zcx2ctq5p40ut"
+      "address": "dbx1qep7wywdvamduwsl95vu09s3njc0238py9j0vrptk7x9msjj3dtnqdlq42z"
     },
     {
       "key": "dev:5",
-      "address": "dbx1q0c606gfc4p82uasrlsrx2n8jaa7mfu8ny7nk9qlg6h8q4rwpy2nsh7grcn"
+      "address": "dbx1qpjezfd0sevl5svh8jtvgaaltp96gxu2kw50qy3wlmcqu20qgmfqqx6nwcc"
     },
     {
       "key": "dev:6",
-      "address": "dbx1q6em94dzk4acjzuq69zz2gx6m74xtsrfh69k38l93q7fcuumr7cdsjrskfc"
+      "address": "dbx1q2gt2vmnxt9hspvuqc8qcllydgc2lkavvr3te0gjzq28sjtarnvhs2g9d75"
     },
     {
       "key": "dev:7",
-      "address": "dbx1qj0ppv629gmfde4uzt753y4ad3hctka73c4hauu08mw2h2z9u34cqz9c9qm"
+      "address": "dbx1q4tcpyshyv3t99aphyzytdt7vyq0ranj8agnssvj74xy3r8hfwjxsl939m7"
     },
     {
       "key": "dev:8",
-      "address": "dbx1qkn9uh960nt4lrea42punym6wa0lpr3lfy5w2p2ymgqdk9eq4538qvt3p4p"
+      "address": "dbx1q0ejq6awwujt3adqjwh4w2r6jum3dy20jf5a2yj39ezprfxx9xf3q7dd2qy"
     },
     {
       "key": "dev:9",
-      "address": "dbx1qvxqcndccnwuw5lcf5gj66wjur7hhuz6fwlzhjkht8ne60xvh8aqszul4mq"
+      "address": "dbx1qa9usmqynzl0xjlccp7rrcd86fgrsdlc0nft69xrlxh0a2yt25a5qw9q4wn"
     }
   ]
 }

@@ -127,8 +127,8 @@ def sample():
 
     transfer = bytes([1, 1]) + lst([h48(0x21) + le(0, 2), h48(0x22) + le(3, 2)]) \
         + lst([pay(900, h32(0x23)), pay(95, h32(0x24))])
-    policy = bytes([0x01, 0x01]) + bytes([0x77]) * 2592
-    full = transfer + (byts(policy) + byts(bytes([0x88]) * 4627)) * 2
+    policy = bytes([0x01, 0x03]) + bytes([0x77]) * 1952
+    full = transfer + (byts(policy) + byts(bytes([0x88]) * 3309)) * 2
 
     key = h48(0xb1)
     l_a = link(3, h48(0x71), h48(0x72), 40, h48(0x73), 41)

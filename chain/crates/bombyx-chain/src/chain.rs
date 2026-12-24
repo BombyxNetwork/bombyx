@@ -5,9 +5,9 @@ use bombyx_consensus::{
     Aux, Block, BlockError, Certificate, ConsensusParams, FinalProof, Header, LedgerError, MEntry, SignedTBlock, TBlockHeader, WorkVerifier, genesis_block,
     genesis_tblock, leader_seat, mined_root, seat_fees_txid, tx_root,
 };
-use bombyx_crypto::{Address, VotePublicKey, VoteSignature};
+use bombyx_crypto::{Address, SpendPolicy, VotePublicKey, VoteSignature};
 use bombyx_primitives::{Amount, AmountError, Hash32, Hash48, Target, asert_next_target, block_reward, block_work, tagged_hash};
-use bombyx_orders::{OrderContext, OrderError, check_action, check_open, creates_order_outputs};
+use bombyx_orders::{OrderContext, OrderError, check_action, check_open_with, creates_order_outputs};
 use bombyx_tx::{Lock, OutPoint, Transaction, TxOut, sighash};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -15,7 +15,7 @@ use crate::contract::{self, Overlay};
 use crate::state;
 use crate::store::{
     self, ACCOUNTS, AUXUNDO, FINALPROOFS, META_CONFLICT, TCHILDREN, EPOCHS, EpochSummary, PARTVOTES, SEATFEES, SLASHED, ACTIVE, ADDRTX, BLOCKFEES, BLOCKS, ContractReceipt, FeeSample, INDEX_VERSION, IdxKey, IndexEntry, LEDGER_FORMAT, LOCKIDX, LockKey, MACTIVE, MBLOCKS,
-    META, META_FINAL, META_FORMAT, META_INDEX_VERSION, META_NEXT_SEQ, META_TIP, MINDEX, RECEIPTS, SMT, STATE_UNDO, Status, StateUndo, TINDEX, TIndexEntry, TXLOC, UNDO,
+    META, META_FINAL, META_FORMAT, META_INDEX_VERSION, META_NEXT_SEQ, META_TIP, MINDEX, POLICIES, RECEIPTS, SMT, STATE_UNDO, Status, StateUndo, TINDEX, TIndexEntry, TXLOC, UNDO,
     UTXO, UtxoEntry, VOTEPK, addrtx_key, lock_keys, lockidx_key, outpoint_key,
 };
 
@@ -23,6 +23,14 @@ mod finality;
 mod produce;
 
 use finality::{AuxUndo, Own};
+
+struct Signed {
+    sighashes: Vec<Hash48>,
+    policies: Vec<SpendPolicy>,
+    fresh: Vec<(Address, SpendPolicy)>,
+}
+
+type Registered<'a> = dyn Fn(&Address) -> Result<Option<SpendPolicy>, ChainError> + 'a;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigMemo {
@@ -104,6 +112,8 @@ pub enum ChainError {
     AddressMismatch { tx: usize, input: usize },
     #[error("tx {tx} input {input}: invalid signature")]
     BadSignature { tx: usize, input: usize },
+    #[error("tx {tx} input {input}: witness must inline an unregistered policy and reference a registered one")]
+    WitnessForm { tx: usize, input: usize },
     #[error("tx {tx}: outputs exceed inputs")]
     InsufficientInputs { tx: usize },
     #[error("tx {tx}: output already exists")]
@@ -565,7 +575,7 @@ impl Chain {
         }
         for def in [
             MBLOCKS, MINDEX, VOTEPK, BLOCKS, TINDEX, UTXO, UNDO, ACCOUNTS, SMT, STATE_UNDO, RECEIPTS, LOCKIDX, TXLOC, ADDRTX, BLOCKFEES, EPOCHS, PARTVOTES, SEATFEES, SLASHED,
-            store::VOIDED, AUXUNDO,
+            store::VOIDED, AUXUNDO, POLICIES,
         ] {
             txn.open_table(def).map_err(st)?;
         }
@@ -1710,25 +1720,56 @@ impl Chain {
         tx: &Transaction,
         spent: &[TxOut],
         known: &[Hash48],
-    ) -> Result<Vec<Hash48>, ChainError> {
+        registered: &Registered<'_>,
+    ) -> Result<Signed, ChainError> {
         let inputs = tx.signed_inputs();
-        let mut out = Vec::with_capacity(inputs.len());
+        let mut out = Signed { sighashes: Vec::with_capacity(inputs.len()), policies: Vec::with_capacity(inputs.len()), fresh: Vec::new() };
         for (ii, inp) in inputs.iter().enumerate() {
             let owner = spent[ii].lock.signer().ok_or(ChainError::LockedInput { tx: ti, input: ii })?;
-            if inp.witness.policy.address() != owner {
-                return Err(ChainError::AddressMismatch { tx: ti, input: ii });
-            }
+            let seen = match out.fresh.iter().find(|(a, _)| *a == owner) {
+                Some((_, p)) => Some(p.clone()),
+                None => registered(&owner)?,
+            };
+            let policy = match (&inp.witness.policy, seen) {
+                (Some(p), None) => {
+                    if p.address() != owner {
+                        return Err(ChainError::AddressMismatch { tx: ti, input: ii });
+                    }
+                    out.fresh.push((owner, p.clone()));
+                    p.clone()
+                }
+                (None, Some(p)) => p,
+                _ => return Err(ChainError::WitnessForm { tx: ti, input: ii }),
+            };
             let m = sighash(&self.params.chain_id, tx, spent, ii).map_err(st)?;
-            if known.get(ii) != Some(&m) && inp.witness.policy.authorizes_spend(&m, &inp.witness.sigs) != Ok(true) {
+            if known.get(ii) != Some(&m) && policy.authorizes_spend(&m, &inp.witness.sigs) != Ok(true) {
                 return Err(ChainError::BadSignature { tx: ti, input: ii });
             }
-            out.push(m);
+            out.sighashes.push(m);
+            out.policies.push(policy);
         }
         Ok(out)
     }
 
+    pub fn policy(&self, addr: &Address) -> Result<Option<(SpendPolicy, u64)>, ChainError> {
+        let txn = self.db.begin_read().map_err(st)?;
+        rget(&txn, POLICIES, addr.0.as_bytes())?.map(|v| store::decode_policy(&v).map_err(st)).transpose()
+    }
+
+    pub fn canonicalize(&self, txs: &mut [Transaction]) -> Result<(), ChainError> {
+        let registered = self.tip_registered()?;
+        bombyx_tx::canonicalize(txs, |a| registered(a).map(|p| p.is_some()))
+    }
+
+    fn tip_registered(&self) -> Result<impl Fn(&Address) -> Result<Option<SpendPolicy>, ChainError>, ChainError> {
+        let txn = self.db.begin_read().map_err(st)?;
+        Ok(move |a: &Address| -> Result<Option<SpendPolicy>, ChainError> {
+            rget(&txn, POLICIES, a.0.as_bytes())?.map(|v| store::decode_policy(&v).map(|(p, _)| p).map_err(st)).transpose()
+        })
+    }
+
     pub fn check_tx(&self, ti: usize, tx: &Transaction, spent: &[UtxoEntry], height: u64) -> Result<Amount, ChainError> {
-        self.check_tx_inner(ti, tx, spent, height, &[]).map(|(fee, _)| fee)
+        self.check_tx_inner(ti, tx, spent, height, &[], &self.tip_registered()?).map(|(fee, _)| fee)
     }
 
     pub fn check_tx_memo(
@@ -1741,8 +1782,8 @@ impl Chain {
     ) -> Result<(Amount, SigMemo), ChainError> {
         let wtxid = tx.wtxid();
         let known = memo.filter(|m| m.wtxid == wtxid).map_or(&[][..], |m| &m.sighashes[..]);
-        let (fee, sighashes) = self.check_tx_inner(ti, tx, spent, height, known)?;
-        Ok((fee, SigMemo { wtxid, sighashes }))
+        let (fee, signed) = self.check_tx_inner(ti, tx, spent, height, known, &self.tip_registered()?)?;
+        Ok((fee, SigMemo { wtxid, sighashes: signed.sighashes }))
     }
 
     fn check_tx_inner(
@@ -1752,7 +1793,8 @@ impl Chain {
         spent: &[UtxoEntry],
         height: u64,
         known: &[Hash48],
-    ) -> Result<(Amount, Vec<Hash48>), ChainError> {
+        registered: &Registered<'_>,
+    ) -> Result<(Amount, Signed), ChainError> {
         if spent.len() != tx.spent_outpoints().len() {
             return Err(st("spent entries do not match inputs"));
         }
@@ -1766,15 +1808,16 @@ impl Chain {
         let order_err = |err| ChainError::Order { tx: ti, err };
         match tx {
             Transaction::Transfer { .. } => {
-                let sigs = self.check_signed_inputs(ti, tx, &all, known)?;
+                let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 if creates_order_outputs(tx) {
-                    check_open(tx, &all).map_err(order_err)?;
+                    let policies: Vec<Option<&SpendPolicy>> = sigs.policies.iter().map(Some).collect();
+                    check_open_with(tx, &all, &policies).map_err(order_err)?;
                 }
                 Ok((fee, sigs))
             }
             Transaction::Order { bond_in, .. } => {
                 let n_locked = 1 + usize::from(bond_in.is_some());
-                let sigs = self.check_signed_inputs(ti, tx, &all[n_locked..], known)?;
+                let sigs = self.check_signed_inputs(ti, tx, &all[n_locked..], known, registered)?;
                 let bond = bond_in.map(|_| &all[1]);
                 let ctx = OrderContext { chain: &self.params.chain_id, dev_fund: self.params.dev_fund, height };
                 let required = check_action(&ctx, tx, &all[0], bond).map_err(order_err)?;
@@ -1784,7 +1827,7 @@ impl Chain {
                 Ok((fee, sigs))
             }
             Transaction::Deploy { code, .. } => {
-                let sigs = self.check_signed_inputs(ti, tx, &all, known)?;
+                let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 bombyx_vm::validate_code(code).map_err(|e| ChainError::BadCode { tx: ti, err: e.to_string() })?;
                 let deposit = Amount::from_atoms(bombyx_vm::deploy_deposit(code.len()))?;
                 let fee = fee.checked_sub(deposit).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;
@@ -1795,7 +1838,7 @@ impl Chain {
                 Ok((fee, sigs))
             }
             Transaction::Call { call, .. } => {
-                let sigs = self.check_signed_inputs(ti, tx, &all, known)?;
+                let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 let fee = fee.checked_sub(call.deposit_amount()).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;
                 if call.min_fee().is_none_or(|m| fee.atoms() < m) {
                     return Err(ChainError::FeeTooLow { tx: ti });
@@ -1838,7 +1881,13 @@ impl Chain {
                 entries.push(e.clone());
                 undo.push((op, e));
             }
-            let fee = self.check_tx(pos, tx, &entries, mh)?;
+            let registered = |a: &Address| -> Result<Option<SpendPolicy>, ChainError> {
+                get(txn, POLICIES, a.0.as_bytes())?.map(|v| store::decode_policy(&v).map(|(p, _)| p).map_err(st)).transpose()
+            };
+            let (fee, signed) = self.check_tx_inner(pos, tx, &entries, mh, &[], &registered)?;
+            for (a, p) in &signed.fresh {
+                put(txn, POLICIES, a.0.as_bytes(), &store::encode_policy(lh, p))?;
+            }
             fees = fees.checked_add(fee)?;
             if let Some(byte_fee) = byte_fee(tx, fee) {
                 tx_fees.push(FeeSample { byte_fee, size: u32::try_from(tx.encode().len()).map_err(st)? });
@@ -1918,6 +1967,12 @@ impl Chain {
             .map(|r| Ok((usize::try_from(r.tx).map_err(st)?, r.appended.len())))
             .collect::<Result<_, ChainError>>()?;
         let all: Vec<&Transaction> = ledger_txs(&b).collect();
+        for p in all.iter().flat_map(|tx| tx.signed_inputs()).filter_map(|i| i.witness.policy.as_ref()) {
+            let raw = del(txn, POLICIES, p.address().0.as_bytes())?.ok_or_else(|| st("disconnect: policy missing"))?;
+            if store::decode_policy(&raw).map_err(st)?.1 != lh {
+                return Err(st("disconnect: policy registered at another height"));
+            }
+        }
         for (pos, tx) in all.iter().enumerate().rev() {
             let txid = tx.txid();
             let n = tx.outputs().len() + appended.get(&pos).copied().unwrap_or(0);

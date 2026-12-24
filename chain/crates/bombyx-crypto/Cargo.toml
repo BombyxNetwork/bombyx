@@ -1,6 +1,6 @@
 [package]
 name = "bombyx-crypto"
-description = "Bombyx post-quantum authorization: ML-DSA-87 signatures, spending policies, and addresses"
+description = "Bombyx post-quantum authorization: ML-DSA-65 signatures, spending policies, and addresses"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

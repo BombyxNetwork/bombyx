@@ -676,7 +676,7 @@ mod tests {
 
     fn transfer(b: u8) -> Transaction {
         let k = bombyx_crypto::Keypair::from_seed(&[b; 32]);
-        let policy = bombyx_crypto::SpendPolicy::MlDsa87(k.public_key().clone());
+        let policy = bombyx_crypto::SpendPolicy::MlDsa65(k.public_key().clone());
         let sig = bombyx_crypto::Signature::from_bytes(&[0x88; bombyx_crypto::SIGNATURE_LEN]).unwrap();
         Transaction::Transfer {
             inputs: vec![TxIn { prev: OutPoint { txid: Hash48([b; 48]), index: 0 }, witness: Witness::single(policy, sig) }],

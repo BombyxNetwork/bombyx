@@ -492,7 +492,8 @@ pub fn run(cmd: WalletCmd, p: &ConsensusParams) -> Result<()> {
             let change_index = s.next_index;
             let change = slot(&seed, ks.net, change_index).address;
             let coins: Vec<_> = s.coins.iter().map(|(k, op, o)| (*op, o.clone(), &s.slots[*k].key)).collect();
-            let (tx, fee) = build_payment(&p.chain_id, &coins, to, amount, fee, change)?;
+            let reg = bombyx_wallet::rpc::registered(&rpc, coins.iter().filter_map(|(_, o, _)| o.lock.signer()))?;
+            let (tx, fee) = build_payment(&p.chain_id, &coins, &reg, to, amount, fee, change)?;
             persist_next(&file, &mut ks, change_index.checked_add(1).ok_or("index overflow")?)?;
             println!("txid {}", submit_tx(&rpc, &tx)?);
             println!("fee {fee} size {} change_index {change_index}", tx.encode().len());
@@ -606,7 +607,7 @@ mod tests {
         let amount = Amount::from_atoms(reward + reward / 2).unwrap();
         let coins: Vec<_> = s.coins.iter().map(|(k, op, o)| (*op, o.clone(), &s.slots[*k].key)).collect();
         let change = slot(&seed, net, s.next_index).address;
-        let (tx, fee) = build_payment(&p.chain_id, &coins, to, amount, None, change).unwrap();
+        let (tx, fee) = build_payment(&p.chain_id, &coins, &std::collections::HashSet::new(), to, amount, None, change).unwrap();
         let bombyx_tx::Transaction::Transfer { inputs, .. } = &tx else { panic!() };
         assert_eq!(inputs.len(), 2);
         submit_tx(&t.rpc, &tx).unwrap();
@@ -615,6 +616,7 @@ mod tests {
         assert_eq!(bal(&t, change), 2 * reward - amount.atoms() - fee.atoms());
         persist_next(&file, &mut ks, 5).unwrap();
         assert_eq!(Keystore::load(&file).unwrap().next_index, 5);
+
 
         std::fs::remove_file(&file).unwrap();
         let e2 = parse_mnemonic(&words).unwrap();
@@ -632,5 +634,22 @@ mod tests {
         let main = dir.join("main.json");
         Keystore::create(NetClass::Main, &e2, "", "pw", KDF_MIN).unwrap().save_new(&main).unwrap();
         assert!(open(&main, &p).unwrap_err().contains("network class"));
+
+        let a0 = slot(&seed, net, 0);
+        let reg = bombyx_wallet::rpc::registered(&t.rpc, [a0.address, slot(&seed, net, 3).address, change]).unwrap();
+        assert_eq!(reg, [a0.address, slot(&seed, net, 3).address].into());
+        let again = t.pay_from_faucet(&[(a0.address, r)]);
+        t.confirm(&again);
+        let coins = vec![(bombyx_tx::OutPoint { txid: again.txid(), index: 0 }, again.outputs()[0].clone(), &a0.key)];
+        let unit = Amount::from_atoms(1).unwrap();
+        let (tx, fee) = build_payment(&p.chain_id, &coins, &reg, to, unit, None, change).unwrap();
+        let (inline, _) = build_payment(&p.chain_id, &coins, &std::collections::HashSet::new(), to, unit, Some(fee), change).unwrap();
+        assert!(tx.signed_inputs()[0].witness.is_reference());
+        assert_eq!(tx.txid(), inline.txid());
+        assert_eq!(inline.encode().len() - tx.encode().len(), bombyx_crypto::PUBLIC_KEY_LEN);
+        assert_eq!(fee.atoms(), 2 * tx.encode().len() as u64);
+        submit_tx(&t.rpc, &tx).unwrap();
+        t.confirm(&tx);
+        assert_eq!(bal(&t, to), amount.atoms() + 1);
     }
 }

@@ -192,7 +192,7 @@ mod tests {
         let r = Request { method: "PUT", path: "/v1/orders/x/batches/3/result", body: b"abc", time: 1_000, nonce: 7 };
         let a = sign_request(&chain, &gw, &k, &r).unwrap();
         let (who, _) = verify_request(&chain, &gw, &r, &a, 1_050).unwrap();
-        assert_eq!(who, SpendPolicy::MlDsa87(k.public_key().clone()).address());
+        assert_eq!(who, SpendPolicy::MlDsa65(k.public_key().clone()).address());
         assert!(verify_request(&chain, &gw, &r, &a, 1_000 + MAX_CLOCK_SKEW_SECS).is_ok());
         assert!(verify_request(&chain, &gw, &r, &a, 1_000 + MAX_CLOCK_SKEW_SECS + 1).is_err());
         let other_gw = Address(Hash32([0x45; 32]));

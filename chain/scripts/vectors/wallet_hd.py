@@ -15,7 +15,7 @@ def bip39_seed(mnemonic: str, passphrase: str) -> bytes:
     return hashlib.pbkdf2_hmac("sha512", m, salt, 2048)
 
 
-def key_seed(seed: bytes, net: int, account: int, index: int, alg: int = 1) -> bytes:
+def key_seed(seed: bytes, net: int, account: int, index: int, alg: int = 3) -> bytes:
     data = seed + struct.pack("<HIII", alg, net, account, index)
     return tagged(b"bombyx/v1/wallet-key", data)[:32]
 

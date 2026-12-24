@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bombyx_chain::votes::VotePool;
 use bombyx_chain::{AcceptOutcome, Chain, ChainError, MinedOutcome, Status, UtxoEntry};
 use bombyx_consensus::{Certificate, ConsensusParams, MEntry, SignedTBlock, Vote};
-use bombyx_crypto::Address;
+use bombyx_crypto::{Address, SpendPolicy};
 use bombyx_primitives::{Hash32, Hash48};
 use bombyx_tx::{ChainId, Lock, OutPoint, Transaction};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,6 +197,7 @@ pub(crate) enum Local {
     Peers { reply: Reply<PeersInfo> },
     Tx { txid: Hash48, reply: Reply<Result<Option<ChainTx>, String>> },
     Utxos { addr: Address, reply: Reply<Result<(u64, UtxoList), String>> },
+    Policy { addr: Address, reply: Reply<Result<Option<(SpendPolicy, u64)>, String>> },
     AddrTxs { addr: Address, before: Option<(u64, u32)>, limit: usize, reply: Reply<Result<Vec<bombyx_chain::AddrTx>, String>> },
     AddrsUsed { addrs: Vec<Address>, reply: Reply<Result<Vec<bool>, String>> },
     OrdersOf { addr: Address, reply: Reply<Result<(u64, OrderList), String>> },
@@ -1027,6 +1028,9 @@ impl Core {
                 });
                 let _ = reply.send(r.map_err(|e| e.to_string()));
             }
+            Local::Policy { addr, reply } => {
+                let _ = reply.send(self.chain.policy(&addr).map_err(|e| e.to_string()));
+            }
             Local::AddrTxs { addr, before, limit, reply } => {
                 let _ = reply.send(self.chain.addr_txs(&addr, before, limit).map_err(|e| e.to_string()));
             }
@@ -1363,6 +1367,10 @@ impl NodeHandle {
 
     pub fn utxos(&self, addr: Address) -> Result<(u64, UtxoList), String> {
         self.request(|reply| Local::Utxos { addr, reply })?
+    }
+
+    pub fn policy(&self, addr: Address) -> Result<Option<(SpendPolicy, u64)>, String> {
+        self.request(|reply| Local::Policy { addr, reply })?
     }
 
     pub fn addr_txs(&self, addr: Address, before: Option<(u64, u32)>, limit: usize) -> Result<Vec<bombyx_chain::AddrTx>, String> {

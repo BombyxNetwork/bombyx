@@ -49,7 +49,7 @@ pub fn check_identity(proof: &[u8], sid: &Hash48) -> Result<Address, ChannelErro
     if !verify(&pk, &identity_msg(sid), &sig).map_err(|_| ChannelError::BadIdentity)? {
         return Err(ChannelError::BadIdentity);
     }
-    Ok(SpendPolicy::MlDsa87(pk).address())
+    Ok(SpendPolicy::MlDsa65(pk).address())
 }
 
 fn io(e: std::io::Error) -> ChannelError {

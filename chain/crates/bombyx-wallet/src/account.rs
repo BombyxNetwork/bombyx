@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use bombyx_crypto::{Address, Keypair, SEED_LEN};
@@ -8,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::hd::{MasterSeed, NetClass};
 use crate::keystore::{Keystore, looks_like_keystore};
 use crate::rpc::{Rpc, addresses_used, select, spendable};
-use crate::{Result, address_of};
+use crate::{Result, address_of, canonical};
 
 pub const ENV_PASSWORD: &str = "BOMBYX_WALLET_PASSWORD";
 pub const ENV_PASSWORD_FILE: &str = "BOMBYX_WALLET_PASSWORD_FILE";
@@ -165,17 +166,19 @@ pub fn scan(rpc: &Rpc, seed: &MasterSeed, net: NetClass, next_index: u32, gap: u
 pub fn build_payment(
     chain: &ChainId,
     coins: &[(OutPoint, TxOut, &Keypair)],
+    registered: &HashSet<Address>,
     to: Address,
     amount: Amount,
     fee: Option<Amount>,
     change: Address,
 ) -> Result<(Transaction, Amount)> {
-    build_payment_many(chain, coins, &[(to, amount)], fee, change)
+    build_payment_many(chain, coins, registered, &[(to, amount)], fee, change)
 }
 
 pub fn build_payment_many(
     chain: &ChainId,
     coins: &[(OutPoint, TxOut, &Keypair)],
+    registered: &HashSet<Address>,
     pays: &[(Address, Amount)],
     fee: Option<Amount>,
     change: Address,
@@ -194,7 +197,7 @@ pub fn build_payment_many(
         if rest > Amount::ZERO {
             outs.push(TxOut::pay(rest, change));
         }
-        build_signed_transfer(chain, &spends, outs).map_err(|e| e.to_string())
+        build_signed_transfer(chain, &spends, outs).map(|tx| canonical(tx, registered)).map_err(|e| e.to_string())
     };
     let fee = match fee {
         Some(f) => f,
@@ -258,17 +261,21 @@ mod tests {
         let m = 1_000_000;
         let coins = vec![(op(1), TxOut::pay(amt(600 * m), a.address), &a.key), (op(2), TxOut::pay(amt(500 * m), b.address), &b.key)];
         let to = slot(&seed, NetClass::Dev, 9).address;
-        let (tx, fee) = build_payment(&chain, &coins, to, amt(700 * m), Some(amt(30)), c.address).unwrap();
+        let (tx, fee) = build_payment(&chain, &coins, &HashSet::new(), to, amt(700 * m), Some(amt(30)), c.address).unwrap();
         assert_eq!(fee, amt(30));
         let Transaction::Transfer { inputs, outputs } = &tx else { panic!() };
         assert_eq!(inputs.len(), 2);
         assert_eq!(outputs, &vec![TxOut::pay(amt(700 * m), to), TxOut::pay(amt(400 * m - 30), c.address)]);
-        let (tx, _) = build_payment(&chain, &coins, to, amt(m), Some(amt(30)), c.address).unwrap();
+        let (tx, _) = build_payment(&chain, &coins, &HashSet::new(), to, amt(m), Some(amt(30)), c.address).unwrap();
         let Transaction::Transfer { inputs, .. } = &tx else { panic!() };
         assert_eq!((inputs.len(), inputs[0].prev), (1, op(1)));
-        let (tx, fee) = build_payment(&chain, &coins, to, amt(100 * m), None, c.address).unwrap();
+        let (tx, fee) = build_payment(&chain, &coins, &HashSet::new(), to, amt(100 * m), None, c.address).unwrap();
         assert_eq!(fee.atoms(), 2 * tx.encode().len() as u64);
-        assert!(build_payment(&chain, &coins, to, amt(1_100 * m), Some(amt(1)), c.address).is_err());
+        assert!(build_payment(&chain, &coins, &HashSet::new(), to, amt(1_100 * m), Some(amt(1)), c.address).is_err());
+        let reg = HashSet::from([b.address]);
+        let (tx, _) = build_payment(&chain, &coins, &reg, to, amt(700 * m), Some(amt(30)), c.address).unwrap();
+        let forms: Vec<bool> = tx.signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
+        assert_eq!(forms, [false, true]);
     }
 
     #[test]

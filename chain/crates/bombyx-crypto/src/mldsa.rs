@@ -1,11 +1,11 @@
 use bombyx_primitives::Hash48;
-use ml_dsa::{EncodedVerifyingKey, MlDsa87, Signature as MlSig, SigningKey, VerifyingKey};
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature as MlSig, SigningKey, VerifyingKey};
 
-pub const PUBLIC_KEY_LEN: usize = 2_592;
-pub const SIGNATURE_LEN: usize = 4_627;
+pub const PUBLIC_KEY_LEN: usize = 1_952;
+pub const SIGNATURE_LEN: usize = 3_309;
 pub const SEED_LEN: usize = 32;
 
-pub const CONTEXT: &[u8] = b"bombyx/v1/ml-dsa-87";
+pub const CONTEXT: &[u8] = b"bombyx/v1/ml-dsa-65";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MlDsaError {
@@ -28,9 +28,9 @@ impl PublicKey {
     pub fn from_bytes(b: &[u8]) -> Result<Self, MlDsaError> {
         let arr: [u8; PUBLIC_KEY_LEN] =
             b.try_into().map_err(|_| MlDsaError::PublicKeyLength(b.len()))?;
-        let enc = EncodedVerifyingKey::<MlDsa87>::try_from(&arr[..])
+        let enc = EncodedVerifyingKey::<MlDsa65>::try_from(&arr[..])
             .map_err(|_| MlDsaError::PublicKeyLength(b.len()))?;
-        if VerifyingKey::<MlDsa87>::decode(&enc).encode().as_slice() != arr.as_slice() {
+        if VerifyingKey::<MlDsa65>::decode(&enc).encode().as_slice() != arr.as_slice() {
             return Err(MlDsaError::PublicKeyEncoding);
         }
         Ok(Self(Box::new(arr)))
@@ -73,13 +73,13 @@ impl core::fmt::Debug for Signature {
 }
 
 pub struct Keypair {
-    sk: SigningKey<MlDsa87>,
+    sk: SigningKey<MlDsa65>,
     pk: PublicKey,
 }
 
 impl Keypair {
     pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
-        let sk = SigningKey::<MlDsa87>::from_seed(&(*seed).into());
+        let sk = SigningKey::<MlDsa65>::from_seed(&(*seed).into());
         let enc = sk.expanded_key().verifying_key().encode();
         let mut arr = [0u8; PUBLIC_KEY_LEN];
         arr.copy_from_slice(enc.as_slice());
@@ -119,12 +119,12 @@ pub fn verify(pk: &PublicKey, msg: &Hash48, sig: &Signature) -> Result<bool, MlD
 }
 
 pub(crate) fn verify_raw(pk: &PublicKey, msg: &[u8], ctx: &[u8], sig: &Signature) -> Result<bool, MlDsaError> {
-    let decoded = MlSig::<MlDsa87>::try_from(&sig.0[..]).map_err(|_| MlDsaError::SignatureEncoding)?;
+    let decoded = MlSig::<MlDsa65>::try_from(&sig.0[..]).map_err(|_| MlDsaError::SignatureEncoding)?;
     if decoded.encode().as_slice() != sig.0.as_slice() {
         return Err(MlDsaError::SignatureEncoding);
     }
-    let enc = EncodedVerifyingKey::<MlDsa87>::try_from(&pk.0[..])
+    let enc = EncodedVerifyingKey::<MlDsa65>::try_from(&pk.0[..])
         .map_err(|_| MlDsaError::PublicKeyLength(pk.0.len()))?;
-    let vk = VerifyingKey::<MlDsa87>::decode(&enc);
+    let vk = VerifyingKey::<MlDsa65>::decode(&enc);
     Ok(vk.verify_with_context(msg, ctx, &decoded))
 }

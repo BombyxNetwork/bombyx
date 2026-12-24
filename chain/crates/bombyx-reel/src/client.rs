@@ -325,9 +325,11 @@ impl<'a> Client<'a> {
                 .into_iter()
                 .map(|(op, o)| (op, o, &payer))
                 .collect();
+            let reg = rpc::registered(&self.rpc, [from])?;
             let (tx, fee) = bombyx_wallet::account::build_payment(
                 &self.params.chain_id,
                 &coins,
+                &reg,
                 to,
                 amount,
                 None,

@@ -36,7 +36,7 @@ fn kp(i: u8) -> Keypair {
     Keypair::from_seed(&[i; 32])
 }
 fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 fn amt(v: u64) -> Amount {
     Amount::from_atoms(v).unwrap()
@@ -303,8 +303,10 @@ fn block_gas_counts_calls_and_deploys() {
     let t2 = e.call(CallBody { gas_limit: 2_000_000, ..body(pid, vec![], vec![0], None) }, 2_000_000);
     let m = crate::testkit::mine_m(&e.c, &addr(&e.miner));
     assert_eq!(crate::testkit::next_t(&e.c, vec![m.clone()], vec![t1.clone(), t2.clone()]).unwrap_err(), ChainError::Window);
+    let mut both = vec![t1.clone(), t2];
+    e.c.canonicalize(&mut both).unwrap();
     let mut blk = crate::testkit::next_t(&e.c, vec![m], vec![t1]).unwrap();
-    blk.txs.push(t2);
+    blk.txs.push(both.pop().unwrap());
     let blk = crate::testkit::resign(blk);
     assert_eq!(e.c.accept_tblock(&blk, NOW), Err(ChainError::Window));
 }

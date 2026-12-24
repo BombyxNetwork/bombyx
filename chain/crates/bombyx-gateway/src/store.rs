@@ -794,7 +794,7 @@ mod tests {
         Keypair::from_seed(&[i; 32])
     }
     fn addr(k: &Keypair) -> Address {
-        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+        SpendPolicy::MlDsa65(k.public_key().clone()).address()
     }
     fn amt(v: u64) -> Amount {
         Amount::from_atoms(v).unwrap()

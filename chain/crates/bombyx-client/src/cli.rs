@@ -124,7 +124,7 @@ pub fn params_for(network: &str) -> Result<ConsensusParams> {
     ConsensusParams::named(network).ok_or_else(|| format!("unknown network {network:?}"))
 }
 
-pub const DEVNET_ARBITRATOR: &str = "dbx1qmnpdw9cn945a20uwx02jaard73kqx3t8auyg4wxtmxshxd3szaysqjqm9d";
+pub const DEVNET_ARBITRATOR: &str = "dbx1qsdgp8krgx673vz0u2tgvmsshfxjxxcandwqqd78nejn5q5gacywquzck2n";
 
 fn arbitrator(a: &ServeArgs) -> Result<&str> {
     match (&a.arbitrator, a.network.as_str()) {

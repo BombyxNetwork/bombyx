@@ -3,7 +3,7 @@ use bombyx_primitives::{Hash32, Hash48, TaggedHasher, domain, tagged_hash32};
 use crate::mldsa::{self, MlDsaError, PUBLIC_KEY_LEN, PublicKey, Signature};
 
 pub const POLICY_V1: u8 = 0x01;
-pub const ALG_ML_DSA_87: u8 = 0x01;
+pub const ALG_ML_DSA_65: u8 = 0x03;
 pub const POLICY_V1_LEN: usize = 2 + PUBLIC_KEY_LEN;
 pub const POLICY_V2: u8 = 0x02;
 pub const MAX_KEYS: usize = 7;
@@ -74,30 +74,30 @@ impl Threshold {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SpendPolicy {
-    MlDsa87(PublicKey),
+    MlDsa65(PublicKey),
     Threshold(Threshold),
 }
 
 pub fn multisig_commitment(pk: &PublicKey) -> Hash48 {
     let mut h = TaggedHasher::new(domain::MULTISIG_COMMIT);
-    h.update(&[ALG_ML_DSA_87]).update(pk.as_bytes());
+    h.update(&[ALG_ML_DSA_65]).update(pk.as_bytes());
     h.finalize()
 }
 
 impl SpendPolicy {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::MlDsa87(pk) => {
+            Self::MlDsa65(pk) => {
                 let mut v = Vec::with_capacity(POLICY_V1_LEN);
                 v.push(POLICY_V1);
-                v.push(ALG_ML_DSA_87);
+                v.push(ALG_ML_DSA_65);
                 v.extend_from_slice(pk.as_bytes());
                 v
             }
             Self::Threshold(t) => {
                 let mut v = Vec::with_capacity(4 + t.keys.len() * PUBLIC_KEY_LEN);
                 #[allow(clippy::cast_possible_truncation)]
-                v.extend_from_slice(&[POLICY_V2, t.m, t.keys.len() as u8, ALG_ML_DSA_87]);
+                v.extend_from_slice(&[POLICY_V2, t.m, t.keys.len() as u8, ALG_ML_DSA_65]);
                 for k in &t.keys {
                     v.extend_from_slice(k.as_bytes());
                 }
@@ -119,7 +119,7 @@ impl SpendPolicy {
         let &[_, m, n, alg, ..] = b else {
             return Err(PolicyError::Length { got: b.len(), expected: 4 });
         };
-        if alg != ALG_ML_DSA_87 {
+        if alg != ALG_ML_DSA_65 {
             return Err(PolicyError::UnknownAlgorithm(alg));
         }
         let n = usize::from(n);
@@ -136,13 +136,13 @@ impl SpendPolicy {
 
     fn v1(b: &[u8], rest: &[u8]) -> Result<Self, PolicyError> {
         let (&alg, key) = rest.split_first().ok_or(PolicyError::Empty)?;
-        if alg != ALG_ML_DSA_87 {
+        if alg != ALG_ML_DSA_65 {
             return Err(PolicyError::UnknownAlgorithm(alg));
         }
         if b.len() != POLICY_V1_LEN {
             return Err(PolicyError::Length { got: b.len(), expected: POLICY_V1_LEN });
         }
-        Ok(Self::MlDsa87(PublicKey::from_bytes(key)?))
+        Ok(Self::MlDsa65(PublicKey::from_bytes(key)?))
     }
 
     pub fn address(&self) -> Address {
@@ -150,19 +150,19 @@ impl SpendPolicy {
     }
 
     pub fn is_single_key(&self) -> bool {
-        matches!(self, Self::MlDsa87(_))
+        matches!(self, Self::MlDsa65(_))
     }
 
     pub fn authorizes(&self, msg: &Hash48, sig: &Signature) -> Result<bool, PolicyError> {
         match self {
-            Self::MlDsa87(pk) => Ok(mldsa::verify(pk, msg, sig)?),
+            Self::MlDsa65(pk) => Ok(mldsa::verify(pk, msg, sig)?),
             Self::Threshold(_) => Err(PolicyError::NotSingleKey),
         }
     }
 
     pub fn authorizes_spend(&self, sighash: &Hash48, sigs: &[(u8, Signature)]) -> Result<bool, PolicyError> {
         match self {
-            Self::MlDsa87(pk) => match sigs {
+            Self::MlDsa65(pk) => match sigs {
                 [(0, sig)] => Ok(mldsa::verify(pk, sighash, sig)?),
                 _ => Err(PolicyError::Witness("single-key policy takes exactly one signature at index 0")),
             },

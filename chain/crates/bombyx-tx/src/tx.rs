@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use bombyx_crypto::{Address, SIGNATURE_LEN, Signature, SpendPolicy, policy::MAX_POLICY_LEN};
+use bombyx_crypto::{Address, SIGNATURE_LEN, Signature, SpendPolicy, policy::{MAX_KEYS, MAX_POLICY_LEN}};
 use bombyx_primitives::{Amount, AmountError, Hash48, domain, tagged_hash};
 
 use crate::codec::{DecodeError, Reader, Writer};
@@ -58,19 +58,42 @@ impl TxOut {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Witness {
-    pub policy: SpendPolicy,
+    pub policy: Option<SpendPolicy>,
     pub sigs: Vec<(u8, Signature)>,
 }
 
 impl Witness {
     pub fn single(policy: SpendPolicy, signature: Signature) -> Self {
-        Self { policy, sigs: vec![(0, signature)] }
+        Self { policy: Some(policy), sigs: vec![(0, signature)] }
+    }
+
+    pub fn inline(policy: SpendPolicy, sigs: Vec<(u8, Signature)>) -> Self {
+        Self { policy: Some(policy), sigs }
+    }
+
+    pub fn reference(sigs: Vec<(u8, Signature)>) -> Self {
+        Self { policy: None, sigs }
+    }
+
+    pub fn is_reference(&self) -> bool {
+        self.policy.is_none()
+    }
+
+    pub fn to_reference(&self) -> Self {
+        Self::reference(self.sigs.clone())
     }
 
     fn write(&self, w: &mut Writer) {
-        w.bytes(&self.policy.to_bytes());
+        let Some(policy) = &self.policy else {
+            w.bytes(&[]).u8(u8::try_from(self.sigs.len()).unwrap_or(0));
+            for (i, s) in &self.sigs {
+                w.u8(*i).bytes(s.as_bytes());
+            }
+            return;
+        };
+        w.bytes(&policy.to_bytes());
         for (i, s) in &self.sigs {
-            if !self.policy.is_single_key() {
+            if !policy.is_single_key() {
                 w.u8(*i);
             }
             w.bytes(s.as_bytes());
@@ -79,15 +102,24 @@ impl Witness {
 
     fn read(r: &mut Reader<'_>) -> Result<Self, TxError> {
         let bad = |e: String| TxError::Witness(e);
-        let policy = SpendPolicy::from_bytes(r.bytes("policy", MAX_POLICY_LEN)?).map_err(|e| bad(e.to_string()))?;
         let sig = |r: &mut Reader<'_>| -> Result<Signature, TxError> {
             Signature::from_bytes(r.bytes("signature", SIGNATURE_LEN)?).map_err(|e| bad(e.to_string()))
         };
+        let raw = r.bytes("policy", MAX_POLICY_LEN)?;
+        if raw.is_empty() {
+            let c = r.u8()?;
+            if c == 0 || usize::from(c) > MAX_KEYS {
+                return Err(bad(format!("reference witness signature count {c} not in 1..={MAX_KEYS}")));
+            }
+            let sigs = (0..c).map(|_| Ok((r.u8()?, sig(r)?))).collect::<Result<_, TxError>>()?;
+            return Ok(Self::reference(sigs));
+        }
+        let policy = SpendPolicy::from_bytes(raw).map_err(|e| bad(e.to_string()))?;
         let sigs = match &policy {
-            SpendPolicy::MlDsa87(_) => vec![(0, sig(r)?)],
+            SpendPolicy::MlDsa65(_) => vec![(0, sig(r)?)],
             SpendPolicy::Threshold(t) => (0..t.m()).map(|_| Ok((r.u8()?, sig(r)?))).collect::<Result<_, TxError>>()?,
         };
-        Ok(Self { policy, sigs })
+        Ok(Self::inline(policy, sigs))
     }
 }
 
@@ -391,6 +423,12 @@ impl Transaction {
                 total.checked_add(call.deposit_amount())?;
             }
             _ => {}
+        }
+        for inp in self.signed_inputs() {
+            let w = &inp.witness;
+            if w.is_reference() && (w.sigs.is_empty() || w.sigs.len() > MAX_KEYS) {
+                return Err(TxError::Witness(format!("reference witness signature count {} not in 1..={MAX_KEYS}", w.sigs.len())));
+            }
         }
         let mut seen = HashSet::new();
         for p in self.spent_outpoints() {

@@ -4,7 +4,7 @@ use crate::testkit::{NOW, chain, chain_with, extend, params, side_branch, tip_po
 use crate::{AcceptOutcome, ChainError, FinalizeOutcome};
 
 fn payee(seed: u8) -> Address {
-    SpendPolicy::MlDsa87(Keypair::from_seed(&[seed; 32]).public_key().clone()).address()
+    SpendPolicy::MlDsa65(Keypair::from_seed(&[seed; 32]).public_key().clone()).address()
 }
 
 #[test]

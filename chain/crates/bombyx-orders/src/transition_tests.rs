@@ -20,7 +20,7 @@ fn a(v: u64) -> Amount {
 }
 
 fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 struct F {

@@ -11,7 +11,9 @@ FORMAT = "bombyx-vectors/1"
 TX_V1 = 1
 MAX_AMOUNT = 1_000_000_000 * 100_000_000
 U64_MAX = (1 << 64) - 1
-POLICY_LEN, SIG_LEN = 2 + 2592, 4627
+PK_LEN, SIG_LEN, ALG = 1952, 3309, 0x03
+POLICY_LEN = 2 + PK_LEN
+MAX_KEYS = 7
 MAX_TX_BYTES, MAX_INPUTS, MAX_OUTPUTS, MAX_COINBASE_OUTPUTS = 1 << 20, 1_000, 4_000, 256
 MAX_CODE, MAX_CALL_DATA, MAX_CALL_ACCOUNTS = 512 * 1024, 16 * 1024, 31
 
@@ -107,8 +109,8 @@ UINT_W = {"u8": 1, "u16": 2, "u32": 4}
 
 
 def check_bytes_kind(b: bytes, kind, what):
-    if kind == "policy" and (len(b) != POLICY_LEN or b[:2] != b"\x01\x01"):
-        raise Fail(f"{what}: policy must be 01 01 ‖ 2592-byte key")
+    if kind == "policy" and (len(b) != POLICY_LEN or b[:2] != bytes([0x01, ALG])):
+        raise Fail(f"{what}: policy must be 01 03 ‖ {PK_LEN}-byte key")
     if kind == "sig" and len(b) != SIG_LEN:
         raise Fail(f"{what}: signature must be {SIG_LEN} bytes")
 
@@ -153,9 +155,10 @@ def enc(spec, v, out: bytearray, wit: list, what="value"):
         out += le(len(v), 2)
         for i, x in enumerate(v):
             if spec[0] == "ins":
-                keys_exact(x, ("txid", "index", "policy", "signature"), f"{what}[{i}]")
+                ref = isinstance(x, dict) and "policy" not in x
+                keys_exact(x, ("txid", "index", "sigs") if ref else ("txid", "index", "policy", "signature"), f"{what}[{i}]")
                 enc(PREV, {"txid": x["txid"], "index": x["index"]}, out, wit, f"{what}[{i}]")
-                wit.append({"policy": x["policy"], "signature": x["signature"]})
+                wit.append({"sigs": x["sigs"]} if ref else {"policy": x["policy"], "signature": x["signature"]})
             else:
                 enc(spec[1], x, out, wit, f"{what}[{i}]")
     elif spec[0] == "struct":
@@ -263,7 +266,17 @@ def encode_tx(v, what="tx"):
     enc(TX, v, out, wit, what)
     stripped = bytes(out)
     for w in wit:
-        enc(AUTH, w, out, [], f"{what}.witness")
+        if "policy" in w:
+            enc(AUTH, w, out, [], f"{what}.witness")
+            continue
+        sigs = w["sigs"]
+        if not isinstance(sigs, list) or not 1 <= len(sigs) <= MAX_KEYS:
+            raise Fail(f"{what}.witness: reference takes 1..={MAX_KEYS} signatures")
+        out += le(0, 4) + bytes([len(sigs)])
+        for s in sigs:
+            keys_exact(s, ("key_index", "signature"), f"{what}.witness.sigs")
+            enc("u8", s["key_index"], out, [], f"{what}.witness.key_index")
+            enc(SIG, s["signature"], out, [], f"{what}.witness.signature")
     return bytes(out), stripped
 
 
@@ -276,7 +289,14 @@ def decode_tx(b: bytes):
     tx = dcd(TX, r, "tx")
     stripped_len = r.pos
     for i in r.ins:
-        i.update(dcd(AUTH, r, "witness"))
+        if r.b[r.pos:r.pos + 4] != bytes(4):
+            i.update(dcd(AUTH, r, "witness"))
+            continue
+        r.take(4)
+        c = r.uint(1)
+        if not 1 <= c <= MAX_KEYS:
+            raise Fail(f"witness: reference signature count {c} not in 1..={MAX_KEYS}")
+        i["sigs"] = [{"key_index": r.uint(1), "signature": dcd(SIG, r, "witness.signature")} for _ in range(c)]
     r.finish()
     return tx, stripped_len
 
@@ -366,7 +386,7 @@ def check_address(f, ck, _):
         ck.eq(H32(c["tag"], unhex(c["data"])).hex(), c["hash"], f"tagged_hash32[{i}]")
     for p in f["policies"]:
         pol = unhex(p["policy"], POLICY_LEN, f"policy {p['name']}")
-        ck.eq(pol[:2], b"\x01\x01", f"policy {p['name']} prefix")
+        ck.eq(pol[:2], bytes([0x01, ALG]), f"policy {p['name']} prefix")
         addr = H32("bombyx/v1/address32", pol)
         ck.eq(addr.hex(), p["address"], f"address {p['name']}")
         check_texts(ck, addr, p["text"], p["name"])

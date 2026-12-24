@@ -178,7 +178,7 @@ impl Draft {
         let (policy, me) = (self.policy.spend_policy(), self.policy.address());
         let n = self.policy.threshold.keys().len();
         for (i, ((inp, out), sigs)) in inputs.iter().zip(&self.spent).zip(&self.sigs).enumerate() {
-            if inp.witness.policy != policy || out.lock.signer() != Some(me) {
+            if inp.witness.policy.as_ref() != Some(&policy) || out.lock.signer() != Some(me) {
                 return Err(format!("input {i} does not spend the multisig address"));
             }
             if sigs.windows(2).any(|w| w[0].0 >= w[1].0) || sigs.iter().any(|(k, _)| usize::from(*k) >= n) {
@@ -406,7 +406,7 @@ mod tests {
         let tx = a.finalize(&chain).unwrap();
         for (i, inp) in tx.signed_inputs().iter().enumerate() {
             let m = sighash(&chain, &tx, &d.spent, i).unwrap();
-            assert_eq!(inp.witness.policy.authorizes_spend(&m, &inp.witness.sigs), Ok(true));
+            assert_eq!(inp.witness.policy.as_ref().unwrap().authorizes_spend(&m, &inp.witness.sigs), Ok(true));
         }
         assert_eq!(Transaction::decode(&tx.encode()).unwrap(), tx);
         let mut c = a.clone();

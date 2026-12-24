@@ -10,7 +10,7 @@ use bombyx_crypto::{Address, Keypair, SpendPolicy, VoteKeypair};
 use bombyx_net::{Config, NodeHandle, Voter, start_with};
 
 fn payee() -> Address {
-    SpendPolicy::MlDsa87(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
+    SpendPolicy::MlDsa65(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
 }
 
 fn voter(p: &ConsensusParams, seed: u8) -> Voter {
@@ -130,4 +130,27 @@ fn sync_throughput() {
     eprintln!("NETTEST synced {n} blocks to disk in {:.2}s", t.elapsed().as_secs_f64());
     drop(b);
     let _ = std::fs::remove_file(&dir);
+}
+
+#[test]
+fn vote_larger_than_window_room_does_not_stall_the_ledger() {
+    let mut p = testkit::committee_params();
+    p.ledger.window_bytes = 2_000;
+    let a = node(testkit::chain_with(p.clone()), vec![], Some(voter(&p, 0xb7)));
+    mine(&a);
+    let mut last = 0;
+    for _ in 0..60 {
+        let i = a.info().unwrap();
+        if i.height >= 12 {
+            break;
+        }
+        if i.height != last {
+            last = i.height;
+            if i.height.is_multiple_of(3) {
+                mine(&a);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(a.info().unwrap().height >= 12, "ledger stalled at height {}", a.info().unwrap().height);
 }

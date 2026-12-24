@@ -90,7 +90,7 @@ pub fn keypair(i: u8) -> Keypair {
 }
 
 pub fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 /// A test address (when no keypair is needed). Its 32 bytes are the signer ID seen by the contract.
@@ -99,7 +99,7 @@ pub fn user(i: u8) -> Address {
 }
 
 /// Signs `msg` with `k` for `program`, the signature `Ctx::verify_mldsa` accepts there and nowhere else.
-pub fn contract_sign(program: &Hash32, k: &Keypair, msg: &[u8; 48]) -> [u8; 4627] {
+pub fn contract_sign(program: &Hash32, k: &Keypair, msg: &[u8; 48]) -> [u8; bombyx_crypto::SIGNATURE_LEN] {
     let mut h = bombyx_primitives::TaggedHasher::new(bombyx_primitives::domain::CONTRACT_SIG);
     h.update(program.as_bytes()).update(msg);
     *k.sign(&h.finalize()).expect("ML-DSA signing").as_bytes()

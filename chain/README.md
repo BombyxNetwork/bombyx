@@ -1,6 +1,6 @@
 # Bombyx chain
 
-Bombyx is a post-quantum blockchain (ML-DSA-87 signatures, ML-KEM-768 transport) secured by proof of useful work. It has native AI inference orders (escrow, metered receipts, disputes, and arbitration) and Rust/Wasm smart contracts. This directory is its Rust workspace.
+Bombyx is a post-quantum blockchain (ML-DSA-65 signatures, ML-KEM-768 transport) secured by proof of useful work. It has native AI inference orders (escrow, metered receipts, disputes, and arbitration) and Rust/Wasm smart contracts. This directory is its Rust workspace.
 
 ## Where to start
 
@@ -35,7 +35,7 @@ The PoUW node, miner and inference worker are in [mining](https://github.com/Bom
 | Crate | Contents |
 |---|---|
 | `bombyx-primitives` | Domain-separated SHA-384 and SHA-256, amounts in integer atoms, issuance schedule, ASERT difficulty, cumulative work |
-| `bombyx-crypto` | ML-DSA-87 (hedged signing, strict encoding), spending policies, addresses and Bech32m text format |
+| `bombyx-crypto` | ML-DSA-65 (hedged signing, strict encoding), spending policies, addresses and Bech32m text format |
 | `bombyx-tx` | Canonical encoding, transactions (Transfer, Order, Deploy, Call), signature digests, txids |
 | `bombyx-consensus` | Block header, block ID, work certificates and verification, network parameters, genesis |
 | `bombyx-pouw` | Consensus binding of PoUW work certificates |

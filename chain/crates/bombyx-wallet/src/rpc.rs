@@ -428,6 +428,17 @@ pub fn spendable(rpc: &Rpc, a: Address) -> Result<Vec<(OutPoint, TxOut)>> {
     Ok(coins)
 }
 
+pub fn registered(rpc: &Rpc, addrs: impl IntoIterator<Item = Address>) -> Result<std::collections::HashSet<Address>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = std::collections::HashSet::new();
+    for a in addrs {
+        if seen.insert(a) && !rpc.call("getpolicy", json!([a.0.to_string()]))?.is_null() {
+            out.insert(a);
+        }
+    }
+    Ok(out)
+}
+
 pub fn addresses_used(rpc: &Rpc, addrs: &[Address]) -> Result<Vec<bool>> {
     let mut out = Vec::with_capacity(addrs.len());
     for chunk in addrs.chunks(256) {

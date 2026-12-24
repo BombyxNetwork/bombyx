@@ -8,7 +8,7 @@ pub const ENTROPY_LEN: usize = 32;
 pub const MNEMONIC_WORDS: usize = 24;
 pub const BIP39_SEED_LEN: usize = 64;
 
-pub const ALG_ML_DSA_87: u16 = 0x0001;
+pub const ALG_ML_DSA_65: u16 = 0x0003;
 pub const ALG_ML_DSA_44: u16 = 0x0002;
 
 pub use bombyx_crypto::NetClass;
@@ -62,7 +62,7 @@ impl MasterSeed {
     }
 
     pub fn key_seed(&self, net: NetClass, account: u32, index: u32) -> Zeroizing<[u8; SEED_LEN]> {
-        self.seed_for(ALG_ML_DSA_87, net, account, index)
+        self.seed_for(ALG_ML_DSA_65, net, account, index)
     }
 
     pub fn vote_seed(&self, net: NetClass, account: u32, index: u32) -> Zeroizing<[u8; SEED_LEN]> {
@@ -157,11 +157,11 @@ mod tests {
     fn derivation_vector() {
         let s = MasterSeed::from_entropy(&[0x7f; 32], "TREZOR");
         let ks = |n, a, i| hex::encode(*s.key_seed(n, a, i));
-        assert_eq!(ks(NetClass::Dev, 0, 0), "df4c8785d1f0bac24d7de0b0419e52ac2ae5d8a42c986361372f966440d4ba68");
-        assert_eq!(ks(NetClass::Dev, 0, 1), "526ce489a5ce32f18f05c504be446d1b7f502f88b4e60ac424835e1aa11925a6");
-        assert_eq!(ks(NetClass::Dev, 1, 0), "45c6c5c31ff0ad8f2a0c5348d67da73e4ffa3fde2bf17c99fb48e6ce5c47e7c2");
-        assert_eq!(ks(NetClass::Main, 0, 0), "d10bc55bfcad04b8835393e1efc5e56b6a9bb7a959bdc9f52da223a026103cae");
-        assert_eq!(address_of(&s.keypair(NetClass::Dev, 0, 0)).0.to_string(), "479a61535db1b8ef9df74de40fee64444f359290ad6ea9d068853e0d85077d43");
+        assert_eq!(ks(NetClass::Dev, 0, 0), "02bcf8191459040ac2c8d83c687f1f14c4bcc6ceef36a0f5fb26e5a379175840");
+        assert_eq!(ks(NetClass::Dev, 0, 1), "15d0ad9f7bbc43f0b45a2f1115cfad8fc740818fe92445dcad99195a7da2a122");
+        assert_eq!(ks(NetClass::Dev, 1, 0), "d98f4be1246bc1707fde515a276c35a64c27598b7bc38f342551cc4aac6d4fcb");
+        assert_eq!(ks(NetClass::Main, 0, 0), "29b1d49d67a98ae2278716cadff9f41d15597abc81d49dcbe85f5936df59ec06");
+        assert_eq!(address_of(&s.keypair(NetClass::Dev, 0, 0)).0.to_string(), "fe30d1281bfc73c8da37880a4f3b2db7b8b68291e40bd98c3da52cebd6cc1029");
         let vs = |n, a, i| hex::encode(*s.vote_seed(n, a, i));
         assert_eq!(vs(NetClass::Dev, 0, 0), "df42de452c3a0d452f6ac414d7cdfd46f08a5cf6fddb66b41c796f5e9a38fd28");
         assert_eq!(vs(NetClass::Dev, 0, 1), "5485aa083e64d1865371b402fd546f1c19ba75715676a01b7a73bfff881a81fb");

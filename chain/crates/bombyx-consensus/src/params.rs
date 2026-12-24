@@ -45,7 +45,7 @@ impl LedgerParams {
         max_slot_ahead_secs: 1,
         max_mined_ahead_secs: 10,
         window_blocks: 60,
-        window_bytes: 15 << 20,
+        window_bytes: 60 << 20,
         final_threshold: 268,
         relaxed_threshold: 241,
         relaxed_depth: 60,

@@ -114,7 +114,7 @@ pub fn params(seats: u64) -> ConsensusParams {
 }
 
 pub fn payee() -> Address {
-    SpendPolicy::MlDsa87(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
+    SpendPolicy::MlDsa65(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
 }
 
 pub struct Member {

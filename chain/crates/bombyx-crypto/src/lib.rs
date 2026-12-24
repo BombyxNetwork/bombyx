@@ -31,8 +31,8 @@ mod tests {
     #[test]
     fn sizes_match_fips204() {
         let k = kp(1);
-        assert_eq!(k.public_key().as_bytes().len(), 2_592);
-        assert_eq!(k.sign(&msg(b"m")).unwrap().as_bytes().len(), 4_627);
+        assert_eq!(k.public_key().as_bytes().len(), 1_952);
+        assert_eq!(k.sign(&msg(b"m")).unwrap().as_bytes().len(), 3_309);
     }
 
     #[test]
@@ -65,10 +65,10 @@ mod tests {
 
     #[test]
     fn hedged_matches_fips204_external_form() {
-        use ml_dsa::{MlDsa87, SigningKey};
+        use ml_dsa::{MlDsa65, SigningKey};
         let seed = [11u8; SEED_LEN];
         let m = msg(b"fips204");
-        let lib = SigningKey::<MlDsa87>::from_seed(&seed.into())
+        let lib = SigningKey::<MlDsa65>::from_seed(&seed.into())
             .expanded_key()
             .sign_deterministic(m.as_bytes(), mldsa::CONTEXT)
             .unwrap();
@@ -81,7 +81,7 @@ mod tests {
         let k = kp(3);
         let m = msg(b"flip");
         let sig = k.sign(&m).unwrap();
-        for pos in [0usize, 63, 64, 1000, 4000, 4626] {
+        for pos in [0usize, 63, 64, 1000, 3000, SIGNATURE_LEN - 1] {
             let mut raw = *sig.as_bytes();
             raw[pos] ^= 0x01;
             let s2 = Signature::from_bytes(&raw).unwrap();
@@ -101,13 +101,13 @@ mod tests {
 
     #[test]
     fn length_checks() {
-        assert!(matches!(PublicKey::from_bytes(&[0u8; 2591]), Err(MlDsaError::PublicKeyLength(2591))));
-        assert!(matches!(Signature::from_bytes(&[0u8; 4628]), Err(MlDsaError::SignatureLength(4628))));
+        assert!(matches!(PublicKey::from_bytes(&[0u8; 1951]), Err(MlDsaError::PublicKeyLength(1951))));
+        assert!(matches!(Signature::from_bytes(&[0u8; 3310]), Err(MlDsaError::SignatureLength(3310))));
     }
 
     #[test]
     fn policy_roundtrip_and_strictness() {
-        let p = SpendPolicy::MlDsa87(kp(5).public_key().clone());
+        let p = SpendPolicy::MlDsa65(kp(5).public_key().clone());
         let bytes = p.to_bytes();
         assert_eq!(bytes.len(), policy::POLICY_V1_LEN);
         assert_eq!(SpendPolicy::from_bytes(&bytes).unwrap(), p);
@@ -118,6 +118,10 @@ mod tests {
         let mut bad = bytes.clone();
         bad[1] = 0x02;
         assert_eq!(SpendPolicy::from_bytes(&bad), Err(PolicyError::UnknownAlgorithm(2)));
+        bad[1] = 0x01;
+        assert_eq!(SpendPolicy::from_bytes(&bad), Err(PolicyError::UnknownAlgorithm(1)));
+        assert_eq!(bytes[1], policy::ALG_ML_DSA_65);
+        assert_eq!(policy::ALG_ML_DSA_65, 3);
         let mut long = bytes.clone();
         long.push(0);
         assert!(matches!(SpendPolicy::from_bytes(&long), Err(PolicyError::Length { .. })));
@@ -126,8 +130,8 @@ mod tests {
 
     #[test]
     fn addresses_distinct_and_bound_to_policy() {
-        let a = SpendPolicy::MlDsa87(kp(6).public_key().clone()).address();
-        let b = SpendPolicy::MlDsa87(kp(7).public_key().clone()).address();
+        let a = SpendPolicy::MlDsa65(kp(6).public_key().clone()).address();
+        let b = SpendPolicy::MlDsa65(kp(7).public_key().clone()).address();
         assert_ne!(a, b);
         assert_ne!(a.0, bombyx_primitives::tagged_hash32(domain::ADDRESS, kp(6).public_key().as_bytes()));
     }
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn policy_authorizes() {
         let k = kp(8);
-        let p = SpendPolicy::MlDsa87(k.public_key().clone());
+        let p = SpendPolicy::MlDsa65(k.public_key().clone());
         let m = msg(b"spend");
         assert_eq!(p.authorizes(&m, &k.sign(&m).unwrap()), Ok(true));
         assert_eq!(p.authorizes(&msg(b"x"), &k.sign(&m).unwrap()), Ok(false));

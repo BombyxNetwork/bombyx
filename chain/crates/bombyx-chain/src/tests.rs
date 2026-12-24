@@ -11,7 +11,7 @@ fn kp(i: u8) -> Keypair {
 }
 
 fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 fn amt(a: u64) -> Amount {
@@ -431,7 +431,8 @@ fn shallow(depth: u64) -> Chain {
     chain_with(p)
 }
 
-fn t_signed(c: &Chain, mined: Vec<MEntry>, txs: Vec<Transaction>, slot: u64, k: &VoteKeypair) -> SignedTBlock {
+fn t_signed(c: &Chain, mined: Vec<MEntry>, mut txs: Vec<Transaction>, slot: u64, k: &VoteKeypair) -> SignedTBlock {
+    c.canonicalize(&mut txs).unwrap();
     let t = c.tblock_template(k.public_key().key_id(), slot, mined, txs, Aux::default()).unwrap();
     let sig = k.sign_deterministic(&t.header.id());
     t.sign(sig)
@@ -640,7 +641,7 @@ fn leader_follows_the_committee() {
 fn rolling_window_limits_bytes() {
     let mut p = params();
     p.ledger.window_blocks = 3;
-    p.ledger.window_bytes = 16_000;
+    p.ledger.window_bytes = 10_000;
     let c = chain_with(p);
     let (a, b, m) = (kp(1), kp(2), kp(3));
     funded(&c, &a, &m);
@@ -1037,7 +1038,7 @@ fn threshold_multisig_receive_and_spend() {
     let outsider = cosign(&chain_id, &unsigned, &spent, 0, &ks[0]).unwrap();
     assert_eq!(c.check_tx(0, &with(vec![(sigs[0].0, outsider.1), sigs[1].clone()]), &entries, h), bad_sig);
     let mut other = with(sigs.clone());
-    other.signed_inputs_mut()[0].witness.policy = SpendPolicy::Threshold(Threshold::new(3, t.keys().to_vec()).unwrap());
+    other.signed_inputs_mut()[0].witness.policy = Some(SpendPolicy::Threshold(Threshold::new(3, t.keys().to_vec()).unwrap()));
     assert_eq!(c.check_tx(0, &other, &entries, h), Err(ChainError::AddressMismatch { tx: 0, input: 0 }));
 
     let good = with(sigs);
@@ -1095,4 +1096,83 @@ fn mined_entries_cross_at_most_one_epoch_boundary() {
     assert!(matches!(c.accept_tblock(&ok, NOW).unwrap(), AcceptOutcome::NewTip { .. }));
     let rest = next_t(&c, mined[3..].to_vec(), vec![]).unwrap();
     assert!(matches!(c.accept_tblock(&rest, NOW).unwrap(), AcceptOutcome::NewTip { .. }));
+}
+
+fn injected(c: &Chain, payee: &Address, txs: Vec<Transaction>) -> Result<AcceptOutcome, ChainError> {
+    let mut b = next_t(c, vec![mine_m(c, payee)], vec![]).unwrap();
+    b.txs = txs;
+    c.accept_tblock(&resign(b), NOW)
+}
+
+fn as_reference(mut tx: Transaction) -> Transaction {
+    for i in tx.signed_inputs_mut() {
+        i.witness = i.witness.to_reference();
+    }
+    tx
+}
+
+fn spend_all(c: &Chain, from: &Keypair, to: &Address, fee: u64) -> Transaction {
+    let coins = c.spendable(&addr(from), mh(c) + 1).unwrap();
+    let total: u64 = coins.iter().map(|(_, e)| e.out.value.atoms()).sum();
+    let spends: Vec<_> = coins.into_iter().map(|(op, e)| (op, e.out, from)).collect();
+    build_signed_transfer(&c.params().chain_id, &spends, vec![TxOut::pay(amt(total - fee), *to)]).unwrap()
+}
+
+#[test]
+fn policy_registers_on_first_spend_and_reverts_on_reorg() {
+    let c = chain();
+    let (a, b, m) = (kp(1), kp(2), kp(3));
+    funded(&c, &a, &m);
+    let policy = SpendPolicy::MlDsa65(a.public_key().clone());
+    assert_eq!(c.policy(&addr(&a)).unwrap(), None);
+
+    let t1 = pay(&c, &a, &addr(&b), 1_000_000, 10_000);
+    assert_eq!(injected(&c, &addr(&m), vec![as_reference(t1.clone())]), Err(ChainError::WitnessForm { tx: 1, input: 0 }));
+    let fork = c.tip().unwrap().0;
+    let blk = extend(&c, &addr(&m), vec![t1.clone()]);
+    assert_eq!(blk.txs, vec![t1]);
+    assert_eq!(c.policy(&addr(&a)).unwrap(), Some((policy.clone(), blk.header.ledger_height)));
+
+    let t2 = pay(&c, &a, &addr(&b), 1_000_000, 10_000);
+    assert_eq!(injected(&c, &addr(&m), vec![t2.clone()]), Err(ChainError::WitnessForm { tx: 1, input: 0 }));
+    let r2 = as_reference(t2.clone());
+    assert_eq!(r2.txid(), t2.txid());
+    assert_eq!(t2.encode().len() - r2.encode().len(), a.public_key().as_bytes().len());
+    let blk2 = extend(&c, &addr(&m), vec![t2]);
+    assert_eq!(blk2.txs, vec![r2]);
+    assert_eq!(c.policy(&addr(&a)).unwrap(), Some((policy, blk.header.ledger_height)));
+
+    let side = side_branch(&c, &fork, 3, &addr(&kp(4)));
+    assert_eq!(c.accept_tblock(&side[0], NOW), Ok(AcceptOutcome::SideChain));
+    assert_eq!(c.accept_tblock(&side[1], NOW), Ok(AcceptOutcome::SideChain));
+    assert_eq!(c.accept_tblock(&side[2], NOW), Ok(AcceptOutcome::NewTip { disconnected: 2 }));
+    assert_eq!(c.policy(&addr(&a)).unwrap(), None);
+    let again = pay(&c, &a, &addr(&b), 1_000_000, 10_000);
+    assert_eq!(extend(&c, &addr(&m), vec![again.clone()]).txs, vec![again]);
+    assert!(c.policy(&addr(&a)).unwrap().is_some());
+}
+
+#[test]
+fn later_inputs_in_the_same_tx_and_block_reference_the_registration() {
+    let c = chain();
+    let (a, b, m) = (kp(1), kp(2), kp(3));
+    extend(&c, &addr(&a), vec![]);
+    funded(&c, &a, &m);
+    let both = spend_all(&c, &a, &addr(&b), 20_000);
+    assert_eq!(both.signed_inputs().len(), 2);
+    assert_eq!(injected(&c, &addr(&m), vec![both.clone()]), Err(ChainError::WitnessForm { tx: 1, input: 1 }));
+    assert_eq!(injected(&c, &addr(&m), vec![as_reference(both.clone())]), Err(ChainError::WitnessForm { tx: 1, input: 0 }));
+    let blk = extend(&c, &addr(&m), vec![both.clone()]);
+    let w: Vec<bool> = blk.txs[0].signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
+    assert_eq!(w, [false, true]);
+    assert_eq!(blk.txs[0].txid(), both.txid());
+
+    let x = pay(&c, &b, &addr(&b), 5_000_000, 10_000);
+    let coin = (OutPoint { txid: x.txid(), index: 0 }, x.outputs()[0].clone(), &b);
+    let y = build_signed_transfer(&c.params().chain_id, &[coin], vec![TxOut::pay(amt(4_990_000), addr(&a))]).unwrap();
+    assert_eq!(injected(&c, &addr(&m), vec![x.clone(), y.clone()]), Err(ChainError::WitnessForm { tx: 2, input: 0 }));
+    let blk = extend(&c, &addr(&m), vec![x.clone(), y]);
+    assert_eq!(blk.txs[0], x);
+    assert!(blk.txs[1].signed_inputs()[0].witness.is_reference());
+    assert_eq!(c.policy(&addr(&b)).unwrap().map(|(_, h)| h), Some(blk.header.ledger_height));
 }

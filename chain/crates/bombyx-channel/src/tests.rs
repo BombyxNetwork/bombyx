@@ -12,7 +12,7 @@ fn key(i: u8) -> Keypair {
 }
 
 fn addr_of(k: &Keypair) -> bombyx_crypto::Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 fn hex(b: &[u8]) -> String {

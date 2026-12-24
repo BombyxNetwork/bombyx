@@ -25,7 +25,7 @@ fn kp(i: u8) -> Keypair {
 }
 
 fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 
 fn genesis() -> u64 {

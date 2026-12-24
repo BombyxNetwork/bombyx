@@ -87,9 +87,9 @@ noise is uniform, so that reduction does not transfer directly
 
 \subsection{Quantum adversaries (G4 and beyond)}\label{sec:sec-quantum}
 
-\paragraph{Authorization.} Forging a spend requires breaking ML-DSA-87
-(category~5), or finding a second policy with the same 256-bit address, which
-costs about $2^{128}$ with Grover search. Collisions between addresses cost less,
+\paragraph{Authorization.} Forging a spend requires breaking ML-DSA-65
+(category~3, comparable to AES-192 key search), or finding a second policy with
+the same 256-bit address, which costs about $2^{128}$ with Grover search. Collisions between addresses cost less,
 about $2^{85}$ under BHT, but help only in the two settings described in
 \cref{sec:pq-hash}. A seed has 256 bits of entropy, about 128
 bits against Grover. Votes and ledger blocks are signed with ML-DSA-44

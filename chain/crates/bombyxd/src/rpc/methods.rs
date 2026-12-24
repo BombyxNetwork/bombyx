@@ -158,6 +158,7 @@ pub const METHODS: &[(&str, &[&str], Handler)] = &[
     ("gettx", &["txid"], gettx),
     ("txstatus", &["txid", "hex"], txstatus),
     ("getutxos", &["address"], getutxos),
+    ("getpolicy", &["address"], getpolicy),
     ("getaddresstxs", &["address", "before", "limit"], getaddresstxs),
     ("addressesused", &["addresses"], addressesused),
     ("sendrawtx", &["hex"], sendrawtx),
@@ -418,6 +419,12 @@ fn getutxos(svc: &Service, p: &Params<'_>) -> RpcResult {
             })
         })
         .collect())
+}
+
+fn getpolicy(svc: &Service, p: &Params<'_>) -> RpcResult {
+    let addr = p.address(svc, 0)?;
+    let r = svc.node.policy(addr).map_err(node_err)?;
+    Ok(opt_json(r, |(policy, height)| json!({ "policy": hex::encode(policy.to_bytes()), "height": height })))
 }
 
 pub const ADDR_TXS_MAX: u64 = 100;

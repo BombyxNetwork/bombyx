@@ -39,7 +39,7 @@ fn wait(what: &str, secs: u64, f: impl Fn() -> bool) {
 }
 
 fn payee() -> Address {
-    SpendPolicy::MlDsa87(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
+    SpendPolicy::MlDsa65(Keypair::from_seed(&[7; 32]).public_key().clone()).address()
 }
 
 #[test]

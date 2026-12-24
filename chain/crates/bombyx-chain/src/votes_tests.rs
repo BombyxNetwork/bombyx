@@ -13,7 +13,7 @@ struct Net {
 }
 
 fn payee(i: usize) -> Address {
-    SpendPolicy::MlDsa87(Keypair::from_seed(&[u8::try_from(i).unwrap() + 1; 32]).public_key().clone()).address()
+    SpendPolicy::MlDsa65(Keypair::from_seed(&[u8::try_from(i).unwrap() + 1; 32]).public_key().clone()).address()
 }
 
 impl Net {

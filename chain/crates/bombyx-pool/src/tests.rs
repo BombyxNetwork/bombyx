@@ -394,7 +394,7 @@ fn funded(t: &Net) -> Vec<(Address, Amount)> {
 
 fn record_only(t: &Net, key: &Keypair, pays: &[(Address, Amount)]) -> (u64, Transaction) {
     let coins: Vec<_> = t.node.spendable(t.owner).unwrap().into_iter().map(|(op, e)| (op, e.out, key)).collect();
-    let (tx, fee) = build_payment_many(&t.pool.chain, &coins, pays, None, t.owner).unwrap();
+    let (tx, fee) = build_payment_many(&t.pool.chain, &coins, &std::collections::HashSet::new(), pays, None, t.owner).unwrap();
     let mut p = Payout {
         id: 0,
         status: PayoutStatus::Prepared,
@@ -483,7 +483,7 @@ fn conflicting_spend_drops_then_insolvent_then_repays() {
     let (id, _) = record_only(&t, &key, &credits);
     let coins: Vec<_> = t.node.spendable(t.owner).unwrap().into_iter().map(|(op, e)| (op, e.out, &key)).collect();
     let drain = Amount::from_atoms(hot - total / 2).unwrap();
-    let (spend, _) = build_payment(&t.pool.chain, &coins, miner(8), drain, None, t.owner).unwrap();
+    let (spend, _) = build_payment(&t.pool.chain, &coins, &std::collections::HashSet::new(), miner(8), drain, None, t.owner).unwrap();
     t.node.submit_tx(spend).unwrap();
     external_block(&t.node, miner(9));
     let since = t.node.info().unwrap().height;
@@ -504,7 +504,7 @@ fn conflicting_spend_drops_then_insolvent_then_repays() {
     assert_eq!(t.pool.store.payouts().unwrap().len(), 1);
     let m9 = Keypair::from_seed(&[9; 32]);
     let c9: Vec<_> = t.node.spendable(miner(9)).unwrap().into_iter().map(|(op, e)| (op, e.out, &m9)).collect();
-    let (topup, _) = build_payment(&t.pool.chain, &c9, t.owner, Amount::from_atoms(total).unwrap(), None, miner(9)).unwrap();
+    let (topup, _) = build_payment(&t.pool.chain, &c9, &std::collections::HashSet::new(), t.owner, Amount::from_atoms(total).unwrap(), None, miner(9)).unwrap();
     t.node.submit_tx(topup).unwrap();
     external_block(&t.node, miner(9));
     let r = step(&t.pool, &key, &cfg, 9).unwrap();
@@ -857,15 +857,16 @@ fn oversized_payout_is_paid_in_batches_under_the_size_limit() {
     let key = pool_key();
     let owner = address_of(&key);
     let chain = bombyx_tx::ChainId::from_network("bombyx-devnet");
-    let due = vec![(miner(1), bomx(3_000)), (miner(2), bomx(5))];
-    let crate::payout::Batch { tx, fee, pays } = crate::payout::build_batch(&chain, &key, owner, coins(400, bomx(10), owner), &due, bomx(1)).unwrap().unwrap();
+    let due = vec![(miner(1), bomx(5_000)), (miner(2), bomx(5))];
+    let crate::payout::Batch { tx, fee, pays } = crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, coins(1_000, bomx(10), owner), &due, bomx(1)).unwrap().unwrap();
     let size = tx.encode().len();
     assert!(size <= bombyx_tx::tx::MAX_TX_BYTES, "{size}");
     let Transaction::Transfer { inputs, outputs } = &tx else { panic!() };
-    assert!(inputs.len() < 400);
+    assert!(inputs.len() < 1_000);
+    assert!(inputs[1..].iter().all(|i| i.witness.is_reference()));
     assert_eq!(pays.len(), 1);
     let (a, x) = pays[0];
-    assert!(a == miner(1) && x < bomx(3_000) && x > bomx(1_000), "{x}");
+    assert!(a == miner(1) && x < bomx(5_000) && x > bomx(2_000), "{x}");
     assert_eq!(outputs[0], bombyx_tx::TxOut::pay(x, a));
     let spent = bomx(10).atoms() * inputs.len() as u64;
     let change = outputs.get(1).map_or(0, |o| o.value.atoms());
@@ -879,10 +880,10 @@ fn small_payout_pays_everyone_in_full() {
     let owner = address_of(&key);
     let chain = bombyx_tx::ChainId::from_network("bombyx-devnet");
     let due = vec![(miner(1), bomx(50)), (miner(2), bomx(30))];
-    let crate::payout::Batch { tx, pays, .. } = crate::payout::build_batch(&chain, &key, owner, coins(3, bomx(100), owner), &due, bomx(1)).unwrap().unwrap();
+    let crate::payout::Batch { tx, pays, .. } = crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, coins(3, bomx(100), owner), &due, bomx(1)).unwrap().unwrap();
     assert_eq!(pays, due);
     let Transaction::Transfer { inputs, .. } = &tx else { panic!() };
     assert_eq!(inputs.len(), 1);
-    assert_eq!(crate::payout::build_batch(&chain, &key, owner, coins(1, bomx(1), owner), &due, bomx(1)).unwrap(), None);
-    assert_eq!(crate::payout::build_batch(&chain, &key, owner, Vec::new(), &due, bomx(1)).unwrap(), None);
+    assert_eq!(crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, coins(1, bomx(1), owner), &due, bomx(1)).unwrap(), None);
+    assert_eq!(crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, Vec::new(), &due, bomx(1)).unwrap(), None);
 }

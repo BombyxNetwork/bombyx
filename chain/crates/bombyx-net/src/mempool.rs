@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use bombyx_chain::{Chain, ChainError, SigMemo};
+use bombyx_chain::{Chain, ChainError, SigMemo, UtxoEntry};
+use bombyx_crypto::{Address, SpendPolicy};
 use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::{OutPoint, Transaction, TxError};
 
@@ -19,6 +20,8 @@ pub enum MempoolError {
     Conflict(OutPoint),
     #[error("input {0:?} not found in confirmed UTXO set")]
     Missing(OutPoint),
+    #[error("input {0:?} references a policy that is not registered")]
+    UnknownPolicy(OutPoint),
     #[error("rejected by chain rules: {0}")]
     Chain(#[from] ChainError),
     #[error("fee {fee} below minimum {min} for {size} bytes")]
@@ -39,6 +42,7 @@ struct Entry {
     fee: Amount,
     seq: u64,
     sigs: SigMemo,
+    wtxids: Vec<Hash48>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +52,18 @@ pub struct Checked {
     pub size: usize,
     evict: Vec<Hash48>,
     sigs: SigMemo,
+    inline: Transaction,
+    refs: Vec<bool>,
+}
+
+fn with_refs(tx: &Transaction, refs: &[bool]) -> Transaction {
+    let mut t = tx.clone();
+    for (inp, r) in t.signed_inputs_mut().iter_mut().zip(refs) {
+        if *r {
+            inp.witness = inp.witness.to_reference();
+        }
+    }
+    t
 }
 
 fn rate_lt(a: (Amount, usize), b: (Amount, usize)) -> bool {
@@ -56,7 +72,7 @@ fn rate_lt(a: (Amount, usize), b: (Amount, usize)) -> bool {
 
 pub struct Mempool {
     txs: HashMap<Hash48, Entry>,
-    wtx: HashMap<Hash48, Hash48>,
+    wtx: HashMap<Hash48, (Hash48, Vec<bool>)>,
     spends: HashMap<OutPoint, Hash48>,
     bytes: usize,
     max_bytes: usize,
@@ -98,16 +114,18 @@ impl Mempool {
         self.txs.get(txid).map(|e| &e.tx)
     }
 
-    pub fn get_wtx(&self, wtxid: &Hash48) -> Option<&Transaction> {
-        self.wtx.get(wtxid).and_then(|id| self.get(id))
+    pub fn get_wtx(&self, wtxid: &Hash48) -> Option<Transaction> {
+        let (txid, refs) = self.wtx.get(wtxid)?;
+        self.get(txid).map(|t| with_refs(t, refs))
     }
 
     pub fn accept(&mut self, chain: &Chain, tx: Transaction) -> Result<Hash48, MempoolError> {
-        self.accept_memo(chain, tx, None)
+        self.accept_memo(chain, tx, None, &HashMap::new())
     }
 
-    fn accept_memo(&mut self, chain: &Chain, tx: Transaction, memo: Option<&SigMemo>) -> Result<Hash48, MempoolError> {
-        let c = self.check_memo(chain, &tx, memo)?;
+    fn accept_memo(&mut self, chain: &Chain, tx: Transaction, memo: Option<&SigMemo>, extra: &HashMap<Address, SpendPolicy>) -> Result<Hash48, MempoolError> {
+        let c = self.check_memo(chain, &tx, memo, extra)?;
+        let tx = c.inline;
         for id in &c.evict {
             self.remove(id);
         }
@@ -116,16 +134,24 @@ impl Mempool {
         }
         self.bytes += c.size;
         self.seq += 1;
-        self.wtx.insert(tx.wtxid(), c.txid);
-        self.txs.insert(c.txid, Entry { tx, size: c.size, fee: c.fee, seq: self.seq, sigs: c.sigs });
+        let n = tx.signed_inputs().len();
+        let mut wtxids = Vec::with_capacity(3);
+        for refs in [vec![false; n], c.refs, vec![true; n]] {
+            let w = with_refs(&tx, &refs).wtxid();
+            if !wtxids.contains(&w) {
+                wtxids.push(w);
+                self.wtx.insert(w, (c.txid, refs));
+            }
+        }
+        self.txs.insert(c.txid, Entry { tx, size: c.size, fee: c.fee, seq: self.seq, sigs: c.sigs, wtxids });
         Ok(c.txid)
     }
 
     pub fn check(&self, chain: &Chain, tx: &Transaction) -> Result<Checked, MempoolError> {
-        self.check_memo(chain, tx, None)
+        self.check_memo(chain, tx, None, &HashMap::new())
     }
 
-    fn check_memo(&self, chain: &Chain, tx: &Transaction, memo: Option<&SigMemo>) -> Result<Checked, MempoolError> {
+    fn check_memo(&self, chain: &Chain, tx: &Transaction, memo: Option<&SigMemo>, extra: &HashMap<Address, SpendPolicy>) -> Result<Checked, MempoolError> {
         if tx.is_coinbase() {
             return Err(MempoolError::Coinbase);
         }
@@ -134,7 +160,6 @@ impl Mempool {
             return Err(MempoolError::Known);
         }
         tx.check_sanity()?;
-        let size = tx.encode().len();
         let ops = tx.spent_outpoints();
         if let Some(op) = ops.iter().find(|op| self.spends.contains_key(op)) {
             return Err(MempoolError::Conflict(*op));
@@ -144,7 +169,11 @@ impl Mempool {
         for op in &ops {
             spent.push(chain.utxo(op)?.ok_or(MempoolError::Missing(*op))?);
         }
-        let (fee, sigs) = chain.check_tx_memo(0, tx, &spent, height, memo)?;
+        let inline = expand(chain, tx, &spent, extra)?;
+        let mut canonical = inline.clone();
+        chain.canonicalize(std::slice::from_mut(&mut canonical))?;
+        let size = canonical.encode().len();
+        let (fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
         if let Some(byte_fee) = bombyx_chain::byte_fee(tx, fee)
             && byte_fee < min
@@ -152,7 +181,8 @@ impl Mempool {
             return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
         }
         let evict = self.plan_eviction(fee, size)?;
-        Ok(Checked { txid, fee, size, evict, sigs })
+        let refs = canonical.signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
+        Ok(Checked { txid, fee, size, evict, sigs, inline, refs })
     }
 
     fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {
@@ -187,7 +217,9 @@ impl Mempool {
 
     fn remove(&mut self, txid: &Hash48) -> Option<Transaction> {
         let e = self.txs.remove(txid)?;
-        self.wtx.remove(&e.tx.wtxid());
+        for w in &e.wtxids {
+            self.wtx.remove(w);
+        }
         for op in e.tx.spent_outpoints() {
             self.spends.remove(&op);
         }
@@ -201,10 +233,12 @@ impl Mempool {
         self.wtx.clear();
         self.spends.clear();
         self.bytes = 0;
-        let readded: Vec<Hash48> = reconnect.into_iter().filter_map(|tx| self.accept(chain, tx).ok()).collect();
+        let extra: HashMap<Address, SpendPolicy> =
+            reconnect.iter().flat_map(Transaction::signed_inputs).filter_map(|i| i.witness.policy.clone()).map(|p| (p.address(), p)).collect();
+        let readded: Vec<Hash48> = reconnect.into_iter().filter_map(|tx| self.accept_memo(chain, tx, None, &extra).ok()).collect();
         let mut dropped = 0;
         for e in old {
-            match self.accept_memo(chain, e.tx, Some(&e.sigs)) {
+            match self.accept_memo(chain, e.tx, Some(&e.sigs), &HashMap::new()) {
                 Ok(_) | Err(MempoolError::Known) => {}
                 Err(_) => dropped += 1,
             }
@@ -242,6 +276,23 @@ impl Mempool {
     }
 }
 
+fn expand(chain: &Chain, tx: &Transaction, spent: &[UtxoEntry], extra: &HashMap<Address, SpendPolicy>) -> Result<Transaction, MempoolError> {
+    let owners: HashMap<OutPoint, Address> =
+        tx.spent_outpoints().into_iter().zip(spent).filter_map(|(op, e)| e.out.lock.signer().map(|a| (op, a))).collect();
+    let inline: HashMap<Address, SpendPolicy> =
+        tx.signed_inputs().iter().filter_map(|i| i.witness.policy.clone()).map(|p| (p.address(), p)).collect();
+    let mut out = tx.clone();
+    for inp in out.signed_inputs_mut().iter_mut().filter(|i| i.witness.is_reference()) {
+        let Some(owner) = owners.get(&inp.prev) else { continue };
+        let policy = match inline.get(owner).or_else(|| extra.get(owner)) {
+            Some(p) => p.clone(),
+            None => chain.policy(owner)?.ok_or(MempoolError::UnknownPolicy(inp.prev))?.0,
+        };
+        inp.witness.policy = Some(policy);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,7 +309,7 @@ mod tests {
         Keypair::from_seed(&[i; 32])
     }
     fn addr(k: &Keypair) -> Address {
-        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+        SpendPolicy::MlDsa65(k.public_key().clone()).address()
     }
     fn amt(a: u64) -> Amount {
         Amount::from_atoms(a).unwrap()
@@ -292,6 +343,35 @@ mod tests {
             vec![TxOut::pay(amt(ATOMS_PER_BOMX), *to), TxOut::pay(amt(change), addr(from))],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn first_spend_with_two_inputs_references_its_own_inline_policy() {
+        let c = testkit::chain();
+        let (a, b) = (kp(1), kp(2));
+        for _ in 0..2 {
+            testkit::extend(&c, &addr(&a), vec![]);
+        }
+        for _ in 0..c.params().coinbase_maturity {
+            mine(&c, vec![]);
+        }
+        let coins: Vec<(OutPoint, TxOut)> =
+            c.spendable(&addr(&a), height(&c)).unwrap().into_iter().take(2).map(|(op, e)| (op, e.out)).collect();
+        let total: u64 = coins.iter().map(|(_, o)| o.value.atoms()).sum();
+        let spends: Vec<(OutPoint, TxOut, &Keypair)> = coins.iter().map(|(op, o)| (*op, o.clone(), &a)).collect();
+        let mut tx = build_signed_transfer(
+            &c.params().chain_id,
+            &spends,
+            vec![TxOut::pay(amt(ATOMS_PER_BOMX), addr(&b)), TxOut::pay(amt(total - ATOMS_PER_BOMX - 20_000), addr(&a))],
+        )
+        .unwrap();
+        bombyx_tx::canonicalize(std::slice::from_mut(&mut tx), |_| Ok::<_, ()>(false)).unwrap();
+        assert_eq!(tx.signed_inputs().iter().map(|i| i.witness.is_reference()).collect::<Vec<_>>(), [false, true]);
+        let mut mp = Mempool::default();
+        mp.accept(&c, tx.clone()).unwrap();
+        assert_eq!(mp.bytes(), tx.encode().len());
+        let blk = mine(&c, { let mut t = mp.select(1 << 20, u64::MAX); c.canonicalize(&mut t).unwrap(); t });
+        assert_eq!(blk.txs, vec![tx]);
     }
 
     #[test]
@@ -386,6 +466,74 @@ mod tests {
         mine(&c, txs);
         assert_eq!(mp.resync(&c, vec![]).0, 2);
         assert!(mp.is_empty() && mp.bytes() == 0);
+    }
+
+    fn as_reference(mut tx: Transaction) -> Transaction {
+        for i in tx.signed_inputs_mut() {
+            i.witness = i.witness.to_reference();
+        }
+        tx
+    }
+
+    #[test]
+    fn reference_witnesses_expand_and_size_by_canonical_form() {
+        let c = funded(2);
+        let mut mp = Mempool::default();
+        let (a, b) = (kp(1), kp(2));
+        let first = pay(&c, &a, &addr(&b), 20_000);
+        let unknown = as_reference(first.clone());
+        assert_eq!(mp.accept(&c, unknown), Err(MempoolError::UnknownPolicy(first.signed_inputs()[0].prev)));
+        mp.accept(&c, first.clone()).unwrap();
+        assert_eq!(mp.bytes(), first.encode().len());
+        assert_eq!(mp.get_wtx(&first.wtxid()), Some(first.clone()));
+        let registered_earlier_in_block = as_reference(first.clone());
+        assert_eq!(mp.get_wtx(&registered_earlier_in_block.wtxid()), Some(registered_earlier_in_block));
+        mine(&c, mp.select(1 << 20, u64::MAX));
+        mp.resync(&c, vec![]);
+
+        let pk = a.public_key().as_bytes().len();
+        let fee = as_reference(pay(&c, &a, &addr(&b), 20_000)).encode().len() as u64;
+        let cheap = pay(&c, &a, &addr(&b), fee);
+        let id = mp.accept(&c, as_reference(cheap.clone())).unwrap();
+        assert_eq!(mp.get(&id), Some(&cheap));
+        assert_eq!(mp.bytes(), cheap.encode().len() - pk);
+        assert_eq!(mp.get_wtx(&cheap.wtxid()), Some(cheap.clone()));
+        let reference = as_reference(cheap.clone());
+        assert_eq!(mp.get_wtx(&reference.wtxid()), Some(reference));
+        assert_eq!(mp.accept(&c, cheap.clone()), Err(MempoolError::Known));
+
+        let blk = mine(&c, { let mut t = mp.select(1 << 20, u64::MAX); c.canonicalize(&mut t).unwrap(); t });
+        assert_eq!(blk.txs, vec![as_reference(cheap.clone())]);
+        let rebuilt = bombyx_consensus::CompactTBlock::of(&blk)
+            .rebuild(
+                |m| blk.mined.iter().find(|e| e.id() == *m).cloned(),
+                |w| mp.get_wtx(w),
+                |v| (0..).map_while(|i| bombyx_consensus::block_vote(&blk, i)).find(|x| x.id() == *v),
+            )
+            .unwrap();
+        assert!(matches!(rebuilt, bombyx_consensus::Rebuilt::Block(b) if b == blk));
+        mp.resync(&c, vec![]);
+        assert!(mp.is_empty() && mp.get_wtx(&cheap.wtxid()).is_none());
+    }
+
+    #[test]
+    fn reorg_refill_expands_references_from_the_disconnected_blocks() {
+        let c = funded(2);
+        let mut mp = Mempool::default();
+        let (a, b) = (kp(1), kp(2));
+        let fork = c.tip().unwrap().0;
+        let x = pay(&c, &a, &addr(&a), 20_000);
+        let coin = (OutPoint { txid: x.txid(), index: 0 }, x.outputs()[0].clone(), &a);
+        let y = build_signed_transfer(&c.params().chain_id, &[coin], vec![TxOut::pay(amt(ATOMS_PER_BOMX - 20_000), addr(&b))]).unwrap();
+        let blk = mine(&c, vec![x.clone(), y.clone()]);
+        assert!(blk.txs[1].signed_inputs()[0].witness.is_reference());
+        let side = testkit::side_branch(&c, &fork, 2, &addr(&kp(8)));
+        c.accept_tblock(&side[0], testkit::NOW).unwrap();
+        c.accept_tblock(&side[1], testkit::NOW).unwrap();
+        assert_eq!(c.policy(&addr(&a)).unwrap(), None);
+        let (dropped, readded) = mp.resync(&c, blk.txs.clone());
+        assert_eq!((dropped, readded), (0, vec![x.txid()]));
+        assert_eq!(mp.get(&x.txid()), Some(&x));
     }
 
     #[test]

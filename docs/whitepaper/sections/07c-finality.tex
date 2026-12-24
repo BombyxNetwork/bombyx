@@ -96,7 +96,7 @@ included. As long as anyone mines, the ledger advances.
 leader's seat and paid with that seat's reward (\cref{sec:fin-settle}). Ledger
 blocks propagate in compact form, as lists of transaction identifiers that
 peers fill from their mempools. Transactions and participation votes in one
-block are limited to 1~MiB, any 60 consecutive blocks to 15~MiB and $10^9$
+block are limited to 1~MiB, any 60 consecutive blocks to 60~MiB and $10^9$
 units of contract gas, and a whole encoded block to 4~MiB.
 
 \subsection{Votes and finality}\label{sec:fin-votes}
@@ -200,7 +200,7 @@ Votes and leader signatures use ML-DSA-44~\cite{S1} (category~2, 1{,}312-byte
 public key, 2{,}420-byte signature) under the context string
 \texttt{bombyx/v1/ml-dsa-44}. The vote message and the ledger-block identifier
 use different hash tags, so neither signature can be passed off as the other.
-Spending still requires ML-DSA-87. A vote key is derived from the wallet seed
+Spending still requires ML-DSA-65. A vote key is derived from the wallet seed
 with its own algorithm number in the derivation path (\cref{sec:pq-hd}), so
 it is unrelated to spending keys and can be recovered from the mnemonic. The
 node's encrypted vote keystore holds only the 32-byte vote seed: a compromised

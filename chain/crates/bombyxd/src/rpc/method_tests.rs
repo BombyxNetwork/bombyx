@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bombyx_chain::Chain;
 use bombyx_consensus::{DevHashWork, Header};
-use bombyx_crypto::{Address, Keypair, NetClass};
+use bombyx_crypto::{Address, Keypair, NetClass, SpendPolicy};
 use bombyx_primitives::{ATOMS_PER_BOMX, Amount, Hash48};
 use bombyx_tx::{Transaction, TxOut, build_signed_transfer};
 use bombyx_wallet::address_of;
@@ -64,7 +64,7 @@ fn method_table_matches_spec() {
     let (ws, spec): (Vec<_>, Vec<_>) = spec.into_iter().partition(|(m, _)| super::WS_ONLY.contains(&m.as_str()));
     let ws_names = [("subscribe", "topic"), ("unsubscribe", "subscription")];
     assert_eq!(ws, ws_names.map(|(m, p)| (m.to_string(), vec![p.to_string()])).to_vec());
-    assert_eq!(spec.len(), 29, "{spec:?}");
+    assert_eq!(spec.len(), 30, "{spec:?}");
     let ours: Vec<(String, Vec<String>)> =
         METHODS.iter().map(|(m, p, _)| (m.to_string(), p.iter().map(|x| x.to_string()).collect())).collect();
     assert_eq!(ours, spec);
@@ -94,6 +94,7 @@ fn param_shape_errors() {
         ("sendrawtx", json!(["00"])),
         ("testtx", json!(["xyz"])),
         ("getutxos", json!(["bmx1notanaddress"])),
+        ("getpolicy", json!(["bmx1notanaddress"])),
         ("getaddresstxs", json!(["0".repeat(64), "12"])),
         ("getaddresstxs", json!(["0".repeat(64), "x:1"])),
         ("getaddresstxs", json!(["0".repeat(64), null, 0])),
@@ -306,6 +307,9 @@ fn methods_end_to_end() {
         assert!(st["final"].is_boolean());
         assert_eq!(st, json!({"status": "confirmed", "height": lb["height"], "final": st["final"], "block": blk}));
     }
+    let pol = ok(&s, "getpolicy", json!([me_hex]));
+    assert_eq!(pol, json!({"policy": hex::encode(SpendPolicy::MlDsa65(k.public_key().clone()).to_bytes()), "height": lb["height"]}));
+    assert_eq!(ok(&s, "getpolicy", json!([other.0.to_string()])), Value::Null);
     let theirs = ok(&s, "getutxos", json!([other.0.to_string()]));
     let want = json!([{"txid": txid, "index": 0, "amount": SEND.to_string(), "mining_height": lb["mining_height"], "coinbase": false}]);
     assert_eq!(theirs, want);
@@ -320,21 +324,22 @@ fn methods_end_to_end() {
     assert_eq!(keys(&ef), set(&["atoms_per_byte", "blocks"]));
     assert_eq!(ef["atoms_per_byte"], 1);
     assert!((1..=FEE_WINDOW).contains(&ef["blocks"].as_u64().unwrap()), "{ef}");
-    let mut rates = vec![fund_fee / funding.encode().len() as u64, 50_000 / tx.encode().len() as u64];
+    let on_chain = |id: Hash48| s.node.tx(id).unwrap().unwrap().tx.encode().len() as u64;
+    let mut rates = vec![fund_fee / on_chain(funding.txid()), 50_000 / on_chain(tx.txid())];
     let mut batch = Vec::new();
     for i in 0..FEE_MIN_SAMPLES {
         let size = pay(&s, &k, i, other, 0).encode().len() as u64;
         let fee = size * (10 + 7 * i as u64) + 3;
         let t = pay(&s, &k, i, other, fee);
         assert_eq!(t.encode().len() as u64, size);
-        rates.push(fee / size);
-        batch.push(t);
+        batch.push((t, fee));
     }
-    for t in &batch {
+    for (t, _) in &batch {
         ok(&s, "sendrawtx", json!([hex::encode(t.encode())]));
     }
-    for t in &batch {
+    for (t, fee) in &batch {
         included(&s, t.txid());
+        rates.push(fee / on_chain(t.txid()));
     }
     rates.sort_unstable();
     let n_rates = rates.len();
@@ -355,7 +360,7 @@ fn methods_end_to_end() {
         }
     }
     assert_eq!(all.len(), 2 + FEE_MIN_SAMPLES);
-    let mut expect: BTreeSet<String> = batch.iter().map(|t| t.txid().to_string()).collect();
+    let mut expect: BTreeSet<String> = batch.iter().map(|(t, _)| t.txid().to_string()).collect();
     expect.extend([txid.clone(), funding.txid().to_string()]);
     assert_eq!(all.iter().map(|t| t["txid"].as_str().unwrap().to_string()).collect::<BTreeSet<_>>(), expect);
     assert!(all.windows(2).all(|w| (w[0]["height"].as_u64(), w[0]["index"].as_u64()) > (w[1]["height"].as_u64(), w[1]["index"].as_u64())));

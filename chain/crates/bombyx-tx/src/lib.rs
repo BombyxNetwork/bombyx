@@ -14,11 +14,11 @@ pub use order::{Authorization, BatchAuth, OrderAction, Party, Receipt};
 pub use sighash::{SighashError, sighash};
 pub use tx::{ChainId, OutPoint, Transaction, TxError, TxIn, TxOut, Witness};
 
-use bombyx_crypto::{Keypair, MlDsaError, Signature, SpendPolicy, Threshold};
+use bombyx_crypto::{Address, Keypair, MlDsaError, Signature, SpendPolicy, Threshold};
 use bombyx_primitives::Hash48;
 
 pub fn placeholder_witness(kp: &Keypair) -> Result<Witness, MlDsaError> {
-    Ok(Witness::single(SpendPolicy::MlDsa87(kp.public_key().clone()), zero_signature()?))
+    Ok(Witness::single(SpendPolicy::MlDsa65(kp.public_key().clone()), zero_signature()?))
 }
 
 fn zero_signature() -> Result<Signature, MlDsaError> {
@@ -27,11 +27,11 @@ fn zero_signature() -> Result<Signature, MlDsaError> {
 
 pub fn placeholder_threshold_witness(t: &Threshold) -> Result<Witness, MlDsaError> {
     let sigs = (0..t.m()).map(|i| Ok((i, zero_signature()?))).collect::<Result<_, MlDsaError>>()?;
-    Ok(Witness { policy: SpendPolicy::Threshold(t.clone()), sigs })
+    Ok(Witness::inline(SpendPolicy::Threshold(t.clone()), sigs))
 }
 
 pub fn authorize(kp: &Keypair, msg: &Hash48) -> Result<Authorization, MlDsaError> {
-    Ok(Authorization { policy: SpendPolicy::MlDsa87(kp.public_key().clone()), signature: kp.sign(msg)? })
+    Ok(Authorization { policy: SpendPolicy::MlDsa65(kp.public_key().clone()), signature: kp.sign(msg)? })
 }
 
 pub fn sign_inputs(
@@ -59,7 +59,7 @@ pub fn sign_input(
     let m = sighash(chain, tx, spent, index).map_err(|_| MlDsaError::SigningFailed)?;
     let signature = kp.sign(&m)?;
     let inp = tx.signed_inputs_mut().get_mut(index).ok_or(MlDsaError::SigningFailed)?;
-    inp.witness = Witness::single(SpendPolicy::MlDsa87(kp.public_key().clone()), signature);
+    inp.witness = Witness::single(SpendPolicy::MlDsa65(kp.public_key().clone()), signature);
     Ok(())
 }
 
@@ -71,11 +71,25 @@ pub fn cosign(
     kp: &Keypair,
 ) -> Result<(u8, Signature), MlDsaError> {
     let inp = tx.signed_inputs().get(index).ok_or(MlDsaError::SigningFailed)?;
-    let SpendPolicy::Threshold(t) = &inp.witness.policy else { return Err(MlDsaError::SigningFailed) };
+    let Some(SpendPolicy::Threshold(t)) = &inp.witness.policy else { return Err(MlDsaError::SigningFailed) };
     let pos = t.keys().iter().position(|k| k == kp.public_key()).ok_or(MlDsaError::SigningFailed)?;
     let pos = u8::try_from(pos).map_err(|_| MlDsaError::SigningFailed)?;
     let m = sighash(chain, tx, spent, index).map_err(|_| MlDsaError::SigningFailed)?;
     Ok((pos, kp.sign(&m)?))
+}
+
+pub fn canonicalize<E>(txs: &mut [Transaction], mut registered: impl FnMut(&Address) -> Result<bool, E>) -> Result<(), E> {
+    let mut fresh = std::collections::HashSet::new();
+    for inp in txs.iter_mut().flat_map(Transaction::signed_inputs_mut) {
+        let Some(p) = &inp.witness.policy else { continue };
+        let a = p.address();
+        if fresh.contains(&a) || registered(&a)? {
+            inp.witness = inp.witness.to_reference();
+        } else {
+            fresh.insert(a);
+        }
+    }
+    Ok(())
 }
 
 pub fn build_signed_transfer(
@@ -100,18 +114,38 @@ mod tests {
     use bombyx_crypto::Address;
     use bombyx_primitives::{Amount, Hash32};
     use crate::codec::{DecodeError, Writer};
+    use bombyx_crypto::SIGNATURE_LEN;
 
     fn kp(i: u8) -> Keypair {
         Keypair::from_seed(&[i; 32])
     }
     fn addr(k: &Keypair) -> Address {
-        SpendPolicy::MlDsa87(k.public_key().clone()).address()
+        SpendPolicy::MlDsa65(k.public_key().clone()).address()
     }
     fn amt(a: u64) -> Amount {
         Amount::from_atoms(a).unwrap()
     }
     fn op(b: u8, i: u16) -> OutPoint {
         OutPoint { txid: Hash48([b; 48]), index: i }
+    }
+
+    #[test]
+    fn canonicalize_references_registered_and_repeated_signers() {
+        let chain = ChainId::from_network("devnet");
+        let (a, b) = (kp(1), kp(2));
+        let spends = [(op(1, 0), TxOut::pay(amt(10), addr(&a)), &a), (op(2, 0), TxOut::pay(amt(10), addr(&a)), &a), (op(3, 0), TxOut::pay(amt(10), addr(&b)), &b)];
+        let x = build_signed_transfer(&chain, &spends[..2], vec![TxOut::pay(amt(1), addr(&b))]).unwrap();
+        let y = build_signed_transfer(&chain, &spends[2..], vec![TxOut::pay(amt(1), addr(&a))]).unwrap();
+        let forms = |txs: &[Transaction]| -> Vec<bool> { txs.iter().flat_map(Transaction::signed_inputs).map(|i| i.witness.is_reference()).collect() };
+        let mut txs = [x.clone(), y.clone()];
+        canonicalize(&mut txs, |_| Ok::<_, ()>(false)).unwrap();
+        assert_eq!(forms(&txs), [false, true, false]);
+        let mut txs = [x.clone(), y];
+        canonicalize(&mut txs, |c| Ok::<_, ()>(*c == addr(&b))).unwrap();
+        assert_eq!(forms(&txs), [false, true, true]);
+        assert_eq!(txs[0].txid(), x.txid());
+        let mut fresh = [x];
+        assert_eq!(canonicalize(&mut fresh, |_| Err("down")), Err("down"));
     }
 
     fn sample() -> (ChainId, Transaction, Vec<TxOut>, Keypair) {
@@ -128,11 +162,38 @@ mod tests {
     }
 
     #[test]
+    fn reference_witness() {
+        let (_, tx, _, _) = sample();
+        let mut r = tx.clone();
+        r.signed_inputs_mut()[0].witness = tx.signed_inputs()[0].witness.to_reference();
+        let enc = r.encode();
+        assert_eq!(enc.len(), 5_368 - bombyx_crypto::PUBLIC_KEY_LEN);
+        assert_eq!(Transaction::decode(&enc).unwrap(), r);
+        assert_eq!(r.txid(), tx.txid());
+        assert_ne!(r.wtxid(), tx.wtxid());
+        r.check_sanity().unwrap();
+
+        let at = enc.len() - SIGNATURE_LEN - 4 - 2;
+        assert_eq!(enc[at - 4..at + 2], [0, 0, 0, 0, 1, 0]);
+        for c in [0u8, 8] {
+            let mut bad = enc.clone();
+            bad[at] = c;
+            assert!(matches!(Transaction::decode(&bad), Err(TxError::Witness(_))), "c={c}");
+        }
+
+        for n in [0, 8] {
+            let mut w = r.clone();
+            w.signed_inputs_mut()[0].witness.sigs = vec![(0, zero_signature().unwrap()); n];
+            assert!(matches!(w.check_sanity(), Err(TxError::Witness(_))), "n={n}");
+        }
+    }
+
+    #[test]
     fn roundtrip_and_ids() {
         let (_, tx, _, _) = sample();
         let enc = tx.encode();
         assert_eq!(Transaction::decode(&enc).unwrap(), tx);
-        assert_eq!(enc.len(), 7_326);
+        assert_eq!(enc.len(), 5_368);
         assert_ne!(tx.txid(), tx.wtxid());
         tx.check_sanity().unwrap();
     }
@@ -142,8 +203,8 @@ mod tests {
         let (chain, tx, spent, _) = sample();
         let w = &tx.signed_inputs()[0].witness;
         let m = sighash(&chain, &tx, &spent, 0).unwrap();
-        assert_eq!(w.policy.authorizes_spend(&m, &w.sigs), Ok(true));
-        assert_eq!(Some(w.policy.address()), spent[0].lock.signer());
+        assert_eq!(w.policy.as_ref().unwrap().authorizes_spend(&m, &w.sigs), Ok(true));
+        assert_eq!(w.policy.as_ref().map(SpendPolicy::address), spent[0].lock.signer());
     }
 
     #[test]
@@ -166,8 +227,8 @@ mod tests {
         assert_eq!(tx.txid(), all.txid());
         for i in 0..2 {
             let w = &tx.signed_inputs()[i].witness;
-            assert_eq!(w.policy.authorizes_spend(&sighash(&chain, &tx, &spent, i).unwrap(), &w.sigs), Ok(true));
-            assert_eq!(Some(w.policy.address()), spent[i].lock.signer());
+            assert_eq!(w.policy.as_ref().unwrap().authorizes_spend(&sighash(&chain, &tx, &spent, i).unwrap(), &w.sigs), Ok(true));
+            assert_eq!(w.policy.as_ref().map(SpendPolicy::address), spent[i].lock.signer());
         }
         assert!(sign_input(&chain, &mut tx, &spent, 2, &a).is_err());
     }
@@ -192,7 +253,7 @@ mod tests {
         let (_, tx, _, _) = sample();
         let mut t2 = tx.clone();
         if let Transaction::Transfer { inputs, .. } = &mut t2 {
-            inputs[0].witness.sigs[0].1 = Signature::from_bytes(&[1u8; 4_627]).unwrap();
+            inputs[0].witness.sigs[0].1 = Signature::from_bytes(&[1u8; bombyx_crypto::SIGNATURE_LEN]).unwrap();
         }
         assert_eq!(tx.txid(), t2.txid());
         assert_ne!(tx.wtxid(), t2.wtxid());
@@ -232,7 +293,7 @@ mod tests {
         badpol[wit + 4] = 9;
         assert!(matches!(Transaction::decode(&badpol), Err(TxError::Witness(_))));
         let mut shortsig = enc.clone();
-        let sig_len_at = wit + 4 + 2_594;
+        let sig_len_at = wit + 4 + bombyx_crypto::policy::POLICY_V1_LEN;
         shortsig[sig_len_at..sig_len_at + 4].copy_from_slice(&100u32.to_le_bytes());
         assert!(Transaction::decode(&shortsig).is_err());
     }
@@ -311,7 +372,7 @@ mod tests {
         let oid = Hash48([0x10; 48]);
         let auth = |i: u8, m: &Hash48| {
             let k = kp(i);
-            Authorization { policy: SpendPolicy::MlDsa87(k.public_key().clone()), signature: k.sign_deterministic(m).unwrap() }
+            Authorization { policy: SpendPolicy::MlDsa65(k.public_key().clone()), signature: k.sign_deterministic(m).unwrap() }
         };
         let rc = |seq, c| Receipt { seq, cumulative: amt(c), auth: auth(1, &order::receipt_msg(&chain, &oid, seq, amt(c))) };
         let input = Hash48([0x21; 48]);
@@ -368,9 +429,9 @@ mod tests {
             let tx = mk(a);
             assert_eq!(Transaction::decode(&tx.encode()).unwrap(), tx);
         }
-        assert_eq!(mk(deliver_rc).txid().to_string(), "664a5dde342fcb1b36f51d7edb3246d6ae606670ce64b6a6bdaab64838e6c2bf8eacb1f75b9de6d1dfec0144964efa38");
+        assert_eq!(mk(deliver_rc).txid().to_string(), "8d8a9f1287a227e2d58f03908d1031fcd6774695138000e7393550f1ec513fb4c3c29ee1e52db9aa022cec1cd3e8f9b7");
         let tx = mk(deliver);
-        assert_eq!(tx.txid().to_string(), "d6e2110f6b58a1146bb10c0bc7683a4a0aa6ae463f9238dbc189bc8642617c0ee873269837a076830d9c6bd9d69de0f0");
+        assert_eq!(tx.txid().to_string(), "4ead11d69e7e6aab55145908506494cf7e655d0c5a6ba0ff793795164f28362be3dabdbb6ac27a2a6e5410c2b3fbe52f");
     }
 
     fn contract_samples() -> (Transaction, Transaction, Transaction) {

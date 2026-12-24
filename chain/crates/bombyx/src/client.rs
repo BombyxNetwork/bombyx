@@ -248,7 +248,8 @@ impl Client {
         }
         let payer = keys::address(from);
         let coins: Vec<_> = rpc::spendable(&self.rpc, payer).map_err(net)?.into_iter().map(|(op, o)| (op, o, from)).collect();
-        let (tx, _) = bombyx_wallet::account::build_payment(&self.params.chain_id, &coins, *to, amount, None, payer)?;
+        let reg = rpc::registered(&self.rpc, [payer]).map_err(net)?;
+        let (tx, _) = bombyx_wallet::account::build_payment(&self.params.chain_id, &coins, &reg, *to, amount, None, payer)?;
         self.submit(&tx)
     }
 

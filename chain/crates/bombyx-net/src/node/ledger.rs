@@ -540,7 +540,7 @@ impl Core {
             let (mempool, cache, chain) = (&self.mempool, &self.gossip.votes, &self.chain);
             c.rebuild(
                 |m| chain.mined(m).ok().flatten().map(|x| x.0),
-                |w| p.txs.get(w).cloned().or_else(|| mempool.get_wtx(w).cloned()),
+                |w| p.txs.get(w).cloned().or_else(|| mempool.get_wtx(w)),
                 |v| p.votes.get(v).cloned().or_else(|| cache.get(v).map(|x| x.0.clone())),
             )
         };

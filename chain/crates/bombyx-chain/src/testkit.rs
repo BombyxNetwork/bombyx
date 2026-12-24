@@ -95,7 +95,8 @@ pub fn resign(b: SignedTBlock) -> SignedTBlock {
     sign(b, voter())
 }
 
-pub fn next_t(c: &Chain, mined: Vec<MEntry>, txs: Vec<Transaction>) -> Result<SignedTBlock, ChainError> {
+pub fn next_t(c: &Chain, mined: Vec<MEntry>, mut txs: Vec<Transaction>) -> Result<SignedTBlock, ChainError> {
+    c.canonicalize(&mut txs)?;
     let slot = slot_after(&tip_pos(c), &mined);
     let k = voter();
     let t = c.tblock_template(k.public_key().key_id(), slot, mined, txs, Aux::default())?;

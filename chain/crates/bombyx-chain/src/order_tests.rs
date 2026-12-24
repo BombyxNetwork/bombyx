@@ -19,7 +19,7 @@ fn kp(i: u8) -> Keypair {
     Keypair::from_seed(&[i; 32])
 }
 fn addr(k: &Keypair) -> Address {
-    SpendPolicy::MlDsa87(k.public_key().clone()).address()
+    SpendPolicy::MlDsa65(k.public_key().clone()).address()
 }
 fn bomx(v: u64) -> Amount {
     Amount::from_atoms(v * ATOMS_PER_BOMX).unwrap()

@@ -464,7 +464,11 @@ impl WalletServer {
         let change_index = s.next_index;
         let change = slot(seed, net, change_index).address;
         let coins: Vec<_> = s.coins.iter().map(|(k, op, o)| (*op, o.clone(), &s.slots[*k].key)).collect();
-        let (tx, fee) = match build_payment(&self.params.chain_id, &coins, to, amount, fee, change) {
+        let reg = match bombyx_wallet::rpc::registered(&self.rpc, coins.iter().filter_map(|(_, o, _)| o.lock.signer())) {
+            Ok(r) => r,
+            Err(e) => return err(502, e),
+        };
+        let (tx, fee) = match build_payment(&self.params.chain_id, &coins, &reg, to, amount, fee, change) {
             Ok(v) => v,
             Err(e) => return err(400, e),
         };

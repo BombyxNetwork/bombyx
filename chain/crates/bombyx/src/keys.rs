@@ -1,6 +1,6 @@
 //! Signing keys: recovery phrases, wallet files and the public test accounts of a local chain.
 //!
-//! Every key is an ML-DSA-87 key pair. Addresses are derived from the public key.
+//! Every key is an ML-DSA-65 key pair. Addresses are derived from the public key.
 
 use std::path::Path;
 
@@ -71,8 +71,8 @@ mod tests {
 
     #[test]
     fn dev_accounts_match_reel() {
-        assert_eq!(address(&dev(0).unwrap()).to_text(NetClass::Dev), "dbx1q6y9gwzp43wwj8d4jn338flr0pdlfkq4aukjmtr82067y54xfk4hsw8nkza");
-        assert_eq!(address(&dev(1).unwrap()).to_text(NetClass::Dev), "dbx1qqaxct4jjhurspk632efc9s5je3hc2x7pnsvkh94nd6qyatevd0pqw4lhak");
+        assert_eq!(address(&dev(0).unwrap()).to_text(NetClass::Dev), "dbx1q4lnc2vkyuma0u3vdwjgkh8ymc8pmfkv2xkm3xueqmacn3sjf7q4q307yd8");
+        assert_eq!(address(&dev(1).unwrap()).to_text(NetClass::Dev), "dbx1qtcuvdksj503g7wgcntl5av22kf2al45ru4wedara66muk2rxp4dsl33gc7");
         assert!(dev(10).is_err());
     }
 

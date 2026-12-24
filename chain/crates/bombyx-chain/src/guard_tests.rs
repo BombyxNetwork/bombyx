@@ -85,7 +85,7 @@ impl Net {
             let t = tip_pos(&self.c);
             let i = usize::try_from((t.mh + 1) % 4).unwrap();
             let k = &self.keys[i];
-            let payee = bombyx_crypto::SpendPolicy::MlDsa87(bombyx_crypto::Keypair::from_seed(&[7; 32]).public_key().clone()).address();
+            let payee = bombyx_crypto::SpendPolicy::MlDsa65(bombyx_crypto::Keypair::from_seed(&[7; 32]).public_key().clone()).address();
             let m = crate::testkit::mine_m_at(&self.c, &t.id, &t.last_m, &payee, 0, k);
             let slot = crate::testkit::slot_after(&t, std::slice::from_ref(&m));
             let tpl = self.c.tblock_template(k.public_key().key_id(), slot, vec![m], vec![], bombyx_consensus::Aux::default()).unwrap();
