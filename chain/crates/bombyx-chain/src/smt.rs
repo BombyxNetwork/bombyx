@@ -148,18 +148,7 @@ fn build(store: &mut impl NodeStore, depth: usize, prefix: &Hash32, set: &[(Hash
 }
 
 pub fn root_of(accounts: &[(Hash32, Hash48)]) -> Hash48 {
-    fn go(set: &[(Hash32, Hash48)], depth: usize) -> Hash48 {
-        match set {
-            [] => state_empty(),
-            [(id, v)] => state_leaf(id, v),
-            _ => {
-                let at = set.partition_point(|(id, _)| !bit(id, depth));
-                state_node(&go(&set[..at], depth + 1), &go(&set[at..], depth + 1))
-            }
-        }
-    }
-    debug_assert!(accounts.windows(2).all(|w| w[0].0 < w[1].0));
-    go(accounts, 0)
+    bombyx_primitives::state_root_of(accounts)
 }
 
 #[cfg(test)]

@@ -102,6 +102,10 @@ pub enum ChainError {
     MissingInput { tx: usize, input: OutPoint },
     #[error("tx {tx}: spends immature coinbase")]
     Immature { tx: usize },
+    #[error("tx {tx}: deploy salt authority is not the first funding input's owner")]
+    SaltAuthority { tx: usize },
+    #[error("tx {tx}: spends an output locked until a later mining height")]
+    Locked { tx: usize },
     #[error("tx {tx} input {input}: output is locked by an order and needs an order transaction")]
     LockedInput { tx: usize, input: usize },
     #[error("tx {tx}: fee below required miner share")]
@@ -209,10 +213,7 @@ fn pay_addrs<'a>(spent: impl IntoIterator<Item = &'a TxOut>, created: impl IntoI
     let mut v: Vec<Hash32> = spent
         .into_iter()
         .chain(created)
-        .filter_map(|o| match &o.lock {
-            Lock::Pay(a) => Some(a.0),
-            _ => None,
-        })
+        .filter_map(|o| o.lock.owner().map(|a| a.0))
         .collect();
     v.sort_unstable();
     v.dedup();
@@ -632,6 +633,21 @@ impl Chain {
             txn.open_table(ACTIVE).map_err(st)?.insert(0u64, tid.as_bytes().as_slice()).map_err(st)?;
             txn.open_table(MACTIVE).map_err(st)?.insert(0u64, store::encode_mactive(&mid, 0).as_slice()).map_err(st)?;
             put(&txn, RECEIPTS, tid.as_bytes(), &store::encode_receipts(&[]))?;
+            let system: state::StateChanges = bombyx_vm::system::genesis_accounts().into_iter().map(|(id, a)| (id, Some(a))).collect();
+            let (root, _) = state::apply(&txn, &system)?;
+            if root != tg.state_root {
+                return Err(st("genesis state root mismatch"));
+            }
+            let cb = &mg.txs[0];
+            let cbid = cb.txid();
+            for (k, o) in cb.outputs().iter().enumerate() {
+                let op = OutPoint { txid: cbid, index: u16::try_from(k).map_err(st)? };
+                utxo_put(&txn, &op, &UtxoEntry { out: o.clone(), height: 0, coinbase: false })?;
+            }
+            if !cb.outputs().is_empty() {
+                addrtx_put(&txn, &pay_addrs([], cb.outputs()), 0, 0, &cbid)?;
+                txloc_put(&txn, &cbid, 0, 0)?;
+            }
             set_meta(&txn, META_TIP, tid.as_bytes())?;
             set_meta(&txn, META_FINAL, tid.as_bytes())?;
             set_meta(&txn, META_NEXT_SEQ, &1u64.to_be_bytes())?;
@@ -675,13 +691,20 @@ impl Chain {
         let remember = |txid: Hash48, outs: &mut dyn Iterator<Item = &TxOut>| -> Result<(), ChainError> {
             let mut tmp = txn.open_table(PAY_TMP).map_err(st)?;
             for (k, o) in outs.enumerate() {
-                if let Lock::Pay(a) = &o.lock {
+                if let Some(a) = o.lock.owner() {
                     let op = OutPoint { txid, index: u16::try_from(k).map_err(st)? };
                     tmp.insert(outpoint_key(&op).as_slice(), a.0.as_bytes().as_slice()).map_err(st)?;
                 }
             }
             Ok(())
         };
+        let genesis = genesis_block(&self.params).txs.swap_remove(0);
+        if !genesis.outputs().is_empty() {
+            let txid = genesis.txid();
+            txloc_put(txn, &txid, 0, 0)?;
+            remember(txid, &mut genesis.outputs().iter())?;
+            addrtx_put(txn, &pay_addrs([], genesis.outputs()), 0, 0, &txid)?;
+        }
         let tip = tindex_of(txn, &tip_w(txn)?)?.ledger_height;
         for h in 1..=tip {
             let id = active_w(txn, h)?.ok_or_else(|| st("active chain gap"))?;
@@ -936,6 +959,10 @@ impl Chain {
         self.utxos_indexed(LockKey::Pay, &IdxKey::Addr(addr.0))
     }
 
+    pub fn timed_for(&self, addr: &Address) -> Result<Vec<(OutPoint, UtxoEntry)>, ChainError> {
+        self.utxos_indexed(LockKey::Timed, &IdxKey::Addr(addr.0))
+    }
+
     pub fn utxos_of_order(&self, order_id: &Hash48) -> Result<Vec<(OutPoint, UtxoEntry)>, ChainError> {
         self.utxos_indexed(LockKey::Order, &IdxKey::Order(*order_id))
     }
@@ -987,6 +1014,10 @@ impl Chain {
         let Some((height, i)) = self.tx_location(txid)? else {
             return Ok(None);
         };
+        if height == 0 {
+            let g = genesis_block(&self.params).txs.swap_remove(0);
+            return Ok((g.txid() == *txid).then_some((g, 0)));
+        }
         let Some(block) = self.block_at(height)? else {
             return Ok(None);
         };
@@ -1801,6 +1832,9 @@ impl Chain {
         if spent.iter().any(|e| e.coinbase && height.saturating_sub(e.height) < self.params.coinbase_maturity) {
             return Err(ChainError::Immature { tx: ti });
         }
+        if spent.iter().any(|e| e.out.lock.unlock_height().is_some_and(|u| height < u)) {
+            return Err(ChainError::Locked { tx: ti });
+        }
         let all: Vec<TxOut> = spent.iter().map(|e| e.out.clone()).collect();
         let in_sum = Amount::sum(all.iter().map(|o| o.value))?;
         let out_sum = Amount::sum(tx.outputs().iter().map(|o| o.value))?;
@@ -1826,8 +1860,11 @@ impl Chain {
                 }
                 Ok((fee, sigs))
             }
-            Transaction::Deploy { code, .. } => {
+            Transaction::Deploy { code, salt, .. } => {
                 let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
+                if salt.is_some_and(|s| all.first().and_then(|o| o.lock.signer()) != Some(s.authority)) {
+                    return Err(ChainError::SaltAuthority { tx: ti });
+                }
                 bombyx_vm::validate_code(code).map_err(|e| ChainError::BadCode { tx: ti, err: e.to_string() })?;
                 let deposit = Amount::from_atoms(bombyx_vm::deploy_deposit(code.len()))?;
                 let fee = fee.checked_sub(deposit).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;

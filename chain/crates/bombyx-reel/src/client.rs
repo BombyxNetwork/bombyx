@@ -139,7 +139,7 @@ impl<'a> Client<'a> {
         let from = address_of(payer).to_text(self.net);
         let input = json!({"kind":"deploy","artifact":artifact,"wasm":digest(&code),"payer":from,"fee":fee});
         let mut out = j.transact(self, id, input, None, || {
-            contract::deploy_tx(&self.rpc, &self.params.chain_id, payer, code, fee)
+            contract::deploy_tx(&self.rpc, &self.params.chain_id, payer, code, None, fee)
         })?;
         if let Some(bytes) = bytes {
             let program = bombyx_wallet::parse_id(

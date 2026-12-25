@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bombyx-contract", "bombyx-contract-macros", "examples/token", "examples/vault", "examples/auction", "examples/stress", "examples/sdk_check", "examples/noop", "standards/brc1", "standards/multisig", "standards/escrow"]
+members = ["bombyx-contract", "bombyx-contract-macros", "examples/token", "examples/vault", "examples/auction", "examples/stress", "examples/sdk_check", "examples/noop", "standards/brc1", "standards/multisig", "standards/escrow", "standards/airdrop", "standards/wbomx", "examples/testtokens"]
 
 [workspace.package]
 version = "0.1.0"

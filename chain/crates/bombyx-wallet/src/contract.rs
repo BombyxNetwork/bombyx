@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use bombyx_crypto::{Address, Keypair};
 use bombyx_primitives::{Amount, Hash32, Hash48};
 use bombyx_tx::contract::{MIN_GAS_PRICE, deploy_gas};
-use bombyx_tx::{AccountMeta, CallBody, ChainId, Deposit, OutPoint, Transaction, TxIn, TxOut, placeholder_witness, sign_inputs};
+use bombyx_tx::{AccountMeta, CallBody, ChainId, Deposit, OutPoint, Salt, Transaction, TxIn, TxOut, placeholder_witness, sign_inputs};
 use bombyx_vm::{LoaderIx, deploy_deposit, loader_id, program_meta_id, validate_code};
 
 use crate::Result;
@@ -31,12 +31,13 @@ pub fn build_deploy(
     registered: &HashSet<Address>,
     change: Address,
     code: Vec<u8>,
+    salt: Option<Hash32>,
     fee: FeePolicy,
 ) -> Result<(Transaction, u64)> {
     validate_code(&code).map_err(|e| format!("code rejected: {e}"))?;
     let locked = deploy_deposit(code.len());
     let gas_fee = deploy_gas(code.len()).checked_mul(MIN_GAS_PRICE).ok_or("gas fee overflow")?;
-    fund(chain, coins, &[], registered, change, locked, gas_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs })
+    fund(chain, coins, &[], registered, change, locked, gas_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), salt: salt.map(|salt| Salt { authority: change, salt }), outputs })
 }
 
 pub fn build_call(
@@ -121,10 +122,10 @@ fn fund(
     Err("fee did not converge".into())
 }
 
-pub fn deploy_tx(rpc: &Rpc, chain: &ChainId, payer: &Keypair, code: Vec<u8>, fee: Option<u64>) -> Result<(Transaction, u64)> {
+pub fn deploy_tx(rpc: &Rpc, chain: &ChainId, payer: &Keypair, code: Vec<u8>, salt: Option<Hash32>, fee: Option<u64>) -> Result<(Transaction, u64)> {
     let coins = payer_coins(rpc, payer)?;
     let reg = registered(rpc, [address_of(payer)])?;
-    build_deploy(chain, &coins, &reg, address_of(payer), code, fee_policy(fee))
+    build_deploy(chain, &coins, &reg, address_of(payer), code, salt, fee_policy(fee))
 }
 
 pub fn call_tx(

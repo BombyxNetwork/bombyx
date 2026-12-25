@@ -2,7 +2,7 @@ use bombyx_crypto::Address;
 use bombyx_primitives::Amount;
 use bombyx_tx::contract::MIN_GAS_PRICE;
 use bombyx_tx::{AccountMeta, CallBody, Deposit, Lock, Transaction};
-use bombyx_vm::{MAX_ACCOUNTS, MAX_INPUT, Meta, deploy_deposit, loader_id, program_id, program_meta_id};
+use bombyx_vm::{MAX_ACCOUNTS, MAX_INPUT, Meta, deploy_deposit, loader_id, program_meta_id};
 use bombyx_wallet::account::{DEFAULT_GAP, scan, slot};
 use bombyx_wallet::contract::{Coin, FeePolicy, build_call, build_deploy};
 use bombyx_wallet::rpc::submit_tx;
@@ -201,7 +201,7 @@ impl WalletServer {
         };
         let built = match &call {
             Some(c) => build_call(&self.params.chain_id, &coins, &[], &reg, change, c.clone(), fee),
-            None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), fee),
+            None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), None, fee),
         };
         let (tx, fee) = match built {
             Ok(v) => v,
@@ -262,7 +262,7 @@ impl WalletServer {
                 shown["simulation"] = sim;
             }
             None => {
-                shown["program_id"] = json!(program_id(&txid, 0).to_string());
+                shown["program_id"] = json!(tx.deployed_program().map(|p| p.to_string()));
                 shown["code_bytes"] = json!(code.len());
             }
         }

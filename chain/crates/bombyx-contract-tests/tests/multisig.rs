@@ -14,7 +14,7 @@ fn exit(rep: &Report, code: i32) {
 }
 
 fn vault_len(n: usize) -> usize {
-    44 + 32 * n
+    84 + 32 * n
 }
 
 fn members_raw(m: &[Address]) -> [u8; 256] {
@@ -93,6 +93,17 @@ impl M {
 
     fn cancel(&mut self, prop: Hash32, who: &Address) -> Report {
         self.sb.call(&call(self.p, vec![r(self.v), w(prop)], Ix::op(6).0, None), &[*who])
+    }
+
+    fn config(&mut self, who: &Address, from: &Hash32, to: &Hash32, threshold: u64) -> (Hash32, Report) {
+        self.propose_full(self.v, who, 2, &NONE, from, to, threshold, 100)
+    }
+
+    fn members(&self) -> (u8, Vec<Hash32>) {
+        let d = &self.sb.account(&self.v).unwrap().data;
+        let n = usize::from(d[2]);
+        assert_eq!(d.len(), vault_len(n));
+        (d[1], (0..n).map(|i| Hash32(d[84 + 32 * i..116 + 32 * i].try_into().unwrap())).collect())
     }
 
     fn balance(&self, id: &Hash32) -> u64 {
@@ -183,7 +194,7 @@ fn multisig_propose_rules() {
         s.propose_full(v, who, action, prog, from, to, amount, expiry).1
     };
     exit(&bad(&mut s, &eve, 0, &NONE, &NONE, &to, 1, 100), 100);
-    exit(&bad(&mut s, &m0, 2, &NONE, &NONE, &to, 1, 100), 9);
+    exit(&bad(&mut s, &m0, 3, &NONE, &NONE, &to, 1, 100), 9);
     exit(&bad(&mut s, &m0, 0, &p, &NONE, &to, 1, 100), 9);
     exit(&bad(&mut s, &m0, 1, &NONE, &p, &to, 1, 100), 9);
     exit(&bad(&mut s, &m0, 0, &NONE, &NONE, &NONE, 1, 100), 9);
@@ -279,6 +290,13 @@ fn multisig_brc1_transfer_action() {
         ok(&s.sb.call(&call(t, vec![r(mint), w(id)], Ix::op(1).id(owner).0, Some((1, min_balance(105)))), &[user(9)]));
         id
     };
+    let new = user(3);
+    let (cfg, rep) = s.config(&m0, &m0.0, &new.0, 2);
+    ok(&rep);
+    ok(&s.vote(3, cfg, &m1));
+    ok(&s.execute(cfg, vec![]));
+    assert_eq!(s.members().1, vec![new.0, m1.0]);
+    let m0 = new;
     let v = s.v;
     let (vt, dst, alt) = (open(&mut s, &v), open(&mut s, &user(7).0), open(&mut s, &user(8).0));
     ok(&s.sb.call(&call(t, vec![w(mint), w(vt)], Ix::op(2).u64(500).0, None), &[auth]));
@@ -300,4 +318,72 @@ fn multisig_brc1_transfer_action() {
     assert_eq!((amt(&s, &vt), amt(&s, &dst)), (300, 200));
     assert_eq!(events(&rep, "transfer").len(), 1);
     assert_eq!(rep.appended, vec![(m0, min_balance(PROP_LEN))]);
+}
+
+#[test]
+fn multisig_config_changes_members_and_voids_pending() {
+    let mut s = M::new(2, 3);
+    let (m0, m1, m2, eve, newer) = (s.m[0], s.m[1], s.m[2], user(5), user(4));
+    let pending = s.propose_withdraw(1_000);
+    ok(&s.vote(3, pending, &m1));
+
+    let (cfg, rep) = s.config(&m0, &m2.0, &newer.0, 2);
+    ok(&rep);
+    ok(&s.vote(3, cfg, &m1));
+    let rep = s.execute(cfg, vec![]);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(m0, min_balance(PROP_LEN))]);
+    assert_eq!(s.members(), (2, vec![m0.0, m1.0, newer.0]));
+
+    exit(&s.vote(3, pending, &newer), 104);
+    exit(&s.vote(4, pending, &m1), 104);
+    exit(&s.execute(pending, vec![]), 104);
+    ok(&s.cancel(pending, &eve));
+
+    let p = s.propose_withdraw(1_000);
+    exit(&s.vote(3, p, &m2), 100);
+    ok(&s.vote(3, p, &newer));
+    ok(&s.execute(p, vec![]));
+
+    let (cfg, rep) = s.config(&m1, &NONE, &eve.0, 3);
+    ok(&rep);
+    ok(&s.vote(3, cfg, &newer));
+    ok(&s.execute(cfg, vec![]));
+    assert_eq!(s.members(), (3, vec![m0.0, m1.0, newer.0, eve.0]));
+
+    let (cfg, rep) = s.config(&eve, &m0.0, &NONE, 2);
+    ok(&rep);
+    ok(&s.vote(3, cfg, &m1));
+    ok(&s.vote(3, cfg, &newer));
+    ok(&s.execute(cfg, vec![]));
+    assert_eq!(s.members(), (2, vec![eve.0, m1.0, newer.0]));
+    let (p, rep) = s.propose_full(s.v, &eve, 0, &NONE, &NONE, &user(7).0, 5, 100);
+    ok(&rep);
+    ok(&s.vote(3, p, &m1));
+    assert_eq!(s.execute(p, vec![]).appended[0], (user(7), 5));
+}
+
+#[test]
+fn multisig_config_rules() {
+    let mut s = M::new(1, 2);
+    let (m0, m1, x) = (s.m[0], s.m[1], user(5));
+    let v = s.v;
+    exit(&s.config(&m0, &NONE, &NONE, 1).1, 9);
+    exit(&s.config(&m0, &x.0, &NONE, 1).1, 100);
+    exit(&s.config(&m0, &NONE, &m1.0, 1).1, 9);
+    exit(&s.config(&m0, &NONE, &x.0, 0).1, 9);
+    exit(&s.config(&m0, &NONE, &x.0, 4).1, 9);
+    exit(&s.config(&m0, &m1.0, &NONE, 2).1, 9);
+    exit(&s.propose_full(v, &m0, 2, &Hash32([3; 32]), &NONE, &x.0, 1, 100).1, 9);
+    assert_eq!(s.seq(&v), 0);
+
+    let (cfg, rep) = s.config(&m0, &m1.0, &NONE, 1);
+    ok(&rep);
+    ok(&s.execute(cfg, vec![]));
+    assert_eq!(s.members(), (1, vec![m0.0]));
+    exit(&s.config(&m0, &m0.0, &NONE, 1).1, 9);
+
+    let mut s8 = M::new(1, 8);
+    let m = s8.m[0];
+    exit(&s8.config(&m, &NONE, &user(20).0, 1).1, 9);
 }

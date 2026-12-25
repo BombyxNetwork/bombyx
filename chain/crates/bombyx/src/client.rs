@@ -6,7 +6,7 @@ use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::{Address, Keypair};
 use bombyx_primitives::{Amount, Hash32, Hash48};
 use bombyx_tx::Transaction;
-use bombyx_vm::{Meta, program_id, program_meta_id};
+use bombyx_vm::{Meta, program_meta_id};
 use bombyx_wallet::contract as wc;
 use bombyx_wallet::rpc::{self, Rpc};
 use serde_json::{Value, json};
@@ -259,9 +259,9 @@ impl Client {
     pub fn deploy(&self, payer: &Keypair, wasm: &[u8]) -> Result<Deployment> {
         let idl = bombyx_wallet::idl::section(wasm)?.map(<[u8]>::to_vec);
         let code = if idl.is_some() { bombyx_wallet::idl::strip(wasm)? } else { wasm.to_vec() };
-        let (tx, _) = wc::deploy_tx(&self.rpc, &self.params.chain_id, payer, code, None).map_err(net)?;
+        let (tx, _) = wc::deploy_tx(&self.rpc, &self.params.chain_id, payer, code, None, None).map_err(net)?;
         let deploy = self.submit(&tx)?;
-        let program = program_id(&deploy.txid, 0);
+        let program = tx.deployed_program().ok_or_else(|| net("not a deploy".to_string()))?;
         let idl = idl.map(|json| self.set_idl(payer, &program, &json)).transpose()?;
         Ok(Deployment { program, deploy, idl })
     }

@@ -368,7 +368,7 @@ fn cacheable(e: &MempoolError) -> bool {
             | MempoolError::FeeTooLow { .. }
             | MempoolError::Full
             | MempoolError::Coinbase
-            | MempoolError::Chain(ChainError::Immature { .. } | ChainError::InsufficientInputs { .. })
+            | MempoolError::Chain(ChainError::Immature { .. } | ChainError::Locked { .. } | ChainError::InsufficientInputs { .. })
     )
 }
 

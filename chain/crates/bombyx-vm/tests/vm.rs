@@ -232,6 +232,19 @@ fn id_vectors() {
     assert_eq!(seeds, [2, 5, b'v', b'a', b'u', b'l', b't', 4, 0x22, 0x22, 0x22, 0x22]);
     assert_eq!(pda(&prog, &seeds).unwrap().to_string(), PDA_VECTOR);
     assert_eq!(bombyx_vm::program_id(&Hash48([0x33; 48]), 2).to_string(), PROGRAM_ID_VECTOR);
+    assert_eq!(
+        bombyx_vm::program_id_salted(&Hash32([0x45; 32]), &Hash32([0x46; 32]), b"\0asm\x01\0\0\0").to_string(),
+        "7c843ac7873b56fede9eecb3edccf8dc7b5cef2f37ec83a009ececde184cc128"
+    );
+    for (name, id) in [
+        ("brc1", "219e270215571df4e34537b6ac6dbe878d0089864d55dc039de92e6790c89a1b"),
+        ("multisig", "b0ba78821855e2a0bab52c550de94bc008cf8ba60c4ec098c69d7205ae42c333"),
+        ("escrow", "f13698677daa5b3b9c68d2b0974677648981bbe5a9eb396134d6dea8e3bcae67"),
+        ("airdrop", "67eb3bd7f4df4c895801b80e972a850ec65c657372bb7092dffc14bfba77c8c1"),
+        ("wbomx", "35a45e1d124b4799269eb8bada34c0251756758c2158856a4554c85d64ce258d"),
+    ] {
+        assert_eq!(bombyx_vm::system_program_id(name).to_string(), id, "{name}");
+    }
     assert_eq!(bombyx_vm::loader_id().to_string(), LOADER_VECTOR);
 }
 

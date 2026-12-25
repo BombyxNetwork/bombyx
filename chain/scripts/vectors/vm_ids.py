@@ -24,3 +24,6 @@ print("program_id", tagged32(b"bombyx/v1/program32", bytes([0x33]) * 48 + (2).to
 print("loader    ", tagged32(b"bombyx/v1/loader32", b"").hex())
 dom, data = b"dom", b"abc"
 print("hash      ", tagged(b"bombyx/v1/contract-hash", bytes([len(dom)]) + dom + data).hex())
+print("program_id_salted", tagged32(b"bombyx/v1/program-salted32", bytes([0x45]) * 32 + bytes([0x46]) * 32 + b"\x00asm\x01\x00\x00\x00").hex())
+for name in ["brc1", "multisig", "escrow", "airdrop", "wbomx"]:
+    print("system_program", name, tagged32(b"bombyx/v1/system-program32", name.encode()).hex())

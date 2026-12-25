@@ -122,7 +122,7 @@ fn samples() -> [(&'static str, Transaction, Vec<TxOut>); 5] {
         outputs: vec![pay(1_000, 0x34)],
     };
     let funding = ins(&[op(0x31, 2), op(0x32, 0)]);
-    let deploy = Transaction::Deploy { funding: funding.clone(), code: b"\0asm\x01\0\0\0".to_vec(), outputs: vec![pay(500, 0x41)] };
+    let deploy = Transaction::Deploy { funding: funding.clone(), code: b"\0asm\x01\0\0\0".to_vec(), salt: Some(bombyx_tx::Salt { authority: Address(h32(0x45)), salt: h32(0x46) }), outputs: vec![pay(500, 0x41)] };
     let call = Transaction::Call {
         funding,
         call: CallBody {
@@ -151,15 +151,15 @@ fn txid_and_sighash_vectors() {
         ("coinbase", 94, "bd91f7f6911ff60e5d3794af976acc08f84b3732a28d7517850b21b0ccb4b98e29dd014e6216340fe17c40c327d8920c", 94, "3894996563fc15bf36407d96fadbd13266cc99da5da2a31623ad96252059b8471355f7b117c2fece42f9a4a40a9c732f"),
         ("transfer", 188, "005fdd95389417447068901cc81acef1ea7cd5fd61ed3a27fc1c893f9de06bed5d0241e434e7c516a772f2907e34b1cf", 10730, "f4e20a9f19769e43a9cac8669b37162bcaf8c167dc80cdd362209ea2d70d2da902a6a33dead562a604ca948718314714"),
         ("order", 199, "4c4050063bcd17c81c47a4df725f154c1375e1277f6f16c398a0c2e24366d29ce93f26b1fbb708b47af65e8ab182212c", 5470, "b61312227c8ab630c705bc7de2b2c2fca88d0e5b2859251025fcba670f8374de2abd15a46f607972bd996b4e6d30b419"),
-        ("deploy", 159, "71eddaee4af74bccd0873a3aa15f438e25cb62f0ca54b021fe102be75dfa442c24128aa9aa7c20e9a02ea0758e452791", 10701, "d5e9898c41db9ac016784d6a17c7b2134be8cdf41451e4c999154583702572559d9d2cdd9f85f42be6c8159a22e18f01"),
+        ("deploy", 224, "e003e634edb44176e52b30739fa9929eabad2268a183e9473cded3c428d18abe1511c2b66499f3d1ac61d54f109af89a", 10766, "0641b73059657cae7305a53a8238c8e82c1d1aae89194027f630fa5adf464b85405bb1c351e6cdaedf0a789adddc1dbb"),
         ("call", 282, "f1da7cfd09f59d52ea7b2344cbeaf7219960ad55568e17810e3959b1b744793998b86f3d586794f5b18c43020a469b2d", 10824, "99cb40c7152131d6abe3d8a8b8335ac054beb3fd80674a746f18c96e18b91711f35ec895b33891cfa79cbf491559fea2"),
     ];
     let sighashes = [
         ("transfer", 0usize, "8491182d1a738f9435c4d2b68cc235703900343abf3a6cfbf7ba2163722348df704e33f25529b57a172e453bd6428cf4"),
         ("transfer", 1usize, "c9f44998e0f4af8ff55a6efed306177b24274eb97d016e7a5928d2a5529ec91b0151f2377a440c5f5008dfb9a2d8b4e2"),
         ("order", 0usize, "b9a569323436e2bb6b08c42180b2001aa6ca1fe1eced46d82a336c4cdcfc82a229a20e9c00e43aedcee7589c8212d409"),
-        ("deploy", 0usize, "d5b4a6d3a16b9bc5f44adca42ee4f685519f3894061aa2d71e91bb88ca52717f45bcee9523ecbd6f80aca94d25faab00"),
-        ("deploy", 1usize, "d108bef299dfb6475a378b7e20a38d4ac2eab9b13b877fb5e1c73d9737cf05c8ff38b6ba46c009a9a5727256051d1d1a"),
+        ("deploy", 0usize, "2b9970c03b1a7c06a7bf53f34a8366e9ce69ca97bae5a80f3992690cafb0bc8c96d22a861577929668243223c98ab6fe"),
+        ("deploy", 1usize, "94ae424d92468b727220b510bc08605c14e3ecc7def3b913df9c24b788069886cdaba6899857fce0209c5b091eaa6fb4"),
         ("call", 0usize, "08affbd7977a7011e890e95dc3f46e2985e4b9c488c2b37fdfde3f8f84dc2e90cdcdb0109939d24bcde1a43fecb6b31c"),
         ("call", 1usize, "dac4ca6d8f1d3ca9a325687ea9a3444b3d418eac27288c3751674f764b52fd4dafcef12d476c4335fb30c2c41442a222"),
     ];
@@ -270,9 +270,9 @@ fn ledger_vectors() {
     use bombyx_crypto::{VOTE_PUBLIC_KEY_LEN, VOTE_SIGNATURE_LEN, VotePublicKey, VoteSignature};
 
     for (p, m, t) in [
-        (ConsensusParams::devnet(), "8f13b306698f27d0f4253f2fce2e6f78c24aa27d1440fc22f700f8af647bbd97fab275d33d3c450da6483e3e70e9f2b7", "1149fea1c1b979c1cd15bd6b61ab13f56638842291253b09a3050b9e893f5d18c2defead7bd63425cc2d10dcae5877e7"),
-        (ConsensusParams::devnet_pouw(), "00a532c28c5d776d4a8314a98fbd862de8594ccede558ce7b81a4aef36aee16a01fdce0e84787062a8be3f112c7b5de3", "1c55970db8325e3ac5b4322ce823c5c0812cd56fff3274af12f4d8cb1ed80275e890d4d3dbdc8f31cbbacb8485161bee"),
-        (ConsensusParams::testnet(), "49027e1c42c29dc8da87c2ca409cff4f6d7a7cc5cd1c6ee8bd261c4670bcaec658f4cbf1eceef9ba5f89eb3fba4e6c1a", "e7955d3b7b82c81d8079cf02f9adfec31714ebe834308df26f20ecf6d8cdbb83b53f83eb14308c9d67152328125687f9"),
+        (ConsensusParams::devnet(), "8f13b306698f27d0f4253f2fce2e6f78c24aa27d1440fc22f700f8af647bbd97fab275d33d3c450da6483e3e70e9f2b7", "2e876b75ce0428a8e44b24dc3b11d1693e7b3b61f705164af5a07110b7b0cc4fd4cae694fed10ec1d2be5d2226432077"),
+        (ConsensusParams::devnet_pouw(), "00a532c28c5d776d4a8314a98fbd862de8594ccede558ce7b81a4aef36aee16a01fdce0e84787062a8be3f112c7b5de3", "049d74ef53314b5ac0268be35152867a895f8f8a646f56aeb732a2e16b577fb83af4a7d07ce689fda99ae292eacd5ad4"),
+        (ConsensusParams::testnet(), "49027e1c42c29dc8da87c2ca409cff4f6d7a7cc5cd1c6ee8bd261c4670bcaec658f4cbf1eceef9ba5f89eb3fba4e6c1a", "673b1978e0c91afed4bc8d1849689e69c287506884194cf56017389033fce324ac4ddddb7ba5f2117cd3211c3da08ed6"),
     ] {
         assert_eq!(crate::genesis_block(&p).id().to_string(), m);
         assert_eq!(genesis_tblock(&p).id().to_string(), t);

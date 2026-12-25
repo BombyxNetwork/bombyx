@@ -15,6 +15,7 @@ mainnet = []
 bombyx-primitives = { workspace = true }
 bombyx-crypto = { workspace = true }
 bombyx-tx = { workspace = true }
+bombyx-vm = { workspace = true }
 thiserror.workspace = true
 
 [dev-dependencies]

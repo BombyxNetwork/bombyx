@@ -47,37 +47,47 @@ submit() {
     echo "Finality timeout for $label ($txid). Check its status before retrying." >&2
     exit 1
 }
-for name in brc1 multisig escrow; do
-    submit "$name" deploy --wasm "$wasm/bombyx_std_$name.wasm"
-    program=$(jq -er --arg name "$name" '.programs[$name]' "$out")
-    submit "$name-idl" idl-set --program "$program" --idl "$std/$name/$name.idl.json"
-done
-token=$(jq -r .programs.brc1 "$out")
-multisig=$(jq -r .programs.multisig "$out")
-escrow=$(jq -r .programs.escrow "$out")
+submit testtokens deploy --wasm "$wasm/bombyx_example_testtokens.wasm" --keep-idl --salt "$(printf 'testtokens' | shasum -a 256 | cut -c1-64)"
+system() { cli contract system | awk -v n="$1" '$1 == n {print $2}'; }
+token=$(system brc1)
+multisig=$(system multisig)
+escrow=$(system escrow)
+tt=$(jq -r .programs.testtokens "$out")
+tt_auth=$(cli contract pda --program "$tt" --seed text:auth)
 pda() { cli contract pda --program "$1" --seed "text:$2" --seed "id:$3" --seed "$4"; }
 encode() {
-    local name=$1 ix=$2
+    local idl=$1 ix=$2
     shift 2
-    cli contract encode --idl "$std/$name/$name.idl.json" --instruction "$ix" "${@/#/--arg=}"
+    cli contract encode --idl "$idl" --instruction "$ix" "${@/#/--arg=}"
 }
-idhex() { encode brc1 init_account "owner=$1" | sed 's/^hex:01//'; }
+cpi=(--gas 10000000)
+for tag in tUSDC tUSDT; do
+    m=$(pda "$token" mint "$tt_auth" "text:$tag")
+    meta=$(cli contract pda --program "$token" --seed text:meta --seed "id:$m")
+    submit "init-$tag" call "${cpi[@]}" --program "$tt" --account "$m:w" --account "$token" \
+        --ix "$(encode "$wasm/bombyx_example_testtokens.wasm" init "tag=text:$tag" decimals=6)" --deposit 0:min:42
+    submit "describe-$tag" call "${cpi[@]}" --program "$tt" --account "$m" --account "$meta:w" --account "$token" \
+        --ix "$(encode "$wasm/bombyx_example_testtokens.wasm" describe "tag=text:$tag")" --deposit 1:min:310
+done
+idhex() { encode "$std/brc1/brc1.idl.json" init_account "owner=$1" | sed 's/^hex:01//'; }
 mint=$(pda "$token" mint "$owner" text:SILK)
 source_account=$(pda "$token" acct "$mint" "id:$owner")
 dest_account=$(pda "$token" acct "$mint" "id:$second")
-submit init-mint call --program "$token" --account "$mint:w" --ix "$(encode brc1 init_mint tag=text:SILK "authority=$owner" decimals=8)" --deposit 0:min:42
+brc1() { encode "$std/brc1/brc1.idl.json" "$@"; }
+submit init-mint call --program "$token" --account "$mint:w" --ix "$(brc1 init_mint tag=text:SILK "authority=$owner" decimals=8)" --deposit 0:min:42
 for pair in "$owner:$source_account" "$second:$dest_account"; do
     submit "account-${pair#*:}" call --program "$token" --account "$mint" --account "${pair#*:}:w" \
-        --ix "$(encode brc1 init_account "owner=${pair%%:*}")" --deposit 1:min:73
+        --ix "$(brc1 init_account "owner=${pair%%:*}")" --deposit 1:min:73
 done
-submit mint call --program "$token" --account "$mint:w" --account "$source_account:w" --ix "$(encode brc1 mint_to amount=1000)"
-submit transfer call --program "$token" --account "$source_account:w" --account "$dest_account:w" --ix "$(encode brc1 transfer amount=400)"
+submit mint call --program "$token" --account "$mint:w" --account "$source_account:w" --ix "$(brc1 mint_to amount=1000)"
+submit transfer call --program "$token" --account "$source_account:w" --account "$dest_account:w" --ix "$(brc1 transfer amount=400)"
 vault=$(pda "$multisig" msig "$owner" text:ops)
 members="hex:$(idhex "$owner")$(idhex "$second")$(idhex "$third")$(printf '%0320d' 0)"
-submit vault call --program "$multisig" --account "$vault:w" --ix "$(encode multisig create tag=text:ops threshold=2 n=3 "members=$members")" --deposit 0:min:140
-submit deposit call --program "$multisig" --account "$vault:w" --ix "$(encode multisig deposit)" --deposit 0:1000000
+submit vault call --program "$multisig" --account "$vault:w" \
+    --ix "$(encode "$std/multisig/multisig.idl.json" create tag=text:ops threshold=2 n=3 "members=$members")" --deposit 0:min:180
+submit deposit call --program "$multisig" --account "$vault:w" --ix "$(encode "$std/multisig/multisig.idl.json" deposit)" --deposit 0:1000000
 offer=$(pda "$escrow" offer "$owner" text:x)
 holder=$(pda "$token" acct "$mint" "id:$offer")
-submit offer call --program "$escrow" --account "$offer:w" --account "$token" --account "$mint" --account "$holder:w" --account "$source_account:w" \
-    --ix "$(encode escrow create tag=text:x "maker=$owner" give_amount=300 want_kind=0 "want_mint=$(printf '%064d' 0)" want_amount=50000000 expiry=0)" --deposit 0:1060000
+submit offer call "${cpi[@]}" --program "$escrow" --account "$offer:w" --account "$token" --account "$mint" --account "$holder:w" --account "$source_account:w" \
+    --ix "$(encode "$std/escrow/escrow.idl.json" create tag=text:x "maker=$owner" give_amount=300 want_kind=0 "want_mint=$(printf '%064d' 0)" want_amount=50000000 expiry=0)" --deposit 0:1060000
 cat "$out"

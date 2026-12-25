@@ -22,10 +22,27 @@ fn brc1_idl_frozen() {
 
 #[test]
 fn multisig_idl_frozen() {
-    check("multisig", 7, 5, 4);
+    check("multisig", 7, 5, 5);
 }
 
 #[test]
 fn escrow_idl_frozen() {
-    check("escrow", 3, 3, 0);
+    check("escrow", 3, 3, 1);
+}
+
+#[test]
+fn airdrop_idl_frozen() {
+    check("airdrop", 4, 4, 2);
+}
+
+#[test]
+fn wbomx_idl_frozen() {
+    check("wbomx", 3, 3, 0);
+}
+
+#[test]
+fn genesis_system_programs_are_reproducible() {
+    for (name, code) in bombyx_vm::system::PROGRAMS {
+        assert!(standard(name) == code, "{name}: crates/bombyx-vm/system/{name}.wasm differs from a fresh build; run scripts/build-system-programs.sh");
+    }
 }

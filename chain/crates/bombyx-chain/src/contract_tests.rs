@@ -93,7 +93,7 @@ impl Env {
 
     fn deploy(&mut self, code: Vec<u8>, fee: u64) -> Transaction {
         let locked = bombyx_vm::deploy_deposit(code.len());
-        self.contract_tx(|funding, outputs| Transaction::Deploy { funding, code, outputs }, locked, fee)
+        self.contract_tx(|funding, outputs| Transaction::Deploy { funding, code, salt: None, outputs }, locked, fee)
     }
 
     fn call(&mut self, body: CallBody, fee: u64) -> Transaction {
@@ -533,7 +533,7 @@ fn loader_registers_idl_on_chain() {
     let code = piggy();
     let old = {
         let locked = min_balance(code.len());
-        e.contract_tx(|funding, outputs| Transaction::Deploy { funding, code: code.clone(), outputs }, locked, deploy_gas(code.len()))
+        e.contract_tx(|funding, outputs| Transaction::Deploy { funding, code: code.clone(), salt: None, outputs }, locked, deploy_gas(code.len()))
     };
     assert_eq!(e.block(&addr(&e.miner), vec![old]).unwrap_err(), ChainError::InsufficientInputs { tx: 1 });
     e.coin = saved;
@@ -584,6 +584,7 @@ fn deploy_onto_occupied_id_fails_and_refunds_deposit() {
     let tx = Transaction::Deploy {
         funding: vec![TxIn { prev: OutPoint { txid: Hash48([0x31; 48]), index: 0 }, witness: placeholder_witness(&kp(1)).unwrap() }],
         code: code.clone(),
+        salt: None,
         outputs: vec![],
     };
     let spent = vec![UtxoEntry { out: TxOut::pay(amt(10_000_000), payer), height: 1, coinbase: false }];
@@ -642,4 +643,76 @@ fn gas_refund_vectors() {
     );
     let entry = e.c.tindex(&b.id()).unwrap().unwrap();
     assert_eq!((entry.fees, entry.gas), (728_166, 242_722));
+}
+
+#[test]
+fn salted_deploy_has_a_portable_id_and_checks_its_authority() {
+    use bombyx_tx::Salt;
+    let mut e = Env::new();
+    let code = piggy();
+    let me = addr(&e.alice);
+    let salt = Salt { authority: me, salt: Hash32([9; 32]) };
+    let deploy = |e: &mut Env, salt: Salt| {
+        let locked = bombyx_vm::deploy_deposit(code.len());
+        e.contract_tx(|funding, outputs| Transaction::Deploy { funding, code: code.clone(), salt: Some(salt), outputs }, locked, deploy_gas(code.len()) + 50_000)
+    };
+    let pid = bombyx_vm::program_id_salted(&me.0, &salt.salt, &code);
+    let first = deploy(&mut e, salt);
+    assert_eq!(first.deployed_program(), Some(pid));
+    let b = e.mine(vec![first]);
+    let acc = e.c.account(&pid).unwrap().unwrap();
+    assert!(acc.executable && acc.data == code);
+    assert_eq!(bombyx_vm::Meta::decode(&e.c.account(&bombyx_vm::program_meta_id(&pid)).unwrap().unwrap().data).unwrap().authority, Some(me));
+    assert!(e.c.receipts(&b.id()).unwrap().unwrap().iter().all(|r| r.ok));
+
+    let again = deploy(&mut e, salt);
+    let b = e.mine(vec![again]);
+    let r = &e.c.receipts(&b.id()).unwrap().unwrap()[0];
+    assert!(!r.ok);
+    assert_eq!(r.error.as_deref(), Some(crate::contract::DEPLOY_OCCUPIED));
+    assert_eq!(r.appended, vec![TxOut::pay(amt(bombyx_vm::deploy_deposit(code.len())), me)]);
+
+    let saved = e.coin.clone();
+    let forged = deploy(&mut e, Salt { authority: addr(&kp(7)), salt: Hash32([9; 32]) });
+    assert_eq!(e.block(&addr(&e.miner), vec![forged]).unwrap_err(), ChainError::SaltAuthority { tx: 1 });
+    e.coin = saved;
+    let other = deploy(&mut e, Salt { authority: me, salt: Hash32([10; 32]) });
+    assert_ne!(other.deployed_program(), Some(pid));
+    e.mine(vec![other.clone()]);
+    assert!(e.c.account(&other.deployed_program().unwrap()).unwrap().is_some());
+}
+
+#[test]
+fn system_programs_exist_from_genesis() {
+    let mut e = Env::new();
+    assert_eq!(bombyx_consensus::genesis_tblock(e.c.params()).state_root, bombyx_vm::system::genesis_state_root());
+    let fresh = crate::testkit::chain();
+    assert_eq!(fresh.state_root().unwrap(), bombyx_vm::system::genesis_state_root());
+    for (name, code) in bombyx_vm::system::PROGRAMS {
+        let id = bombyx_vm::system_program_id(name);
+        let acc = e.c.account(&id).unwrap().unwrap();
+        assert!(acc.executable && acc.data == code && acc.balance == 0 && acc.owner == loader_id(), "{name}");
+        let meta = e.c.account(&bombyx_vm::program_meta_id(&id)).unwrap().unwrap();
+        assert_eq!(bombyx_vm::Meta::decode(&meta.data).unwrap().authority, None);
+    }
+    let brc1 = bombyx_vm::system_program_id("brc1");
+    let me = addr(&e.alice);
+    let mint = pda(&brc1, &encode_seeds(&[b"mint", me.0.as_bytes(), b"USD"]).unwrap()).unwrap();
+    let mut data = vec![0, 3];
+    data.extend_from_slice(b"USD");
+    data.extend_from_slice(me.0.as_bytes());
+    data.push(6);
+    let tx = e.call(body(brc1, vec![w(mint)], data, Some(min_balance(42))), 2_000_000);
+    let b = e.mine(vec![tx]);
+    assert!(e.c.receipts(&b.id()).unwrap().unwrap()[0].ok);
+    assert_eq!(e.c.account(&mint).unwrap().unwrap().owner, brc1);
+    let idl = vec![1, 2, 3];
+    let mut set = vec![0];
+    set.extend_from_slice(brc1.as_bytes());
+    set.extend_from_slice(&idl);
+    let mut b2 = body(loader_id(), vec![w(bombyx_vm::program_meta_id(&brc1))], set, None);
+    b2.gas_limit = 1_000_000;
+    let tx = e.call(b2, 2_000_000);
+    let b = e.mine(vec![tx]);
+    assert!(!e.c.receipts(&b.id()).unwrap().unwrap()[0].ok, "system program IDL is frozen");
 }

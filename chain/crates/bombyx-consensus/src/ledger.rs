@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bombyx_crypto::{VOTE_PUBLIC_KEY_LEN, VOTE_SIGNATURE_LEN, VotePublicKey, VoteSignature, verify_vote};
-use bombyx_primitives::{Hash48, domain, merkle_root, state_empty, tagged_hash};
+use bombyx_primitives::{Hash48, domain, merkle_root, tagged_hash};
 use bombyx_tx::codec::{DecodeError, Reader, Writer};
 use bombyx_tx::{ChainId, Transaction, TxError};
 
@@ -625,7 +625,7 @@ pub fn genesis_tblock(params: &ConsensusParams) -> TBlockHeader {
         parent: Hash48::ZERO,
         mined_root: merkle_root(&[crate::genesis_block(params).id()]),
         tx_root: merkle_root(&[]),
-        state_root: state_empty(),
+        state_root: bombyx_vm::system::genesis_state_root(),
         leader_key: Hash48::ZERO,
         final_epochs: 0,
         aux_root: Aux::default().root(),

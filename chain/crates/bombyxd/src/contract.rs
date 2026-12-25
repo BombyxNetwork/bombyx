@@ -4,7 +4,7 @@ use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::{Keypair, NetClass};
 use bombyx_primitives::{Amount, Hash32, Hash48};
 use bombyx_tx::{AccountMeta, CallBody, Deposit, Transaction};
-use bombyx_vm::{Account, LoaderIx, META_HEADER, Meta, encode_seeds, loader_id, min_balance, pda, program_id, program_meta_id};
+use bombyx_vm::{Account, LoaderIx, META_HEADER, Meta, encode_seeds, loader_id, min_balance, pda, program_meta_id};
 use bombyx_wallet::idl;
 use bombyx_wallet::rpc::{Rpc, RpcArgs, submit_tx};
 use bombyx_wallet::{address_of, hex_bytes, load_key, parse_hash, parse_id, parse_user_address};
@@ -54,6 +54,9 @@ pub(crate) enum ContractCmd {
         /// Keep the `bombyx.idl` custom section on chain (removed by default, because load fees and the deploy deposit depend on total code size)
         #[arg(long)]
         keep_idl: bool,
+        /// 32-byte hex salt: the program ID becomes H(deployer, salt, code), the same on every network
+        #[arg(long)]
+        salt: Option<String>,
     },
     /// Register, replace or clear a program's IDL on chain; only the program's metadata authority (by default its deployer) may do this
     IdlSet {
@@ -206,6 +209,8 @@ pub(crate) enum ContractCmd {
         #[arg(long)]
         seed: Vec<String>,
     },
+    /// List the system programs deployed at genesis
+    System,
 }
 
 pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> Result<()> {
@@ -223,15 +228,15 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
             if st.success() { Ok(()) } else { Err("cargo test failed".into()) }
         }
         ContractCmd::Build { dir } => print_build(&dir),
-        ContractCmd::Deploy { rpc, key, wasm, fee, keep_idl } => {
+        ContractCmd::Deploy { rpc, key, wasm, fee, keep_idl, salt } => {
             let rpc = &rpc.require()?;
             let DeployCode { code, stripped } = deploy_code(&wasm, keep_idl)?;
             if stripped > 0 {
                 println!("idl stripped {stripped} bytes (--keep-idl to deploy it)");
             }
-            let (tx, fee) = deploy_tx(rpc, chain, &load_key(&key)?, code, fee)?;
+            let (tx, fee) = deploy_tx(rpc, chain, &load_key(&key)?, code, salt.as_deref().map(parse_id).transpose()?, fee)?;
             let txid = submit_tx(rpc, &tx)?;
-            println!("txid {txid}\nprogram {}\nfee {fee}", program_id(&txid, 0));
+            println!("txid {txid}\nprogram {}\nfee {fee}", tx.deployed_program().ok_or("not a deploy")?);
             Ok(())
         }
         ContractCmd::Idl { wasm } => {
@@ -344,6 +349,12 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
         }
         ContractCmd::Pda { program, seed } => {
             println!("{}", pda_of(&parse_id(&program)?, &seed, net)?);
+            Ok(())
+        }
+        ContractCmd::System => {
+            for (name, _) in bombyx_vm::system::PROGRAMS {
+                println!("{name} {}", bombyx_vm::system_program_id(name));
+            }
             Ok(())
         }
     }
@@ -664,10 +675,10 @@ pub(crate) mod tests {
         let dev = NetClass::Dev;
 
         let code = token_wasm();
-        let (tx, fee) = deploy_tx(&net.rpc, &net.chain, &auth, code.clone(), None).unwrap();
+        let (tx, fee) = deploy_tx(&net.rpc, &net.chain, &auth, code.clone(), None, None).unwrap();
         assert!(fee >= 2 * tx.encode().len() as u64);
         net.confirm(&tx);
-        let prog = program_id(&tx.txid(), 0);
+        let prog = tx.deployed_program().unwrap();
         let pa = account(&net.rpc, &prog).unwrap().unwrap();
         assert_eq!((pa.executable, pa.owner, pa.balance, pa.data), (true, loader_id(), min_balance(code.len()), code));
 
@@ -744,9 +755,9 @@ pub(crate) mod tests {
         let wasm = token_wasm();
         let json = idl::section(&wasm).unwrap().unwrap().to_vec();
         let code = idl::strip(&wasm).unwrap();
-        let (tx, _) = deploy_tx(&net.rpc, &net.chain, &auth, code.clone(), None).unwrap();
+        let (tx, _) = deploy_tx(&net.rpc, &net.chain, &auth, code.clone(), None, None).unwrap();
         net.confirm(&tx);
-        let prog = program_id(&tx.txid(), 0);
+        let prog = tx.deployed_program().unwrap();
         let mid = program_meta_id(&prog);
         let meta = || Meta::decode(&account(&net.rpc, &mid).unwrap().unwrap().data).unwrap();
         assert_eq!(meta(), Meta { authority: Some(addr(&auth)), idl: vec![] });

@@ -35,6 +35,8 @@ struct E {
 struct Offer {
     id: Hash32,
     holder: Hash32,
+    give: u64,
+    want: u64,
 }
 
 impl E {
@@ -86,12 +88,13 @@ impl E {
     fn offer_of(&self, tag: &[u8]) -> Offer {
         let k1 = self.maker.0.as_bytes();
         let id = pda_of(&self.e, &[b"offer", k1, tag]);
-        Offer { id, holder: self.acct(&self.a, &id) }
+        Offer { id, holder: self.acct(&self.a, &id), give: 0, want: 0 }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn create_raw(&mut self, tag: &[u8], give: u64, kind: u8, want_mint: &Hash32, want: u64, expiry: u64, signer: &Address) -> (Offer, Report) {
-        let o = self.offer_of(tag);
+        let mut o = self.offer_of(tag);
+        (o.give, o.want) = (give, want);
         let src = self.acct(&self.a, &self.maker.0);
         let ix = Ix::op(0).short(tag).id(&self.maker.0).u64(give).u8(kind).id(want_mint).u64(want).u64(expiry);
         let accs = vec![w(o.id), r(self.t), r(self.a), w(o.holder), w(src)];
@@ -110,7 +113,7 @@ impl E {
     fn take(&mut self, o: &Offer, taker_dst: Hash32, extra: Vec<AccountMeta>, pay: Option<u64>) -> Report {
         let mut accs = vec![w(o.id), r(self.t), w(o.holder), w(taker_dst)];
         accs.extend(extra);
-        self.sb.call(&call(self.e, accs, Ix::op(1).0, pay.map(|x| (0, x))), &[self.taker])
+        self.sb.call(&call(self.e, accs, Ix::op(1).u64(o.give).u64(o.want).0, pay.map(|x| (0, x))), &[self.taker])
     }
 
     fn cancel(&mut self, o: &Offer, dst: Hash32, signer: &Address) -> Report {
@@ -165,7 +168,7 @@ fn escrow_token_for_bomx() {
     assert_eq!(rep.appended, vec![(s.taker, 49_999)]);
     exit(&s.take(&o, ta, vec![], None), 5);
     let noop = s.sb.deploy(&bombyx_contract_tests::example("noop")).unwrap();
-    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(noop), w(o.holder), w(ta)], Ix::op(1).0, Some((0, 50_000))), &[s.taker]);
+    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(noop), w(o.holder), w(ta)], Ix::op(1).u64(o.give).u64(o.want).0, Some((0, 50_000))), &[s.taker]);
     exit(&rep, 3);
     assert!(s.sb.account(&o.id).is_some());
     let rep = s.take(&o, ta, vec![], Some(60_000));
@@ -269,24 +272,46 @@ fn escrow_attacks() {
     exit(&s.take(&o, ta, vec![w(tb), w(tb2)], None), 3);
     let ma = s.acct(&a, &maker);
     exit(&s.take(&o, ta, vec![w(tb), w(ma)], None), 3);
-    let bad = Offer { id: o.id, holder: ma };
+    let bad = Offer { id: o.id, holder: ma, give: o.give, want: o.want };
     exit(&s.take(&bad, ta, vec![w(tb), w(mb)], None), 3);
     let t2 = s.sb.deploy(&standard("brc1")).unwrap();
-    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(t2), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).0, None), &[s.taker]);
+    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(t2), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).u64(o.give).u64(o.want).0, None), &[s.taker]);
     exit(&rep, 3);
     let noop = s.sb.deploy(&bombyx_contract_tests::example("noop")).unwrap();
-    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(noop), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).0, None), &[s.taker]);
+    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(noop), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).u64(o.give).u64(o.want).0, None), &[s.taker]);
     exit(&rep, 3);
     let rep = s.sb.call(&call(s.e, vec![w(o.id), r(noop), w(o.holder), w(ma)], Ix::op(2).0, None), &[s.maker]);
     exit(&rep, 3);
     exit(&s.take(&o, tb2, vec![w(tb), w(mb)], None), 3);
     exit(&s.take(&o, ta, vec![w(tb)], None), 1);
-    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(s.t), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).0, None), &[user(5)]);
+    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(s.t), w(o.holder), w(ta), w(tb), w(mb)], Ix::op(1).u64(o.give).u64(o.want).0, None), &[user(5)]);
     exit(&rep, 2);
     assert_eq!(snap(&s), before);
     let poor = user(6);
     let pb = s.open(b, &poor.0);
-    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(s.t), w(o.holder), w(ta), w(pb), w(mb)], Ix::op(1).0, None), &[poor]);
+    let rep = s.sb.call(&call(s.e, vec![w(o.id), r(s.t), w(o.holder), w(ta), w(pb), w(mb)], Ix::op(1).u64(o.give).u64(o.want).0, None), &[poor]);
     exit(&rep, 5);
     assert_eq!(snap(&s), before);
+}
+
+#[test]
+fn take_fails_when_the_maker_swaps_terms_under_the_same_id() {
+    let mut s = E::new();
+    let old = s.create(b"swap", 300, 0, 50_000, 0);
+    let maker = s.maker.0;
+    let ma = s.acct(&s.a.clone(), &maker);
+    let m = s.maker;
+    ok(&s.cancel(&old, ma, &m));
+    let new = s.create(b"swap", 1, 0, 50_000, 0);
+    assert_eq!((new.id, new.holder), (old.id, old.holder));
+    let taker = s.taker.0;
+    let ta = s.open(s.a, &taker);
+    let rep = s.take(&old, ta, vec![], Some(50_000));
+    exit(&rep, 100);
+    assert_eq!(rep.appended, vec![(s.taker, 50_000)]);
+    let mut dearer = new;
+    dearer.want = 40_000;
+    exit(&s.take(&dearer, ta, vec![], Some(50_000)), 100);
+    let fair = Offer { want: 50_000, ..dearer };
+    ok(&s.take(&fair, ta, vec![], Some(50_000)));
 }

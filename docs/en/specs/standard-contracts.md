@@ -29,6 +29,7 @@ Amounts use `u64`, with at most 18 decimal places, as in SPL Token. Mint and hol
 - The creator is the mint authority at creation. The authority can later be transferred or renounced; the mint ID remains unchanged.
 - Unused bytes in string fields must be 0. A `len` that exceeds capacity returns `BAD_INSTRUCTION`; the macro's `bytes(N)` enforces this limit.
 - The allowance account records the holder so that the holder can revoke it and recover its deposit after the holding account is closed.
+- Closing a holding account does not revoke its allowances. A holding account reopened at the same ID is spendable by them again; revoke before closing.
 - Invariant: supply = the sum of amounts in all holding accounts for that mint.
 
 ### 2.2 Instructions
@@ -76,18 +77,20 @@ Amounts use `u64`, with at most 18 decimal places, as in SPL Token. Mint and hol
 
 ## 3. Multisig vault
 
-The vault is m-of-n, with at most 8 immutable members. Changing members requires creating a new vault and transferring assets through a proposal. Members approve a proposal in separate transactions; once the threshold is met, anyone can execute it.
+The vault is m-of-n, with at most 8 members. Members and threshold change only through a `config` proposal approved by the current threshold. Members approve a proposal in separate transactions; once the threshold is met, anyone can execute it.
 
 ### 3.1 Accounts
 
 | Account | Seeds | Length | Layout |
 |---|---|---|---|
-| Vault | `"msig" ‖ creator ‖ tag(≤32)` | 44 + 32n | `'V'`@0 ‖ threshold:u8@1 ‖ n:u8@2 ‖ next sequence:u64@3 ‖ tag len:u8@11 + 32@12 ‖ members:32×n@44 |
+| Vault | `"msig" ‖ creator ‖ tag(≤32)` | 84 + 32n | `'V'`@0 ‖ threshold:u8@1 ‖ n:u8@2 ‖ next sequence:u64@3 ‖ tag len:u8@11 + 32@12 ‖ creator:32@44 ‖ since:u64@76 ‖ members:32×n@84 |
 | Proposal | `"prop" ‖ vault ‖ sequence:u64(8 bytes)` | 187 | `'P'`@0 ‖ vault:32@1 ‖ sequence:u64@33 ‖ proposer:32@41 ‖ expiry height:u64@73 ‖ approval bitmap:u8@81 ‖ action:u8@82 ‖ program:32@83 ‖ from:32@115 ‖ to:32@147 ‖ amount:u64@179 |
 
-- The creator is member 0. The vault stores the tag so it can sign as the vault PDA during execution.
+- The creator is member 0 at creation and may later be removed. The vault stores creator and tag so it can sign as the vault PDA during execution.
+- Proposals with sequence < `since` are stale: they cannot be approved or executed, and anyone can cancel them.
 - Action 0 withdraws BOMX: `to` is the recipient address, `amount` is in atom, and `program`/`from` must be 0³².
 - Action 1 transfers BRC-1 tokens: call `program`'s `transfer(from, to, amount)` through CPI, with the vault PDA signing as the source holder. The proposal records `program`, which is approved by enough members to meet the threshold. Clients must check that it is a known BRC-1 program ID.
+- Action 2 changes the configuration: `from` is a member to remove or 0³², `to` is an address to add or 0³², at least one is set; `amount` is the new threshold; `program` must be 0³². `from` must be a member and `to` must not be. The result must have 1 ≤ threshold ≤ n ≤ 8. Replacing keeps the slot; removing moves the last member into the freed slot; adding appends. Execution resizes the vault (the vault balance must cover the new deposit) and sets `since` to the next sequence, so every pending proposal becomes stale.
 - Arbitrary CPI is not supported because its attack surface is too large.
 
 ### 3.2 Instructions
@@ -96,11 +99,11 @@ The vault is m-of-n, with at most 8 immutable members. Changing members requires
 |---|---|---|---|---|
 | 0 | `create` | vault (writable) | `tag:bytes(32)`, `threshold:u8`, `n:u8`, `members:array(256)` | Member 0 signs; 1 ≤ threshold ≤ n ≤ 8; members are distinct and ≠ 0³²; bytes of `members` from offset 32n onward must all be 0; deposit → vault |
 | 1 | `deposit` | vault (writable) | – | Checks only that the account is a vault; BOMX comes from this call's deposit |
-| 2 | `propose` | vault (writable), proposal (writable) | `proposer:id`, `action:u8`, `program:id`, `from:id`, `to:id`, `amount:u64`, `expiry:u64` | The proposer is a member and signs; amount > 0; expiry > current height; create the proposal PDA using the vault's current next sequence, then increment the sequence by 1; the proposer automatically approves; direct the deposit to the proposal |
-| 3 | `approve` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; the member has not already approved, otherwise return `ALREADY_APPROVED` |
-| 4 | `unapprove` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; the member has approved, otherwise return `NOT_APPROVED` |
-| 5 | `execute` | vault (writable), proposal (writable); action 1 also requires program, from (writable), to (writable) | – | Current height ≤ expiry; approval count ≥ threshold, otherwise return `BELOW_THRESHOLD`; the additional account IDs match the proposal; execute the action, then close the proposal and pay its deposit to the proposer |
-| 6 | `cancel` | vault, proposal (writable) | – | The proposer signs, or anyone can cancel when current height > expiry; close the proposal and pay its deposit to the proposer |
+| 2 | `propose` | vault (writable), proposal (writable) | `proposer:id`, `action:u8`, `program:id`, `from:id`, `to:id`, `amount:u64`, `expiry:u64` | The proposer is a member and signs; amount > 0; expiry > current height; actions 0 and 1 require `to` ≠ 0³²; action 2 is checked as above; create the proposal PDA using the vault's current next sequence, then increment the sequence by 1; the proposer automatically approves; direct the deposit to the proposal |
+| 3 | `approve` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; not stale; the member has not already approved, otherwise return `ALREADY_APPROVED` |
+| 4 | `unapprove` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; not stale; the member has approved, otherwise return `NOT_APPROVED` |
+| 5 | `execute` | vault (writable), proposal (writable); action 1 also requires program, from (writable), to (writable) | – | Current height ≤ expiry; not stale; approval count ≥ threshold, otherwise return `BELOW_THRESHOLD`; the additional account IDs match the proposal; execute the action, then close the proposal and pay its deposit to the proposer |
+| 6 | `cancel` | vault, proposal (writable) | – | The proposer signs, or anyone can cancel when current height > expiry or the proposal is stale; close the proposal and pay its deposit to the proposer |
 
 - “Not past expiry” means current height ≤ expiry height. A member is one of the first n entries in the vault's member list; otherwise, return `NOT_MEMBER`.
 - The proposal must belong to the vault: its vault field equals the vault ID, and its ID equals the PDA derived from the sequence. Otherwise, return `WRONG_ACCOUNT`.
@@ -124,6 +127,7 @@ The vault is m-of-n, with at most 8 immutable members. Changing members requires
 | `ALREADY_APPROVED` | 101 |
 | `NOT_APPROVED` | 102 |
 | `BELOW_THRESHOLD` | 103 |
+| `STALE` | 104 — the proposal predates the last configuration change |
 
 All expiry violations use the built-in error `BAD_TIMING` (8).
 
@@ -150,7 +154,7 @@ A maker locks BRC-1 token A in exchange for a specified amount of token B or BOM
 | Tag | Instruction | Accounts | Arguments | Rules |
 |---|---|---|---|---|
 | 0 | `create` | offer (writable), token program, give mint, escrow holding (writable), maker source (writable) | `tag:bytes(32)`, `maker:id`, `give_amount:u64`, `want_kind:u8`, `want_mint:id`, `want_amount:u64`, `expiry:u64` | The maker signs; amounts > 0; expiry = 0 or > current height; create the offer PDA and direct the deposit to the offer, requiring at least `min_balance(187) + min_balance(73)` = 1,060,000 atom. If the escrow holding account does not exist, invoke `init_account(give_mint, escrow_holding; offer)` through CPI and transfer `min_balance(73)` from the offer to it. If it already belongs to the token program, validate and reuse it to prevent front-running creation. Invoke `transfer(maker_source, escrow_holding, give_amount)` through CPI with the inherited maker signature. Finally, withdraw the portion of the offer's balance above `min_balance(187)` to the maker. Otherwise, when reusing an account, `take` would count its extra holding deposit as a BOMX payment |
-| 1 | `take` | offer (writable), token program, escrow holding (writable), taker destination (writable); kind 1 also requires taker source (writable), maker destination (writable) | – | Not past expiry. Kind 0: offer balance − `min_balance(187)` ≥ want amount; BOMX enters the offer through this call's deposit, otherwise `INSUFFICIENT`. Kind 1: validate that maker destination belongs to want mint, then invoke `transfer(taker_source, maker_destination, want_amount)` through CPI. Then settle as below |
+| 1 | `take` | offer (writable), token program, escrow holding (writable), taker destination (writable); kind 1 also requires taker source (writable), maker destination (writable) | `give_amount:u64`, `want_amount:u64` | The terms the taker saw: want amount must equal the offer's, and the escrow holding must hold at least give amount, otherwise `TERMS_CHANGED`. Not past expiry. Kind 0: offer balance − `min_balance(187)` ≥ want amount; BOMX enters the offer through this call's deposit, otherwise `INSUFFICIENT`. Kind 1: validate that maker destination belongs to want mint, then invoke `transfer(taker_source, maker_destination, want_amount)` through CPI. Then settle as below |
 | 2 | `cancel` | offer (writable), token program, escrow holding (writable), maker destination (writable) | – | The maker signs, or anyone can cancel if expiry ≠ 0 and current height > expiry; validate that maker destination belongs to give mint; settle to maker destination |
 
 **Settlement**: `take` settles to taker destination; `cancel` settles to maker destination.
@@ -162,6 +166,7 @@ A maker locks BRC-1 token A in exchange for a specified amount of token B or BOM
 
 - The taker destination has no holder restriction; the taker chooses the receiving account. BRC-1 `transfer` enforces the requirement that both accounts use the same mint.
 - Settlement deletes both the offer and the escrow holding account. The same maker and tag can create another offer.
+- Deposit amounts such as `min_balance(187)` are compiled into escrow and Wrapped BOMX. Changing the rent parameters requires new program versions.
 
 ### 4.3 Events
 
@@ -171,7 +176,9 @@ A maker locks BRC-1 token A in exchange for a specified amount of token B or BOM
 | `taken` | `offer:id`, `taker_dst:id`, `amount:u64` (the actual amount q transferred) |
 | `canceled` | `offer:id`, `amount:u64` |
 
-There are no custom errors: invalid kinds or arguments use `BAD_ARGUMENT`; expired or unexpired timing violations use `BAD_TIMING`; account mismatches use `WRONG_ACCOUNT`; insufficient payment uses `INSUFFICIENT`.
+`TERMS_CHANGED` (100) — the offer differs from the terms passed to `take`. A maker can cancel and recreate an offer under the same ID; without this check a pending `take` would fill the new terms.
+
+Other failures: invalid kinds or arguments use `BAD_ARGUMENT`; expired or unexpired timing violations use `BAD_TIMING`; account mismatches use `WRONG_ACCOUNT`; insufficient payment uses `INSUFFICIENT`.
 
 ## 5. Test requirements
 

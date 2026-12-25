@@ -6,6 +6,7 @@ use crate::codec::{DecodeError, Reader, Writer};
 const LOCK_PAY: u8 = 0;
 const LOCK_BOND: u8 = 1;
 const LOCK_ESCROW: u8 = 2;
+const LOCK_TIMED: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OrderTerms {
@@ -62,6 +63,13 @@ pub enum Lock {
     Pay(Address),
     Bond(BondLock),
     Escrow(Box<EscrowLock>),
+    Timed(TimedLock),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TimedLock {
+    pub address: Address,
+    pub unlock: u64,
 }
 
 impl Lock {
@@ -73,6 +81,21 @@ impl Lock {
         match self {
             Self::Pay(a) => Some(*a),
             Self::Bond(BondLock { provider, order: None }) => Some(*provider),
+            Self::Timed(t) => Some(t.address),
+            _ => None,
+        }
+    }
+
+    pub fn unlock_height(&self) -> Option<u64> {
+        match self {
+            Self::Timed(t) => Some(t.unlock),
+            _ => None,
+        }
+    }
+
+    pub fn owner(&self) -> Option<Address> {
+        match self {
+            Self::Pay(a) | Self::Timed(TimedLock { address: a, .. }) => Some(*a),
             _ => None,
         }
     }
@@ -89,6 +112,9 @@ impl Lock {
             Self::Bond(b) => {
                 w.u8(LOCK_BOND).id(&b.provider.0);
                 write_opt_hash(w, b.order.as_ref());
+            }
+            Self::Timed(t) => {
+                w.u8(LOCK_TIMED).id(&t.address.0).u64(t.unlock);
             }
             Self::Escrow(e) => {
                 w.u8(LOCK_ESCROW).hash(&e.order_id);
@@ -153,6 +179,7 @@ impl Lock {
                 };
                 Ok(Self::Escrow(Box::new(EscrowLock { order_id, terms, settled, seq, penalty, closing, pending })))
             }
+            LOCK_TIMED => Ok(Self::Timed(TimedLock { address: Address(r.id()?), unlock: r.u64()? })),
             _ => Err(DecodeError::Invalid("lock kind")),
         }
     }

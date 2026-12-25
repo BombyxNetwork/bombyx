@@ -78,11 +78,7 @@ pub fn loader_id() -> Hash32 {
     tagged_hash32(domain::LOADER, b"")
 }
 
-pub fn program_id(txid: &Hash48, index: u16) -> Hash32 {
-    let mut h = TaggedHasher32::new(domain::PROGRAM_ID);
-    h.update(txid.as_bytes()).update(&index.to_le_bytes());
-    h.finalize()
-}
+pub use bombyx_primitives::{program_id, program_id_salted, system_program_id};
 
 pub fn encode_seeds(seeds: &[&[u8]]) -> Option<Vec<u8>> {
     if seeds.len() > MAX_SEEDS || seeds.iter().any(|s| s.len() > MAX_SEED_LEN) {

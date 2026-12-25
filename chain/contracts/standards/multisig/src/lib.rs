@@ -7,6 +7,7 @@ const MAX_MEMBERS: usize = 8;
 
 const ACT_WITHDRAW: u8 = 0;
 const ACT_TOKEN: u8 = 1;
+const ACT_CONFIG: u8 = 2;
 const BRC1_TRANSFER: u8 = 3;
 
 #[program]
@@ -34,7 +35,8 @@ pub mod multisig {
         let creator = id_at(&members, 0);
         ctx.require_signer(&creator)?;
         let seeds: &[&[u8]] = &[b"msig", &creator, &tag];
-        let vault = accounts.vault.init_sized(seeds, Vault { threshold, n, seq: 0, tag }, Vault::LEN + 32 * count)?;
+        let data = Vault { threshold, n, seq: 0, tag, creator, since: 0 };
+        let vault = accounts.vault.init_sized(seeds, data, Vault::LEN + 32 * count)?;
         vault.acc().write(Vault::LEN, &members[..32 * count]);
         Ok(())
     }
@@ -58,10 +60,14 @@ pub mod multisig {
         let Propose { vault, proposal } = accounts;
         let bit = member_bit(vault, &proposer)?;
         ctx.require_signer(&proposer)?;
-        require!(amount > 0 && expiry > ctx.height() && to != NONE, Error::BAD_ARGUMENT);
+        require!(amount > 0 && expiry > ctx.height(), Error::BAD_ARGUMENT);
         match action {
-            ACT_WITHDRAW => require!(program == NONE && from == NONE, Error::BAD_ARGUMENT),
-            ACT_TOKEN => require!(program != NONE && from != NONE, Error::BAD_ARGUMENT),
+            ACT_WITHDRAW => require!(program == NONE && from == NONE && to != NONE, Error::BAD_ARGUMENT),
+            ACT_TOKEN => require!(program != NONE && from != NONE && to != NONE, Error::BAD_ARGUMENT),
+            ACT_CONFIG => {
+                require!(program == NONE, Error::BAD_ARGUMENT);
+                new_size(vault, &from, &to, amount)?;
+            }
             _ => return Err(Error::BAD_ARGUMENT),
         }
         let seq = vault.seq;
@@ -93,9 +99,12 @@ pub mod multisig {
     pub fn execute(ctx: &Ctx, accounts: &mut Execute) -> Result {
         let Execute { vault, proposal } = accounts;
         require!(ctx.height() <= proposal.expiry, Error::BAD_TIMING);
+        require!(proposal.seq >= vault.since, MultisigError::Stale);
         require!(count(proposal.bits, vault.n) >= vault.threshold, MultisigError::BelowThreshold);
         if proposal.action == ACT_WITHDRAW {
             vault.acc().withdraw(&proposal.to, proposal.amount)?;
+        } else if proposal.action == ACT_CONFIG {
+            reconfigure(vault, &proposal.from, &proposal.to, proposal.amount)?;
         } else {
             let program = ctx.account(2)?.expect_id(&proposal.program)?;
             let from = ctx.account(3)?.expect_id(&proposal.from)?;
@@ -104,8 +113,7 @@ pub mod multisig {
             for (d, b) in data[1..].iter_mut().zip(proposal.amount.to_le_bytes()) {
                 *d = b;
             }
-            let creator = vault.acc().read_id(Vault::LEN);
-            ctx.invoke(program, &[(from, true), (dst, true)], &data, &[&[b"msig", &creator, &vault.tag]])?;
+            ctx.invoke(program, &[(from, true), (dst, true)], &data, &[&[b"msig", &vault.creator, &vault.tag]])?;
         }
         let seq = proposal.seq;
         let proposer = proposal.proposer;
@@ -116,7 +124,7 @@ pub mod multisig {
     pub fn cancel(ctx: &Ctx, accounts: &mut Cancel) -> Result {
         let Cancel { vault, proposal } = accounts;
         let (seq, proposer) = (proposal.seq, proposal.proposer);
-        if ctx.height() <= proposal.expiry {
+        if ctx.height() <= proposal.expiry && proposal.seq >= vault.since {
             ctx.require_signer(&proposer)?;
         }
         proposal.close_withdraw(&proposer)?;
@@ -127,7 +135,45 @@ pub mod multisig {
         let bit = member_bit(&accounts.vault, member)?;
         ctx.require_signer(member)?;
         require!(ctx.height() <= accounts.proposal.expiry, Error::BAD_TIMING);
+        require!(accounts.proposal.seq >= accounts.vault.since, MultisigError::Stale);
         Ok(bit)
+    }
+
+    fn new_size(vault: &Account<Vault>, from: &Id, to: &Id, threshold: u64) -> Result<usize> {
+        require!(*from != NONE || *to != NONE, Error::BAD_ARGUMENT);
+        if *from != NONE {
+            member_index(vault, from)?;
+        }
+        if *to != NONE {
+            require!(member_index(vault, to).is_err(), Error::BAD_ARGUMENT);
+        }
+        let n = usize::from(vault.n) + usize::from(*to != NONE) - usize::from(*from != NONE);
+        require!((1..=MAX_MEMBERS).contains(&n) && threshold >= 1 && threshold <= n as u64, Error::BAD_ARGUMENT);
+        Ok(n)
+    }
+
+    fn reconfigure(vault: &mut Account<Vault>, from: &Id, to: &Id, threshold: u64) -> Result {
+        let new_n = new_size(vault, from, to, threshold)?;
+        let n = usize::from(vault.n);
+        let acc = vault.acc();
+        let at = |i: usize| Vault::LEN + 32 * i;
+        if new_n > n {
+            acc.resize(at(new_n));
+        }
+        if *from == NONE {
+            acc.write(at(n), to);
+        } else {
+            let slot = member_index(vault, from)?;
+            let moved = if *to == NONE { acc.read_id(at(n - 1)) } else { *to };
+            acc.write(at(slot), &moved);
+        }
+        if new_n < n {
+            acc.resize(at(new_n));
+        }
+        vault.n = new_n as u8;
+        vault.threshold = threshold as u8;
+        vault.since = vault.seq;
+        Ok(())
     }
 
     fn count(bits: u8, n: u8) -> u8 {
@@ -136,9 +182,13 @@ pub mod multisig {
     }
 
     fn member_bit(vault: &Account<Vault>, who: &Id) -> Result<u8> {
+        Ok(1 << member_index(vault, who)?)
+    }
+
+    fn member_index(vault: &Account<Vault>, who: &Id) -> Result<usize> {
         for i in 0..usize::from(vault.n) {
             if vault.acc().read_id(Vault::LEN + 32 * i) == *who {
-                return Ok(1 << i);
+                return Ok(i);
             }
         }
         Err(MultisigError::NotMember.into())
@@ -193,6 +243,7 @@ pub mod multisig {
         AlreadyApproved,
         NotApproved,
         BelowThreshold,
+        Stale,
     }
 }
 
@@ -202,6 +253,8 @@ pub struct Vault {
     pub n: u8,
     pub seq: u64,
     pub tag: Bytes<32>,
+    pub creator: Id,
+    pub since: u64,
 }
 
 #[state(tag = b'P')]

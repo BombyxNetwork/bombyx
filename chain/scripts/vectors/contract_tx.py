@@ -33,7 +33,8 @@ def byts(b: bytes) -> bytes:
 funding = [prev(bytes([0x31]) * 48, 2), prev(bytes([0x32]) * 48, 0)]
 code = b"\x00asm\x01\x00\x00\x00"
 outputs_d = [pay(500, bytes([0x41]) * 32)]
-deploy = bytes([TX_V1, 3]) + lst(funding) + byts(code) + lst(outputs_d)
+deploy = bytes([TX_V1, 3]) + lst(funding) + byts(code) + b"\x01" + bytes([0x45]) * 32 + bytes([0x46]) * 32 + lst(outputs_d)
+deploy_plain = bytes([TX_V1, 3]) + lst(funding) + byts(code) + b"\x00" + lst(outputs_d)
 
 call_body = (bytes([0x50]) * 32
              + lst([bytes([0x51]) * 32 + b"\x01", bytes([0x52]) * 32 + b"\x00"])
@@ -45,5 +46,5 @@ call = bytes([TX_V1, 4]) + lst(funding) + call_body + lst(outputs_c)
 call0 = bytes([TX_V1, 4]) + lst(funding[:1]) + (bytes([0x50]) * 32 + lst([]) + byts(b"") + b"\x00"
                                                 + le(14_000, 8) + le(1, 8)) + lst([])
 
-for name, enc in [("deploy", deploy), ("call", call), ("call_min", call0)]:
+for name, enc in [("deploy", deploy), ("deploy_plain", deploy_plain), ("call", call), ("call_min", call0)]:
     print(f"{name}: len={len(enc)} txid={tagged(b'bombyx/v1/tx-id', enc).hex()}")

@@ -4,8 +4,9 @@ pub mod account;
 pub mod exec;
 pub mod gas;
 pub mod loader;
+pub mod system;
 
-pub use account::{ACCOUNT_FIXED_LEN, UNOWNED, Account, Slot, encode_seeds, loader_id, min_balance, pda, program_id};
+pub use account::{ACCOUNT_FIXED_LEN, UNOWNED, Account, Slot, encode_seeds, loader_id, min_balance, pda, program_id, program_id_salted, system_program_id};
 pub use exec::{Call, Env, Failure, Log, Outcome, execute, validate_code};
 pub use loader::{LoaderIx, META_HEADER, Meta, deploy_deposit, program_meta_id};
 

@@ -91,6 +91,8 @@ pub mod domain {
     pub const ADDRESS: &[u8] = b"bombyx/v1/address32";
     pub const DEV_FUND: &[u8] = b"bombyx/v1/dev-fund32";
     pub const PROGRAM_ID: &[u8] = b"bombyx/v1/program32";
+    pub const PROGRAM_SALTED: &[u8] = b"bombyx/v1/program-salted32";
+    pub const SYSTEM_PROGRAM: &[u8] = b"bombyx/v1/system-program32";
     pub const PDA: &[u8] = b"bombyx/v1/pda32";
     pub const LOADER: &[u8] = b"bombyx/v1/loader32";
     pub const PROGRAM_META: &[u8] = b"bombyx/v1/program-meta32";
@@ -167,6 +169,40 @@ pub fn tagged_hash(tag: &[u8], data: &[u8]) -> Hash48 {
     let mut h = TaggedHasher::new(tag);
     h.update(data);
     h.finalize()
+}
+
+pub fn program_id(txid: &Hash48, index: u16) -> Hash32 {
+    let mut h = TaggedHasher32::new(domain::PROGRAM_ID);
+    h.update(txid.as_bytes()).update(&index.to_le_bytes());
+    h.finalize()
+}
+
+pub fn program_id_salted(authority: &Hash32, salt: &Hash32, code: &[u8]) -> Hash32 {
+    let mut h = TaggedHasher32::new(domain::PROGRAM_SALTED);
+    h.update(authority.as_bytes()).update(salt.as_bytes()).update(code);
+    h.finalize()
+}
+
+pub fn system_program_id(name: &str) -> Hash32 {
+    tagged_hash32(domain::SYSTEM_PROGRAM, name.as_bytes())
+}
+
+pub fn state_root_of(accounts: &[(Hash32, Hash48)]) -> Hash48 {
+    fn bit(id: &Hash32, i: usize) -> bool {
+        (id.0[i / 8] >> (7 - i % 8)) & 1 == 1
+    }
+    fn go(set: &[(Hash32, Hash48)], depth: usize) -> Hash48 {
+        match set {
+            [] => state_empty(),
+            [(id, v)] => state_leaf(id, v),
+            _ => {
+                let at = set.partition_point(|(id, _)| !bit(id, depth));
+                state_node(&go(&set[..at], depth + 1), &go(&set[at..], depth + 1))
+            }
+        }
+    }
+    debug_assert!(accounts.windows(2).all(|w| w[0].0 < w[1].0));
+    go(accounts, 0)
 }
 
 pub fn state_empty() -> Hash48 {

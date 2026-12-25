@@ -17,7 +17,7 @@ pub use block::{Block, BlockError, tx_root};
 pub use compact::{CompactTBlock, MAX_COMPACT_TXS, MAX_COMPACT_VOTES, Missing, Rebuilt, block_vote};
 pub use header::{HEADER_LEN, HEADER_V3, Header};
 pub use ledger::{Aux, Evidence, FinalProof, LedgerError, Link, MEntry, SignedTBlock, TBLOCK_V1, TBlockHeader, Vote, genesis_tblock, leader_seat, mined_root, participation_slot, seat_fees_txid};
-pub use params::{ConsensusParams, LedgerParams, KERNEL_DEV_HASH, KERNEL_POUW_V2_DEVNET, KERNEL_POUW_V2_PQ_DEVNET, KERNEL_POUW_V2_PQ_M21, KERNEL_POUW_V2_PQ_M3B};
+pub use params::{VESTING_MONTH, vesting, ConsensusParams, LedgerParams, KERNEL_DEV_HASH, KERNEL_POUW_V2_DEVNET, KERNEL_POUW_V2_PQ_DEVNET, KERNEL_POUW_V2_PQ_M21, KERNEL_POUW_V2_PQ_M3B};
 pub use work::{Certificate, MAX_CERTIFICATE_BYTES, WorkError, WorkVerifier, check_share_target};
 
 #[cfg(feature = "dev-work")]
@@ -27,7 +27,7 @@ use bombyx_primitives::{Hash48, state_empty};
 use bombyx_tx::Transaction;
 
 pub fn genesis_block(params: &ConsensusParams) -> Block {
-    let txs = vec![Transaction::Coinbase { height: 0, outputs: vec![] }];
+    let txs = vec![Transaction::Coinbase { height: 0, outputs: params.genesis_allocation.clone() }];
     let header = Header {
         version: HEADER_V3,
         chain_id: params.chain_id,

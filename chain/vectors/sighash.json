@@ -55,6 +55,24 @@
     },
     {
       "input_index": 0,
+      "sighash": "75945d7a01500bbd4b043355b18728def278c655f3536872287f7c64be816e4bd863450807459f368f4fe1a2a3633208",
+      "spent": [
+        {
+          "lock": {
+            "address": "3692b8368cc2f1c5b9a6cc2177f81d6dc9bc95dfe716833a040bd3d01272f29e",
+            "type": "timed",
+            "unlock": "284700"
+          },
+          "value": "2000000000"
+        }
+      ],
+      "spent_hex": [
+        "0094357700000000033692b8368cc2f1c5b9a6cc2177f81d6dc9bc95dfe716833a040bd3d01272f29e1c58040000000000"
+      ],
+      "tx": "transfer_timed"
+    },
+    {
+      "input_index": 0,
       "sighash": "24fc94e1ab0608adba25b0683c92f36f5480f772dee713e780218b2404f4fa75e5f912f64ac45033be812199c143b44a",
       "spent": [
         {
@@ -122,7 +140,7 @@
     },
     {
       "input_index": 0,
-      "sighash": "9e3807cb587a2c8851bd2554750096e77fa2f93f277099e68df37b74dfebe705f27ea781433c875e101656c0edad15e6",
+      "sighash": "0a4b99d0da88eb7f1177d41afd4a6047126cefed9f25b5cb35c1e7230ddcc4b269d0318b0e37170b19631ce4650c4268",
       "spent": [
         {
           "lock": {

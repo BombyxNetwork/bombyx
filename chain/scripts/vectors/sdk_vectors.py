@@ -72,6 +72,7 @@ PENDING = Struct(("seq", U64), ("cumulative", AMT), ("price", AMT), ("input_comm
 LOCK = Union("type",
              ("pay", 0, [("address", ID)]),
              ("bond", 1, [("provider", ID), ("order", Opt(HASH))]),
+             ("timed", 3, [("address", ID), ("unlock", U64)]),
              ("escrow", 2, [("order_id", HASH), ("terms", TERMS), ("settled", AMT), ("seq", U64),
                             ("penalty", AMT), ("closing", Opt(CLOSING)), ("pending", Opt(PENDING))]))
 OUTPUT = Struct(("value", AMT), ("lock", LOCK))
@@ -103,7 +104,7 @@ TX = Union("kind",
            ("transfer", 1, [("inputs", INS), ("outputs", OUTS)]),
            ("order", 2, [("escrow_in", PREV), ("bond_in", Opt(PREV)), ("action", ACTION),
                          ("funding", INS), ("outputs", OUTS)]),
-           ("deploy", 3, [("funding", INS), ("code", ("bytes", MAX_CODE, None)), ("outputs", OUTS)]),
+           ("deploy", 3, [("funding", INS), ("code", ("bytes", MAX_CODE, None)), ("salt", Opt(Struct(("authority", ID), ("salt", ID)))), ("outputs", OUTS)]),
            ("call", 4, [("funding", INS), ("call", CALL), ("outputs", OUTS)]))
 UINT_W = {"u8": 1, "u16": 2, "u32": 4}
 

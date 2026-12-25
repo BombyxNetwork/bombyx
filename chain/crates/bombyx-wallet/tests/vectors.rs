@@ -7,7 +7,7 @@ use bombyx_primitives::{Amount, Hash32, Hash48, domain, tagged_hash, tagged_hash
 use bombyx_tx::order::{self, avail_msg, batch_msg, close_msg, dispute_msg, receipt_msg, ruling_msg, start_msg};
 use bombyx_tx::{
     AccountMeta, Authorization, BatchAuth, BondLock, CallBody, ChainId, Closing, Deposit, EscrowLock, Lock, OrderAction,
-    OrderTerms, OutPoint, Party, Pending, Receipt, Transaction, TxIn, TxOut, Witness, sighash,
+    OrderTerms, OutPoint, Party, Pending, Receipt, TimedLock, Transaction, TxIn, TxOut, Witness, sighash,
 };
 use bombyx_wallet::auth::{self, AuthFile, AuthRequest};
 use bombyx_wallet::idl::Idl;
@@ -81,6 +81,7 @@ fn terms_json(t: &OrderTerms) -> Value {
 fn lock_json(l: &Lock) -> Value {
     match l {
         Lock::Pay(a) => json!({"type": "pay", "address": hs(&a.0)}),
+        Lock::Timed(t) => json!({"type": "timed", "address": hs(&t.address.0), "unlock": n64(t.unlock)}),
         Lock::Bond(b) => json!({"type": "bond", "provider": hs(&b.provider.0), "order": b.order.as_ref().map(hs)}),
         Lock::Escrow(e) => json!({
             "type": "escrow",
@@ -166,8 +167,8 @@ fn tx_json(tx: &Transaction) -> Value {
             "kind": "order", "escrow_in": prev_json(escrow_in), "bond_in": bond_in.as_ref().map(prev_json),
             "action": action_json(action), "funding": inputs_json(funding), "outputs": outs_json(outputs),
         }),
-        Transaction::Deploy { funding, code, outputs } => json!({
-            "kind": "deploy", "funding": inputs_json(funding), "code": hx(code), "outputs": outs_json(outputs),
+        Transaction::Deploy { funding, code, salt, outputs } => json!({
+            "kind": "deploy", "funding": inputs_json(funding), "code": hx(code), "salt": salt.as_ref().map(|s| json!({"authority": hs(&s.authority.0), "salt": hs(&s.salt)})), "outputs": outs_json(outputs),
         }),
         Transaction::Call { funding, call, outputs } => json!({
             "kind": "call", "funding": inputs_json(funding),
@@ -269,6 +270,20 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
     cases.push(("transfer", "two inputs (Pay by alice, unbound Bond by bob), three outputs", t, spent_t.clone()));
     cases.push(("transfer_reference", "the transfer above with bob's policy already registered: his witness references it (same txid)", r, spent_t));
 
+    let timed_b = TxOut { value: amt(2_000_000_000), lock: Lock::Timed(TimedLock { address: addr(b), unlock: 262_800 + 21_900 }) };
+    let genesis = Transaction::Coinbase { height: 0, outputs: vec![TxOut::pay(amt(1_000_000_000), addr(a)), timed_b.clone()] };
+    cases.push(("genesis_allocation", "genesis coinbase (height 0): a Pay output and a Timed output for bob", genesis, vec![]));
+    let mut tt = Transaction::Transfer {
+        inputs: vec![TxIn { prev: op(0x13, 1), witness: placeholder(b) }],
+        outputs: vec![
+            TxOut { value: amt(1_000_000_000), lock: Lock::Timed(TimedLock { address: addr(a), unlock: 500_000 }) },
+            TxOut::pay(amt(999_990_000), addr(b)),
+        ],
+    };
+    let spent_tt = vec![timed_b];
+    sign_all(&chain, &mut tt, &spent_tt, &[b]);
+    cases.push(("transfer_timed", "bob spends his unlocked Timed output and locks part of it for alice", tt, spent_tt));
+
     let opening = EscrowLock {
         order_id: oid,
         terms: terms(k),
@@ -369,6 +384,7 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
     let mut d = Transaction::Deploy {
         funding: vec![TxIn { prev: op(0x31, 2), witness: placeholder(a) }],
         code: b"\0asm\x01\0\0\0".to_vec(),
+        salt: None,
         outputs: vec![TxOut::pay(amt(4_000_000_000), addr(a))],
     };
     let spent_d = vec![pay_a.clone()];

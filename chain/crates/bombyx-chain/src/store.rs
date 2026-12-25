@@ -298,6 +298,7 @@ pub enum LockKey {
     Order = 1,
     Provider = 2,
     Party = 3,
+    Timed = 4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -319,6 +320,7 @@ pub fn lock_keys(lock: &Lock) -> impl Iterator<Item = (LockKey, IdxKey)> {
     let mut keys: [Option<(LockKey, IdxKey)>; 5] = [None; 5];
     match lock {
         Lock::Pay(a) => keys[0] = Some((LockKey::Pay, IdxKey::Addr(a.0))),
+        Lock::Timed(t) => keys[0] = Some((LockKey::Timed, IdxKey::Addr(t.address.0))),
         Lock::Bond(b) => {
             keys[0] = Some((LockKey::Provider, IdxKey::Addr(b.provider.0)));
             keys[1] = b.order.map(|o| (LockKey::Order, IdxKey::Order(o)));

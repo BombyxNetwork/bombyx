@@ -102,6 +102,8 @@ ENC_TAG = b"vector/encoding"
 
 
 def genesis():
+    from genesis_state import genesis_state_root
+    GENESIS_STATE = genesis_state_root()
     cb = coinbase(0, [])
     tx_root = merkle_root([wtxid(cb)])
     pow_limit = 0x7FFFFF << 216
@@ -112,7 +114,7 @@ def genesis():
                              ("bombyx-testnet", 1_796_659_200, 4)]:
         c = chain_id(net)
         m = m_header(c, 0, bytes(48), bytes(48), tx_root, EMPTY_STATE, bytes(48), ts, pow_limit, profile, bytes(48))
-        t = t_header(c, 0, 0, bytes(48), merkle_root([block_id(m)]), merkle_root([]), EMPTY_STATE, bytes(48), 0,
+        t = t_header(c, 0, 0, bytes(48), merkle_root([block_id(m)]), merkle_root([]), GENESIS_STATE, bytes(48), 0,
                      aux_root(empty_aux))
         out.append((net, block_id(m), tblock_id(t)))
     return out

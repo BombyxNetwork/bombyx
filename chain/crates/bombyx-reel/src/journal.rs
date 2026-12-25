@@ -5,7 +5,6 @@ use crate::{
 };
 use bombyx_primitives::{Hash32, tagged_hash32};
 use bombyx_tx::Transaction;
-use bombyx_vm::program_id;
 use bombyx_wallet::{Result, idl::Idl, parse_id, rpc};
 use bombyxd::contract;
 use serde::{Deserialize, Serialize};
@@ -347,5 +346,5 @@ impl Journal {
 }
 
 fn deployed(tx: &Transaction) -> Option<String> {
-    matches!(tx, Transaction::Deploy { .. }).then(|| program_id(&tx.txid(), 0).to_string())
+    tx.deployed_program().map(|p| p.to_string())
 }

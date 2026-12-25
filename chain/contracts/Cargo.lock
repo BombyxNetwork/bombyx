@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "bombyx-contract"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-contract-macros",
 ]
 
 [[package]]
 name = "bombyx-contract-macros"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -47,6 +47,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombyx-example-testtokens"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
 name = "bombyx-example-token"
 version = "0.1.0"
 dependencies = [
@@ -55,6 +62,13 @@ dependencies = [
 
 [[package]]
 name = "bombyx-example-vault"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
+name = "bombyx-std-airdrop"
 version = "0.1.0"
 dependencies = [
  "bombyx-contract",
@@ -76,6 +90,13 @@ dependencies = [
 
 [[package]]
 name = "bombyx-std-multisig"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
+name = "bombyx-std-wbomx"
 version = "0.1.0"
 dependencies = [
  "bombyx-contract",

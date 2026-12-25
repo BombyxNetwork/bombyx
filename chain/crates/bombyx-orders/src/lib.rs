@@ -150,7 +150,7 @@ pub fn creates_order_outputs(tx: &Transaction) -> bool {
     tx.outputs().iter().any(|o| match o.lock {
         Lock::Escrow(_) => true,
         Lock::Bond(b) => b.order.is_some(),
-        Lock::Pay(_) => false,
+        Lock::Pay(_) | Lock::Timed(_) => false,
     })
 }
 

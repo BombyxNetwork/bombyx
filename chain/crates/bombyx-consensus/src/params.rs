@@ -1,6 +1,8 @@
 use bombyx_crypto::Address;
 use bombyx_primitives::{AsertParams, Target, U256, domain, tagged_hash32};
-use bombyx_tx::ChainId;
+use bombyx_primitives::Amount;
+use bombyx_primitives::reward::ERA_BLOCKS;
+use bombyx_tx::{ChainId, Lock, TimedLock, TxOut};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsensusParams {
@@ -17,6 +19,7 @@ pub struct ConsensusParams {
     pub max_future_secs: u64,
     pub dev_fund: Address,
     pub ledger: LedgerParams,
+    pub genesis_allocation: Vec<TxOut>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,7 @@ impl ConsensusParams {
             max_future_secs: 2 * 60 * 60,
             dev_fund: Address(tagged_hash32(domain::DEV_FUND, b"bombyx-devnet")),
             ledger: LedgerParams::DEFAULT,
+            genesis_allocation: Vec::new(),
         }
     }
 
@@ -103,4 +107,21 @@ impl ConsensusParams {
             ..base
         }
     }
+}
+
+pub const VESTING_MONTH: u64 = ERA_BLOCKS / 12;
+
+pub fn vesting(total: Amount, address: Address, cliff: u64, months: u64) -> Option<Vec<TxOut>> {
+    let total = total.atoms();
+    let n = usize::try_from(months).ok().filter(|n| *n > 0)?;
+    let each = total / months;
+    let last = each.checked_add(total % months)?;
+    (1..=months)
+        .map(|k| {
+            let unlock = VESTING_MONTH.checked_mul(k)?.checked_add(cliff)?;
+            let value = Amount::from_atoms(if k == months { last } else { each }).ok().filter(|v| *v != Amount::ZERO)?;
+            Some(TxOut { value, lock: Lock::Timed(TimedLock { address, unlock }) })
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|v| v.len() == n)
 }

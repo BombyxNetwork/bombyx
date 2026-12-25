@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bombyx_crypto::{Address, SIGNATURE_LEN, Signature, SpendPolicy, policy::{MAX_KEYS, MAX_POLICY_LEN}};
-use bombyx_primitives::{Amount, AmountError, Hash48, domain, tagged_hash};
+use bombyx_primitives::{Amount, AmountError, Hash32, Hash48, domain, tagged_hash};
 
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::contract::{CallBody, MAX_CODE_BYTES};
@@ -129,6 +129,12 @@ pub struct TxIn {
     pub witness: Witness,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Salt {
+    pub authority: Address,
+    pub salt: Hash32,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Transaction {
@@ -141,7 +147,7 @@ pub enum Transaction {
         funding: Vec<TxIn>,
         outputs: Vec<TxOut>,
     },
-    Deploy { funding: Vec<TxIn>, code: Vec<u8>, outputs: Vec<TxOut> },
+    Deploy { funding: Vec<TxIn>, code: Vec<u8>, salt: Option<Salt>, outputs: Vec<TxOut> },
     Call { funding: Vec<TxIn>, call: CallBody, outputs: Vec<TxOut> },
 }
 
@@ -302,12 +308,20 @@ impl Transaction {
                 }
                 write_outputs(&mut w, outputs);
             }
-            Self::Deploy { funding, code, outputs } => {
+            Self::Deploy { funding, code, salt, outputs } => {
                 w.u8(KIND_DEPLOY).count(funding.len());
                 for i in funding {
                     write_prev(&mut w, &i.prev);
                 }
                 w.bytes(code);
+                match salt {
+                    None => {
+                        w.u8(0);
+                    }
+                    Some(s) => {
+                        w.u8(1).id(&s.authority.0).id(&s.salt);
+                    }
+                }
                 write_outputs(&mut w, outputs);
             }
             Self::Call { funding, call, outputs } => {
@@ -385,8 +399,9 @@ impl Transaction {
             KIND_DEPLOY => {
                 let prevs = read_prevs(r)?;
                 let code = r.bytes("code", MAX_CODE_BYTES)?.to_vec();
+                let salt = if read_flag(r)? { Some(Salt { authority: Address(r.id()?), salt: r.id()? }) } else { None };
                 let outputs = read_outputs(r, MAX_OUTPUTS)?;
-                Ok(Self::Deploy { funding: read_witnesses(r, prevs)?, code, outputs })
+                Ok(Self::Deploy { funding: read_witnesses(r, prevs)?, code, salt, outputs })
             }
             KIND_CALL => {
                 let prevs = read_prevs(r)?;
@@ -395,6 +410,14 @@ impl Transaction {
                 Ok(Self::Call { funding: read_witnesses(r, prevs)?, call, outputs })
             }
             _ => Err(DecodeError::Invalid("tx kind").into()),
+        }
+    }
+
+    pub fn deployed_program(&self) -> Option<Hash32> {
+        match self {
+            Self::Deploy { salt: Some(s), code, .. } => Some(bombyx_primitives::program_id_salted(&s.authority.0, &s.salt, code)),
+            Self::Deploy { salt: None, .. } => Some(bombyx_primitives::program_id(&self.txid(), 0)),
+            _ => None,
         }
     }
 
@@ -413,7 +436,9 @@ impl Transaction {
         }
         let total = Amount::sum(outs.iter().map(|o| o.value))?;
         match self {
-            Self::Coinbase { .. } if !outs.iter().all(|o| o.lock.is_pay()) => return Err(TxError::CoinbaseLock),
+            Self::Coinbase { height, .. } if !outs.iter().all(|o| o.lock.is_pay() || (*height == 0 && o.lock.unlock_height().is_some())) => {
+                return Err(TxError::CoinbaseLock);
+            }
             Self::Transfer { inputs, .. } if inputs.is_empty() => return Err(TxError::NoInputs),
             Self::Deploy { funding, .. } | Self::Call { funding, .. } if funding.is_empty() => return Err(TxError::NoInputs),
             _ if contract && !outs.iter().all(|o| o.lock.is_pay()) => return Err(TxError::ContractLock),

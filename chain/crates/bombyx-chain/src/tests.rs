@@ -413,8 +413,8 @@ fn locator_and_ids_after() {
 fn state_root_must_match() {
     let c = chain();
     let good = extend(&c, &addr(&kp(3)), vec![]);
-    assert_eq!(good.header.state_root, bombyx_primitives::state_empty());
-    assert_eq!(c.state_root().unwrap(), bombyx_primitives::state_empty());
+    assert_eq!(good.header.state_root, bombyx_vm::system::genesis_state_root());
+    assert_eq!(c.state_root().unwrap(), bombyx_vm::system::genesis_state_root());
     let mut t = next_t(&c, vec![mine_m(&c, &addr(&kp(3)))], vec![]).unwrap();
     t.header.state_root = Hash48([7; 48]);
     let bad = resign(t);
@@ -1175,4 +1175,75 @@ fn later_inputs_in_the_same_tx_and_block_reference_the_registration() {
     assert_eq!(blk.txs[0], x);
     assert!(blk.txs[1].signed_inputs()[0].witness.is_reference());
     assert_eq!(c.policy(&addr(&b)).unwrap().map(|(_, h)| h), Some(blk.header.ledger_height));
+}
+
+#[test]
+fn genesis_allocation_and_timed_outputs() {
+    use bombyx_tx::{Lock, TimedLock};
+    let (a, b, m) = (kp(1), kp(2), kp(3));
+    let timed = TxOut { value: amt(2_000_000_000), lock: Lock::Timed(TimedLock { address: addr(&b), unlock: 5 }) };
+    let p = bombyx_consensus::ConsensusParams { genesis_allocation: vec![TxOut::pay(amt(1_000_000_000), addr(&a)), timed.clone()], ..params() };
+    let c = chain_with(p.clone());
+    assert_ne!(c.genesis_id(), chain().genesis_id());
+    let g = bombyx_consensus::genesis_block(&p).txs.swap_remove(0);
+    assert_eq!(c.tx_by_id(&g.txid()).unwrap(), Some((g.clone(), 0)));
+    assert_eq!(balance(&c, &addr(&a)), 1_000_000_000);
+    assert_eq!(c.spendable(&addr(&b), 1).unwrap(), vec![]);
+    let locked = c.timed_for(&addr(&b)).unwrap();
+    assert_eq!(locked, vec![(OutPoint { txid: g.txid(), index: 1 }, crate::UtxoEntry { out: timed.clone(), height: 0, coinbase: false })]);
+
+    let early = pay(&c, &a, &addr(&m), 100_000_000, 10_000);
+    extend(&c, &addr(&m), vec![early]);
+    assert_eq!(balance(&c, &addr(&m)), 100_000_000);
+
+    let op = locked[0].0;
+    let spend = |c: &Chain| {
+        build_signed_transfer(&c.params().chain_id, &[(op, timed.clone(), &b)], vec![TxOut::pay(amt(1_999_990_000), addr(&a))]).unwrap()
+    };
+    let relock = build_signed_transfer(
+        &c.params().chain_id,
+        &[c.spendable(&addr(&a), mh(&c) + 1).unwrap()[0].clone()].map(|(op, e)| (op, e.out, &a)),
+        vec![TxOut { value: amt(899_980_000), lock: Lock::Timed(TimedLock { address: addr(&m), unlock: 1_000 }) }],
+    )
+    .unwrap();
+    extend(&c, &addr(&m), vec![relock.clone()]);
+    assert_eq!(c.timed_for(&addr(&m)).unwrap().len(), 1);
+    while mh(&c) < 3 {
+        extend(&c, &addr(&m), vec![]);
+    }
+    let (err, injected) = template_and_injected(&c, &addr(&m), spend(&c));
+    assert_eq!(err, ChainError::Locked { tx: 1 });
+    assert_eq!(c.accept_tblock(&injected, NOW).unwrap_err(), ChainError::Locked { tx: 1 });
+    extend(&c, &addr(&m), vec![]);
+    assert_eq!(mh(&c), 4);
+    extend(&c, &addr(&m), vec![spend(&c)]);
+    assert_eq!(c.timed_for(&addr(&b)).unwrap(), vec![]);
+    assert_eq!(c.utxo(&op).unwrap(), None);
+
+    let (before, ..) = c.index_snapshot(false);
+    let (after, ..) = c.index_snapshot(true);
+    assert_eq!(before, after);
+    assert_eq!(c.index_snapshot(false), c.index_snapshot(true));
+}
+
+#[test]
+fn coinbase_may_carry_timed_outputs_only_at_genesis() {
+    use bombyx_tx::{Lock, TimedLock, TxError};
+    let out = TxOut { value: amt(5), lock: Lock::Timed(TimedLock { address: addr(&kp(1)), unlock: 9 }) };
+    assert!(Transaction::Coinbase { height: 0, outputs: vec![out.clone()] }.check_sanity().is_ok());
+    assert_eq!(Transaction::Coinbase { height: 1, outputs: vec![out] }.check_sanity(), Err(TxError::CoinbaseLock));
+}
+
+#[test]
+fn vesting_splits_monthly_after_cliff() {
+    use bombyx_consensus::{VESTING_MONTH, vesting};
+    use bombyx_tx::{Lock, TimedLock};
+    let a = addr(&kp(1));
+    let v = vesting(amt(1_000), a, 7, 3).unwrap();
+    let got: Vec<_> = v.iter().map(|o| (o.value.atoms(), o.lock.clone())).collect();
+    let t = |k: u64| Lock::Timed(TimedLock { address: a, unlock: 7 + k * VESTING_MONTH });
+    assert_eq!(got, vec![(333, t(1)), (333, t(2)), (334, t(3))]);
+    assert_eq!(VESTING_MONTH, 21_900);
+    assert_eq!(vesting(amt(2), a, 0, 3), None);
+    assert_eq!(vesting(amt(2), a, 0, 0), None);
 }

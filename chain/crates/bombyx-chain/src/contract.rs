@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use bombyx_primitives::{Amount, Hash32, MAX_AMOUNT};
 use bombyx_tx::{CallBody, Transaction, TxOut};
 use bombyx_crypto::Address;
-use bombyx_vm::{Account, Call, Env, Failure, Meta, Slot, deploy_deposit, execute, loader_id, min_balance, program_id, program_meta_id};
+use bombyx_vm::{Account, Call, Env, Failure, Meta, Slot, deploy_deposit, execute, loader_id, min_balance, program_meta_id};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::chain::ChainError;
@@ -105,7 +105,8 @@ pub(crate) fn run(ov: &mut Overlay<'_>, ti: usize, tx: &Transaction, spent: &[Ut
     match tx {
         Transaction::Deploy { code, .. } => {
             let authority = spent.first().and_then(|e| e.out.lock.signer());
-            if deploy(ov, program_id(&tx.txid(), 0), code, authority)? {
+            let id = tx.deployed_program().ok_or_else(|| internal("deploy id"))?;
+            if deploy(ov, id, code, authority)? {
                 return Ok((receipt(true, 0, vec![], vec![]), 0));
             }
             let refund = spent.first().and_then(|e| e.out.lock.signer()).ok_or_else(|| internal("refund address"))?;

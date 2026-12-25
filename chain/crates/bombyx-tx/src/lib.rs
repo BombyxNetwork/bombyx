@@ -9,10 +9,10 @@ pub mod tx;
 
 pub use codec::DecodeError;
 pub use contract::{AccountMeta, CallBody, Deposit};
-pub use lock::{BondLock, Closing, EscrowLock, Lock, OrderTerms, Pending};
+pub use lock::{BondLock, Closing, EscrowLock, Lock, OrderTerms, Pending, TimedLock};
 pub use order::{Authorization, BatchAuth, OrderAction, Party, Receipt};
 pub use sighash::{SighashError, sighash};
-pub use tx::{ChainId, OutPoint, Transaction, TxError, TxIn, TxOut, Witness};
+pub use tx::{ChainId, OutPoint, Salt, Transaction, TxError, TxIn, TxOut, Witness};
 
 use bombyx_crypto::{Address, Keypair, MlDsaError, Signature, SpendPolicy, Threshold};
 use bombyx_primitives::Hash48;
@@ -441,6 +441,7 @@ mod tests {
         let deploy = Transaction::Deploy {
             funding: funding.clone(),
             code: b"\0asm\x01\0\0\0".to_vec(),
+            salt: Some(crate::Salt { authority: Address(Hash32([0x45; 32])), salt: Hash32([0x46; 32]) }),
             outputs: vec![TxOut::pay(amt(500), Address(Hash32([0x41; 32])))],
         };
         let call = Transaction::Call {
@@ -470,7 +471,7 @@ mod tests {
     fn contract_tx_vectors() {
         let (deploy, call, call_min) = contract_samples();
         for (tx, len, txid) in [
-            (&deploy, 159, "71eddaee4af74bccd0873a3aa15f438e25cb62f0ca54b021fe102be75dfa442c24128aa9aa7c20e9a02ea0758e452791"),
+            (&deploy, 224, "e003e634edb44176e52b30739fa9929eabad2268a183e9473cded3c428d18abe1511c2b66499f3d1ac61d54f109af89a"),
             (&call, 282, "f1da7cfd09f59d52ea7b2344cbeaf7219960ad55568e17810e3959b1b744793998b86f3d586794f5b18c43020a469b2d"),
             (&call_min, 111, "fc9d72867178968d85414d0cc1d9db61e64b5ae296778dba1d8e40b3a4f78c38210496e876b5f0747581eca71dc97ab8"),
         ] {

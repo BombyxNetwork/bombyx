@@ -108,7 +108,7 @@ order = bytes([1, 2]) + prev(h48(0x31), 0) + b"\x01" + prev(h48(0x32), 1) + b"\x
 order_spent = [pay(50, h32(0x35))]
 
 funding = [prev(h48(0x31), 2), prev(h48(0x32), 0)]
-deploy = bytes([1, 3]) + lst(funding) + byts(b"\x00asm\x01\x00\x00\x00") + lst([pay(500, h32(0x41))])
+deploy = bytes([1, 3]) + lst(funding) + byts(b"\x00asm\x01\x00\x00\x00") + b"\x01" + h32(0x45) + h32(0x46) + lst([pay(500, h32(0x41))])
 call_body = (h32(0x50)
              + lst([h32(0x51) + b"\x01", h32(0x52) + b"\x00"])
              + byts(b"hello")

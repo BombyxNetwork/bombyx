@@ -60,9 +60,11 @@ pub mod escrow {
         emit!(ctx, CreatedEvent { offer: oid, maker, give_amount, want_amount })
     }
 
-    pub fn take(ctx: &Ctx, accounts: &mut Take) -> Result {
+    pub fn take(ctx: &Ctx, accounts: &mut Take, give_amount: u64, want_amount: u64) -> Result {
         let Take { offer, token_program, holder, taker_dst } = accounts;
+        token_program.expect_id(&offer.program)?;
         require!(offer.expiry == 0 || ctx.height() <= offer.expiry, Error::BAD_TIMING);
+        require!(offer.want_amount == want_amount, EscrowError::TermsChanged);
         if offer.want_kind == WANT_BOMX {
             let paid = offer.balance().checked_sub(OFFER_MIN).ok_or(Error::INSUFFICIENT)?;
             require!(paid >= offer.want_amount, Error::INSUFFICIENT);
@@ -72,6 +74,7 @@ pub mod escrow {
             brc1_transfer(ctx, *token_program, src, maker_dst, offer.want_amount, None)?;
         }
         let amount = settle(ctx, offer, *token_program, *holder, *taker_dst)?;
+        require!(amount >= give_amount, EscrowError::TermsChanged);
         emit!(ctx, TakenEvent { offer: offer.id(), taker_dst: taker_dst.id(), amount })?;
         let maker = offer.maker;
         offer.close_withdraw(&maker)
@@ -79,6 +82,7 @@ pub mod escrow {
 
     pub fn cancel(ctx: &Ctx, accounts: &mut Cancel) -> Result {
         let Cancel { offer, token_program, holder, maker_dst } = accounts;
+        token_program.expect_id(&offer.program)?;
         if offer.expiry == 0 || ctx.height() <= offer.expiry {
             ctx.require_signer(&offer.maker)?;
         }
@@ -142,6 +146,11 @@ pub mod escrow {
     pub struct CanceledEvent {
         pub offer: Id,
         pub amount: u64,
+    }
+
+    #[error_code]
+    pub enum EscrowError {
+        TermsChanged,
     }
 }
 
