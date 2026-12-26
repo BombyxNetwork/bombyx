@@ -196,7 +196,7 @@ pub(crate) enum Local {
     Info { reply: Reply<Info> },
     Peers { reply: Reply<PeersInfo> },
     Tx { txid: Hash48, reply: Reply<Result<Option<ChainTx>, String>> },
-    Utxos { addr: Address, reply: Reply<Result<(u64, UtxoList), String>> },
+    Utxos { addr: Address, timed: bool, reply: Reply<Result<(u64, UtxoList), String>> },
     Policy { addr: Address, reply: Reply<Result<Option<(SpendPolicy, u64)>, String>> },
     AddrTxs { addr: Address, before: Option<(u64, u32)>, limit: usize, reply: Reply<Result<Vec<bombyx_chain::AddrTx>, String>> },
     AddrsUsed { addrs: Vec<Address>, reply: Reply<Result<Vec<bool>, String>> },
@@ -1021,9 +1021,13 @@ impl Core {
             Local::Tx { txid, reply } => {
                 let _ = reply.send(self.chain_tx(&txid).map_err(|e| e.to_string()));
             }
-            Local::Utxos { addr, reply } => {
+            Local::Utxos { addr, timed, reply } => {
                 let r = self.chain.tip().and_then(|(_, t)| {
-                    let v = self.chain.utxos_for(&addr)?;
+                    let mut v = self.chain.utxos_for(&addr)?;
+                    if timed {
+                        let due = |e: &UtxoEntry| e.out.lock.unlock_height().is_some_and(|u| u <= t.mining_height);
+                        v.extend(self.chain.timed_for(&addr)?.into_iter().filter(|(_, e)| due(e)));
+                    }
                     Ok((t.ledger_height, v.into_iter().filter(|(op, _)| !self.mempool.spends(op)).collect()))
                 });
                 let _ = reply.send(r.map_err(|e| e.to_string()));
@@ -1365,8 +1369,8 @@ impl NodeHandle {
         self.request(|reply| Local::Tx { txid, reply })?
     }
 
-    pub fn utxos(&self, addr: Address) -> Result<(u64, UtxoList), String> {
-        self.request(|reply| Local::Utxos { addr, reply })?
+    pub fn utxos(&self, addr: Address, timed: bool) -> Result<(u64, UtxoList), String> {
+        self.request(|reply| Local::Utxos { addr, timed, reply })?
     }
 
     pub fn policy(&self, addr: Address) -> Result<Option<(SpendPolicy, u64)>, String> {

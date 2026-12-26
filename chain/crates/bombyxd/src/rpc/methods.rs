@@ -157,7 +157,7 @@ pub const METHODS: &[(&str, &[&str], Handler)] = &[
     ("getblockheader", &["block"], getblockheader),
     ("gettx", &["txid"], gettx),
     ("txstatus", &["txid", "hex"], txstatus),
-    ("getutxos", &["address"], getutxos),
+    ("getutxos", &["address", "timed"], getutxos),
     ("getpolicy", &["address"], getpolicy),
     ("getaddresstxs", &["address", "before", "limit"], getaddresstxs),
     ("addressesused", &["addresses"], addressesused),
@@ -406,17 +406,22 @@ fn txstatus(svc: &Service, p: &Params<'_>) -> RpcResult {
 
 fn getutxos(svc: &Service, p: &Params<'_>) -> RpcResult {
     let addr = p.address(svc, 0)?;
-    let (_, utxos) = svc.node.utxos(addr).map_err(node_err)?;
+    let timed = p.opt(1).map(|v| v.as_bool().ok_or_else(|| RpcError::params("timed must be a boolean"))).transpose()?.unwrap_or(false);
+    let (_, utxos) = svc.node.utxos(addr, timed).map_err(node_err)?;
     Ok(utxos
         .iter()
         .map(|(op, e)| {
-            json!({
+            let mut u = json!({
                 "txid": op.txid.to_string(),
                 "index": op.index,
                 "amount": atoms(e.out.value.atoms()),
                 "mining_height": e.height,
                 "coinbase": e.coinbase,
-            })
+            });
+            if let Some(h) = e.out.lock.unlock_height() {
+                u["unlock"] = json!(h);
+            }
+            u
         })
         .collect())
 }

@@ -1,0 +1,16 @@
+[package]
+name = "bombyx-webx"
+description = "Deterministic web article extraction for Bombyx tool orders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+html5ever = "=0.40.1"
+serde_json = "1"
+
+[lints]
+workspace = true

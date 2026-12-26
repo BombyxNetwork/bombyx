@@ -580,6 +580,41 @@ mod tests {
     }
 
     #[test]
+    fn spends_due_timed_outputs() {
+        use bombyx_tx::{Lock, TimedLock, TxOut};
+        let t = TestNode::new("wallet-timed", &[]);
+        let k = bombyx_crypto::Keypair::from_seed(&[7; 32]);
+        let a = bombyx_wallet::address_of(&k);
+        let x = 3 * bombyx_primitives::ATOMS_PER_BOMX;
+        let timed = |unlock| TxOut { value: Amount::from_atoms(x).unwrap(), lock: Lock::Timed(TimedLock { address: a, unlock }) };
+        let fund = t.send_from_faucet(vec![timed(1), timed(u64::MAX)]);
+        t.confirm(&fund);
+        let fid = fund.txid().to_string();
+        let addr = a.0.to_string();
+        assert_eq!(t.rpc.call("getutxos", serde_json::json!([addr])).unwrap(), serde_json::json!([]));
+        let due = t.rpc.call("getutxos", serde_json::json!({"address": addr, "timed": true})).unwrap();
+        let mh = due[0]["mining_height"].clone();
+        let want = serde_json::json!([{"txid": fid, "index": 0, "amount": x.to_string(), "mining_height": mh, "coinbase": false, "unlock": 1}]);
+        assert_eq!(due, want);
+        assert!(t.rpc.call("getutxos", serde_json::json!([addr, 1])).is_err());
+
+        let coins = spendable(&t.rpc, a).unwrap();
+        assert_eq!(coins.len(), 1);
+        assert_eq!(coins[0].1, timed(1));
+        let to = Address(bombyx_primitives::Hash32([0x66; 32]));
+        let amount = Amount::from_atoms(x / 2).unwrap();
+        let signed: Vec<_> = coins.iter().map(|(op, o)| (*op, o.clone(), &k)).collect();
+        let (tx, fee) = build_payment(&t.n.params().chain_id, &signed, &Default::default(), to, amount, None, a).unwrap();
+        submit_tx(&t.rpc, &tx).unwrap();
+        assert_eq!(t.rpc.call("getutxos", serde_json::json!([addr, true])).unwrap(), serde_json::json!([]));
+        t.confirm(&tx);
+        assert_eq!(bal(&t, to), amount.atoms());
+        assert_eq!(bal(&t, a), x - amount.atoms() - fee.atoms());
+        let left = t.rpc.call("getutxos", serde_json::json!([addr, true])).unwrap();
+        assert!(left.as_array().unwrap().iter().all(|u| u.get("unlock").is_none()));
+    }
+
+    #[test]
     fn keystore_receive_send_restore() {
         let t = TestNode::new("wallet", &[]);
         let p = t.n.params().clone();

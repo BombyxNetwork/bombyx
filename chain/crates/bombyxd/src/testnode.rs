@@ -111,11 +111,15 @@ impl TestNode {
     }
 
     pub fn pay_from_faucet(&self, outs: &[(Address, Amount)]) -> Transaction {
+        self.send_from_faucet(outs.iter().map(|(a, x)| TxOut::pay(*x, *a)).collect())
+    }
+
+    pub fn send_from_faucet(&self, mut v: Vec<TxOut>) -> Transaction {
         let f = faucet();
         let me = address_of(&f);
         let mut need = Amount::from_atoms(FAUCET_FEE).unwrap();
-        for (_, x) in outs {
-            need = need.checked_add(*x).unwrap();
+        for o in &v {
+            need = need.checked_add(o.value).unwrap();
         }
         let mut coins = self.n.spendable(me).unwrap();
         coins.sort_by_key(|(_, e)| std::cmp::Reverse(e.out.value));
@@ -128,7 +132,6 @@ impl TestNode {
             picked.push((op, e.out, &f));
         }
         assert!(have >= need, "faucet has {have}, needs {need}");
-        let mut v: Vec<TxOut> = outs.iter().map(|(a, x)| TxOut::pay(*x, *a)).collect();
         v.push(TxOut::pay(have.checked_sub(need).unwrap(), me));
         let tx = build_signed_transfer(&self.n.params().chain_id, &picked, v).unwrap();
         self.n.submit_tx(tx.clone()).unwrap();

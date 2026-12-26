@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use bombyx_tx::{OutPoint, TxOut};
+use bombyx_tx::{Lock, OutPoint, TimedLock, TxOut};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -419,10 +419,14 @@ pub fn tx_check(rpc: &Rpc, tx: &bombyx_tx::Transaction) -> Result<TxCheck> {
 }
 
 pub fn spendable(rpc: &Rpc, a: Address) -> Result<Vec<(OutPoint, TxOut)>> {
-    let v = rpc.call("getutxos", json!([a.0.to_string()]))?;
+    let v = rpc.call("getutxos", json!([a.0.to_string(), true]))?;
     let mut coins = Vec::new();
     for u in v.as_array().ok_or("getutxos: expected array")? {
-        coins.push((outpoint_at(u)?, TxOut::pay(atoms_at(u, "amount")?, a)));
+        let lock = match u.get("unlock") {
+            None => Lock::Pay(a),
+            Some(h) => Lock::Timed(TimedLock { address: a, unlock: h.as_u64().ok_or("getutxos: bad unlock")? }),
+        };
+        coins.push((outpoint_at(u)?, TxOut { value: atoms_at(u, "amount")?, lock }));
     }
     coins.sort_by_key(|(_, o)| std::cmp::Reverse(o.value));
     Ok(coins)
