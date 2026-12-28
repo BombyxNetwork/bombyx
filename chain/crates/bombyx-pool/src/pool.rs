@@ -13,6 +13,7 @@ use bombyx_wallet::rpc::{Rpc, TipWatch};
 use bombyx_wallet::Result;
 
 use crate::store::{BlockRecord, BlockStatus, HASHRATE_WINDOW_SECS, Recorded, Share, Store, WorkerName};
+use crate::vardiff::{Vardiff, VardiffConfig};
 
 pub const TIP_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub const JOB_REFRESH_SECS: u64 = 30;
@@ -29,6 +30,7 @@ pub struct Config {
     pub share_shift: u32,
     pub fee_bps: u64,
     pub window_factor: u64,
+    pub vardiff: VardiffConfig,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +86,7 @@ pub struct Pool {
     verifier: Box<dyn WorkVerifier>,
     plain: Option<Box<dyn PlainShareBackend>>,
     jobs: Mutex<Jobs>,
+    vardiff: Mutex<Vardiff>,
     tips: TipWatch,
 }
 
@@ -131,12 +134,14 @@ impl Pool {
         if cfg.window_factor == 0 {
             return Err("window_factor must be ≥ 1".into());
         }
+        cfg.vardiff.check()?;
         let i = node_info(&cfg.rpc)?;
         let tips = TipWatch::start(cfg.rpc.clone());
         let chain = ChainId::from_network(&i.network);
         let net = bombyx_crypto::NetClass::of(&i.network)?;
         let jobs = Jobs { list: VecDeque::new(), tip: Hash48::ZERO, mined: 0, best: 0, best_changed_at: 0, refetch: true, checked_at: None };
-        Ok(Self { cfg, chain, network: i.network, net, maturity, store, verifier, plain: None, jobs: Mutex::new(jobs), tips })
+        let vardiff = Mutex::new(Vardiff::new(cfg.vardiff));
+        Ok(Self { cfg, chain, network: i.network, net, maturity, store, verifier, plain: None, jobs: Mutex::new(jobs), vardiff, tips })
     }
 
     pub fn with_plain(mut self, backend: Box<dyn PlainShareBackend>) -> Self {
@@ -146,6 +151,27 @@ impl Pool {
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Jobs>> {
         self.jobs.lock().map_err(|_| "pool jobs poisoned".to_string())
+    }
+
+    fn vardiff_lock(&self) -> Result<std::sync::MutexGuard<'_, Vardiff>> {
+        self.vardiff.lock().map_err(|_| "pool vardiff poisoned".to_string())
+    }
+
+    pub fn job_for(&self, who: Option<(Address, WorkerName)>, now: u64) -> Result<(Job, u32)> {
+        let mut job = self.job(now)?;
+        let shift = match who {
+            Some((miner, worker)) => self.vardiff_lock()?.job_shift(miner, worker, self.cfg.share_shift, now),
+            None => self.cfg.share_shift,
+        };
+        job.share_target = share_target(job.header.target, shift);
+        Ok((job, shift))
+    }
+
+    pub fn worker_shift(&self, miner: &Address, worker: &WorkerName) -> u32 {
+        self.vardiff
+            .lock()
+            .map(|v| v.current_shift(miner, worker, self.cfg.share_shift))
+            .unwrap_or(self.cfg.share_shift)
     }
 
     pub fn job(&self, now: u64) -> Result<Job> {
@@ -205,34 +231,58 @@ impl Pool {
             }
             job
         };
-        let (is_block, plain) = if cert.version == SHARE_PLAIN {
+        let (cur_shift, grace_shift) = self.vardiff_lock()?.accepted_shifts(&miner, &worker, self.cfg.share_shift, now);
+        let cur_target = share_target(job.header.target, cur_shift);
+        let (is_block, plain, matched_target) = if cert.version == SHARE_PLAIN {
             let Some(backend) = self.plain.as_deref() else {
                 return Ok(Err(Reject::Invalid("plain shares not accepted by this pool".into())));
             };
-            match verify_plain_share(backend, &header, &cert.proof, job.share_target) {
-                Ok(v) => (v.is_block, Some(v)),
-                Err(WorkError::Target) => return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target)))),
+            match verify_plain_share(backend, &header, &cert.proof, cur_target) {
+                Ok(v) => (v.is_block, Some(v), cur_target),
+                Err(WorkError::Target) => {
+                    if let Some(prev_shift) = grace_shift {
+                        let prev_target = share_target(job.header.target, prev_shift);
+                        match verify_plain_share(backend, &header, &cert.proof, prev_target) {
+                            Ok(v) => (v.is_block, Some(v), prev_target),
+                            Err(WorkError::Target) => return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target)))),
+                            Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
+                        }
+                    } else {
+                        return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target))));
+                    }
+                }
                 Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
             }
         } else {
-            let is_block = match self.verifier.verify(&header, &cert) {
-                Ok(()) => true,
-                Err(WorkError::Target) => match self.verifier.verify_share(&header, &cert, job.share_target) {
-                    Ok(()) => false,
+            match self.verifier.verify(&header, &cert) {
+                Ok(()) => (true, None, cur_target),
+                Err(WorkError::Target) => match self.verifier.verify_share(&header, &cert, cur_target) {
+                    Ok(()) => (false, None, cur_target),
+                    Err(WorkError::Target) => {
+                        if let Some(prev_shift) = grace_shift {
+                            let prev_target = share_target(job.header.target, prev_shift);
+                            match self.verifier.verify_share(&header, &cert, prev_target) {
+                                Ok(()) => (false, None, prev_target),
+                                Err(e) => return Ok(Err(Reject::Invalid(format!("share: {e}")))),
+                            }
+                        } else {
+                            return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target))));
+                        }
+                    }
                     Err(e) => return Ok(Err(Reject::Invalid(format!("share: {e}")))),
                 },
                 Err(e) => return Ok(Err(Reject::Invalid(format!("certificate: {e}")))),
-            };
-            (is_block, None)
+            }
         };
         let mut dedup = [0u8; 96];
         dedup[..48].copy_from_slice(id.as_bytes());
         dedup[48..].copy_from_slice(header.statement_commitment.as_bytes());
-        let share = Share { miner, work: block_work(job.share_target), time: now, height: header.height, worker };
+        let share = Share { miner, work: block_work(matched_target), time: now, height: header.height, worker };
         let seq = match self.store.record_share(&dedup, &share)? {
             Recorded::Accepted { seq } => seq,
             Recorded::Duplicate => return Ok(Err(Reject::Duplicate)),
         };
+        let _ = self.vardiff_lock()?.record_share(&miner, &worker, self.cfg.share_shift, now);
         if !is_block {
             return Ok(Ok(Accepted::Share { seq }));
         }

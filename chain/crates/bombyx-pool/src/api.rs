@@ -186,6 +186,7 @@ fn params(uri: &Uri) -> std::collections::HashMap<String, String> {
 
 async fn info(State(app): State<Arc<App>>) -> Response {
     let p = &app.pool;
+    let vd = p.cfg.vardiff;
     ok(&json!({
         "pool": p.cfg.address.0.to_string(),
         "pool_address": p.cfg.address.to_text(p.net),
@@ -194,19 +195,46 @@ async fn info(State(app): State<Arc<App>>) -> Response {
         "share_shift": p.cfg.share_shift,
         "fee_bps": p.cfg.fee_bps,
         "window_factor": p.cfg.window_factor,
+        "vardiff": {
+            "enabled": vd.enabled,
+            "target_secs": vd.target_secs,
+            "min_shift": vd.min_shift,
+            "max_shift": vd.max_shift,
+        },
     }))
 }
 
-async fn job(State(app): State<Arc<App>>) -> Response {
-    blocking(move || match app.pool.job(now()) {
-        Ok(j) => ok(&json!({
-            "id": j.id().to_string(),
-            "height": j.header.height,
-            "header_hex": hex::encode(j.header.encode()),
-            "reward_atoms": atoms(j.coinbase),
-            "share_target": hex::encode(j.share_target.to_big_endian()),
-        })),
-        Err(e) => fail(StatusCode::BAD_GATEWAY, e),
+fn job_params(query: Option<&str>, net: bombyx_crypto::NetClass) -> Result<Option<(Address, WorkerName)>, String> {
+    let mut addr: Option<Address> = None;
+    let mut worker: Option<WorkerName> = None;
+    for kv in query.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
+        match kv.split_once('=') {
+            Some(("address", v)) if !v.is_empty() => addr = Some(parse_user_address(v, net)?),
+            Some(("worker", v)) if !v.is_empty() => worker = Some(WorkerName::parse(v)?),
+            Some(("address", "")) | Some(("worker", "")) => {}
+            _ => return Err(format!("unknown query parameter {kv:?}")),
+        }
+    }
+    Ok(addr.map(|a| (a, worker.unwrap_or_else(|| WorkerName::parse("web").unwrap_or_default()))))
+}
+
+async fn job(State(app): State<Arc<App>>, uri: Uri) -> Response {
+    blocking(move || {
+        let who = match job_params(uri.query(), app.pool.net) {
+            Ok(v) => v,
+            Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+        };
+        match app.pool.job_for(who, now()) {
+            Ok((j, shift)) => ok(&json!({
+                "id": j.id().to_string(),
+                "height": j.header.height,
+                "header_hex": hex::encode(j.header.encode()),
+                "reward_atoms": atoms(j.coinbase),
+                "share_target": hex::encode(j.share_target.to_big_endian()),
+                "share_shift": shift,
+            })),
+            Err(e) => fail(StatusCode::BAD_GATEWAY, e),
+        }
     })
     .await
 }
@@ -224,10 +252,14 @@ fn worker_of(query: Option<&str>) -> Result<WorkerName, String> {
 
 fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u64) -> Response {
     match pool.submit_share(who, worker, body, t) {
-        Ok(Ok(Accepted::Share { seq })) => ok(&json!({"result": "share", "seq": seq})),
+        Ok(Ok(Accepted::Share { seq })) => {
+            let next_shift = pool.worker_shift(&who, &worker);
+            ok(&json!({"result": "share", "seq": seq, "next_share_shift": next_shift}))
+        }
         Ok(Ok(Accepted::Block { seq, id, outcome })) => {
             eprintln!("[pool] block {id} from {} ({}) -> {outcome:?}", who.0, worker.as_str());
-            let mut v = json!({"result": "block", "seq": seq, "block_id": id.to_string()});
+            let next_shift = pool.worker_shift(&who, &worker);
+            let mut v = json!({"result": "block", "seq": seq, "block_id": id.to_string(), "next_share_shift": next_shift});
             v["outcome"] = json!(match outcome {
                 Outcome::Accepted => "accepted",
                 Outcome::AlreadyKnown => "already_known",
@@ -236,7 +268,8 @@ fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u6
         }
         Ok(Ok(Accepted::BlockRejected { seq, reason })) => {
             eprintln!("[pool] node rejected block from {}: {reason}", who.0);
-            ok(&json!({"result": "block_rejected", "seq": seq, "reason": reason}))
+            let next_shift = pool.worker_shift(&who, &worker);
+            ok(&json!({"result": "block_rejected", "seq": seq, "reason": reason, "next_share_shift": next_shift}))
         }
         Ok(Err(Reject::Invalid(m))) => fail(StatusCode::BAD_REQUEST, m),
         Ok(Err(Reject::Duplicate)) => fail(StatusCode::CONFLICT, "duplicate share"),

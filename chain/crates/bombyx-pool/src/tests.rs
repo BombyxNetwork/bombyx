@@ -44,7 +44,14 @@ fn net(tag: &str) -> Net {
     let dir = std::env::temp_dir().join(format!("bombyx-pool-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2 };
+    let cfg = Config {
+        rpc,
+        address: owner,
+        share_shift: SHIFT,
+        fee_bps: FEE_BPS,
+        window_factor: 2,
+        vardiff: crate::vardiff::VardiffConfig::disabled(SHIFT),
+    };
     let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
     Net { node, pool, owner }
 }
@@ -1011,4 +1018,136 @@ fn public_mining_routes_cors_validation_plain_share_and_rate_limit() {
     let m_json: serde_json::Value = serde_json::from_str(&m_body).unwrap();
     assert_eq!(m_json["shares"], 1);
     assert_eq!(m_json["hashrate"]["workers"][0]["name"], "browser-1");
+}
+
+#[test]
+fn vardiff_retargets_fast_slow_enforces_grace_work_and_keeps_legacy_compat() {
+    use crate::store::WorkerName;
+    use crate::vardiff::{Vardiff, VardiffConfig};
+
+    let m_fast = miner(21);
+    let m_slow = miner(22);
+    let m_legacy = miner(23);
+    let w_fast = WorkerName::parse("gpu-1").unwrap();
+    let w_slow = WorkerName::parse("phone-1").unwrap();
+    let w_legacy = WorkerName::parse("legacy-1").unwrap();
+
+    let cfg = VardiffConfig {
+        enabled: true,
+        target_secs: 20,
+        min_shift: 4,
+        max_shift: 12,
+        retarget_shares: 4,
+        grace_secs: 60,
+        max_workers: 2,
+    };
+    cfg.check().unwrap();
+    let mut vd = Vardiff::new(cfg);
+
+    // Legacy worker never calling job_shift stays at base_shift = 8.
+    assert_eq!(vd.accepted_shifts(&m_legacy, &w_legacy, 8, 1000), (8, None));
+    assert_eq!(vd.record_share(&m_legacy, &w_legacy, 8, 1001), 8);
+
+    // Fast worker opts in at shift 8 and submits 4 shares in 10s (< expected 80s / 2) -> tightens to 7.
+    assert_eq!(vd.job_shift(m_fast, w_fast, 8, 1000), 8);
+    assert_eq!(vd.record_share(&m_fast, &w_fast, 8, 1002), 8);
+    assert_eq!(vd.record_share(&m_fast, &w_fast, 8, 1004), 8);
+    assert_eq!(vd.record_share(&m_fast, &w_fast, 8, 1006), 8);
+    assert_eq!(vd.record_share(&m_fast, &w_fast, 8, 1010), 7);
+
+    // Within 60s grace window, old easier shift 8 is accepted with grace (and only prev_shift work credited by Pool).
+    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1050), (7, Some(8)));
+    // After grace window expires, only tightened shift 7 is accepted.
+    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1071), (7, None));
+
+    // Slow worker opts in at 8, idle > 3 * target_secs (60s) -> relaxes to 9.
+    assert_eq!(vd.job_shift(m_slow, w_slow, 8, 1000), 8);
+    assert_eq!(vd.job_shift(m_slow, w_slow, 8, 1065), 9);
+    // Easier shift does NOT need a grace window for harder prev_shift.
+    assert_eq!(vd.accepted_shifts(&m_slow, &w_slow, 8, 1066), (9, None));
+
+    // Slow shares taking 200s (> 2 * 80s) relax again to 10.
+    assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1110), 9);
+    assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1160), 9);
+    assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1210), 9);
+    assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1265), 10);
+
+    // Bounded capacity (max_workers = 2): inserting a 3rd worker evicts the oldest last_seen (m_fast @ 1010).
+    let m_third = miner(24);
+    let w_third = WorkerName::parse("web-3").unwrap();
+    assert_eq!(vd.job_shift(m_third, w_third, 8, 1300), 8);
+    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1301), (8, None));
+}
+
+#[test]
+fn vardiff_pool_integration_credits_exact_matched_target_work() {
+    use crate::pool::share_target;
+    use crate::store::WorkerName;
+    use crate::vardiff::VardiffConfig;
+
+    let (node, rpc) = node();
+    let owner = address_of(&pool_key());
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-vd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vd = VardiffConfig {
+        enabled: true,
+        target_secs: 20,
+        min_shift: 0,
+        max_shift: 12,
+        retarget_shares: 2,
+        grace_secs: 60,
+        max_workers: 64,
+    };
+    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2, vardiff: vd };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
+    let _keep = node;
+
+    let m = miner(31);
+    let w = WorkerName::parse("fast-rig").unwrap();
+    let (j0, s0) = pool.job_for(Some((m, w)), 2000).unwrap();
+    assert_eq!(s0, SHIFT);
+    assert_eq!(j0.share_target, share_target(j0.header.target, SHIFT));
+
+    // Submit 2 fast shares (2s apart < 40s / 2) -> shift tightens from SHIFT to SHIFT - 1.
+    let mut nonce = 0u64;
+    for i in 0..2u64 {
+        let (h, c) = find(&j0, &mut nonce, false);
+        let body = encode_share(&h, &c);
+        let r = pool.submit_share(m, w, &body, 2000 + i + 1).unwrap().unwrap();
+        assert!(matches!(r, Accepted::Share { .. }));
+    }
+    assert_eq!(pool.worker_shift(&m, &w), SHIFT - 1);
+    let (j1, s1) = pool.job_for(Some((m, w)), 2005).unwrap();
+    assert_eq!(s1, SHIFT - 1);
+    assert_eq!(j1.share_target, share_target(j1.header.target, SHIFT - 1));
+    assert!(j1.share_target < j0.share_target);
+
+    // Find a share that meets old easier j0.share_target but NOT harder j1.share_target:
+    // within 60s grace window it MUST be accepted and credited ONLY block_work(j0.share_target).
+    let work_before = pool.store.miner(&m).unwrap().work;
+    let grace_share = loop {
+        let (h, c) = find(&j0, &mut nonce, false);
+        let mut v = [0u8; 32];
+        v.copy_from_slice(&h.statement_commitment.as_bytes()[..32]);
+        if !meets_target(&v, j1.share_target) {
+            break encode_share(&h, &c);
+        }
+    };
+    let r = pool.submit_share(m, w, &grace_share, 2010).unwrap().unwrap();
+    assert!(matches!(r, Accepted::Share { .. }));
+    let work_after = pool.store.miner(&m).unwrap().work;
+    assert_eq!(work_after - work_before, bombyx_primitives::block_work(j0.share_target));
+
+    // After grace window expires (2002 + 60 < 2070), another old-target-only share MUST be rejected.
+    let expired_share = loop {
+        let (h, c) = find(&j0, &mut nonce, false);
+        let mut v = [0u8; 32];
+        v.copy_from_slice(&h.statement_commitment.as_bytes()[..32]);
+        if !meets_target(&v, j1.share_target) {
+            break encode_share(&h, &c);
+        }
+    };
+    let rej = pool.submit_share(m, w, &expired_share, 2070).unwrap();
+    assert!(matches!(rej, Err(Reject::Invalid(_))), "expected reject after grace, got {rej:?}");
 }

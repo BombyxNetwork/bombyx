@@ -16,8 +16,9 @@ use bombyx_channel::server::{bind_and_serve, serve_until_signal};
 
 use crate::api::{App, Limits, WebLimits, public_mining_router, public_router, router};
 use crate::payout::{PayoutConfig, Step, step};
-use crate::pool::{Config, Pool};
+use crate::pool::{Config, MAX_SHARE_SHIFT, Pool};
 use crate::store::Store;
+use crate::vardiff::{DEFAULT_VARDIFF_TARGET_SECS, VardiffConfig};
 
 #[derive(Parser)]
 #[command(about = "Bombyx mining pool")]
@@ -89,6 +90,18 @@ enum Cmd {
         /// Web share burst limit per client IP on --public-mining
         #[arg(long, default_value_t = 8)]
         web_share_burst: u64,
+        /// Enable per-worker variable share difficulty (vardiff) for workers requesting /v1/job?address=&worker=
+        #[arg(long)]
+        vardiff: bool,
+        /// Target seconds between shares per worker when --vardiff is enabled
+        #[arg(long, default_value_t = DEFAULT_VARDIFF_TARGET_SECS)]
+        vardiff_target_secs: u64,
+        /// Hardest share_shift allowed by --vardiff (0 = block target)
+        #[arg(long, default_value_t = 0)]
+        vardiff_min_shift: u32,
+        /// Easiest share_shift allowed by --vardiff (defaults to share_shift + 4)
+        #[arg(long)]
+        vardiff_max_shift: Option<u32>,
     },
     /// Show miner statistics
     Stats {
@@ -211,6 +224,10 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
             public_mining,
             web_share_rate,
             web_share_burst,
+            vardiff,
+            vardiff_target_secs,
+            vardiff_min_shift,
+            vardiff_max_shift,
         } => {
             let rpc = rpc.require()?;
             let key = key.map(|k| load_key(&k).map(Arc::new)).transpose()?;
@@ -227,7 +244,16 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
                 (None, Some(a)) if plaintext => parse_user_address(&a, net)?,
                 (None, _) => return Err("give --key (the pool address key); only --plaintext may run with --address alone".into()),
             };
-            let cfg = Config { rpc, address, share_shift, fee_bps, window_factor };
+            let vardiff_cfg = if vardiff {
+                let mut vd = VardiffConfig::enabled_defaults(share_shift);
+                vd.target_secs = vardiff_target_secs;
+                vd.min_shift = vardiff_min_shift;
+                vd.max_shift = vardiff_max_shift.unwrap_or_else(|| share_shift.saturating_add(4).min(MAX_SHARE_SHIFT));
+                vd
+            } else {
+                VardiffConfig::disabled(share_shift)
+            };
+            let cfg = Config { rpc, address, share_shift, fee_bps, window_factor, vardiff: vardiff_cfg };
             let identity = if plaintext { None } else { key.clone() };
             let payer = match (payout, key) {
                 (false, _) | (true, None) => None,
