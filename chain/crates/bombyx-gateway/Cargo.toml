@@ -15,6 +15,7 @@ bombyx-consensus = { workspace = true }
 bombyx-orders = { workspace = true }
 bombyx-wallet = { workspace = true, features = ["clap"] }
 bombyx-channel = { workspace = true, features = ["server"] }
+bombyx-webx = { workspace = true }
 serde_json = "1"
 redb = "=5.0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }

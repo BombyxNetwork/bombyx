@@ -20,6 +20,38 @@ const PARTY_ORDERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("party_
 const PROVIDER_TODO: TableDefinition<&[u8], &[u8]> = TableDefinition::new("provider_todo");
 const PROPOSALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("proposals");
 const PROPOSAL_INBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("proposal_inbox");
+const MANIFESTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("manifests");
+
+const MAX_MANIFEST_BYTES: usize = 64 << 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredManifest {
+    owner: Address,
+    registered_at: u64,
+    manifest: Vec<u8>,
+    tokenizer_blob: Hash48,
+}
+
+impl StoredManifest {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(RECORD_V1).id(&self.owner.0).u64(self.registered_at).bytes(&self.manifest).hash(&self.tokenizer_blob);
+        w.into_bytes()
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        if rd(r.u8())? != RECORD_V1 {
+            return Err("corrupt gateway record: manifest version".into());
+        }
+        let owner = Address(rd(r.id())?);
+        let registered_at = rd(r.u64())?;
+        let manifest = rd(r.bytes("manifest", MAX_MANIFEST_BYTES))?.to_vec();
+        let tokenizer_blob = rd(r.hash())?;
+        rd(r.finish())?;
+        Ok(Self { owner, registered_at, manifest, tokenizer_blob })
+    }
+}
 
 pub const MAX_DRAFT_TEXT: usize = 1 << 20;
 pub const PROPOSAL_TTL_SECS: u64 = 86_400;
@@ -298,14 +330,47 @@ impl Store {
         let db = Database::create(dir.join("gateway.redb")).map_err(se)?;
         let txn = db.begin_write().map_err(se)?;
         let fresh_index = !txn.list_tables().map_err(se)?.any(|t| t.name() == PARTY_ORDERS.name());
-        for t in [ORDERS, BATCHES, EVENTS, PARTY_ORDERS, PROVIDER_TODO, PROPOSALS, PROPOSAL_INBOX] {
+        for t in [ORDERS, BATCHES, EVENTS, PARTY_ORDERS, PROVIDER_TODO, PROPOSALS, PROPOSAL_INBOX, MANIFESTS] {
             txn.open_table(t).map_err(se)?;
         }
         if fresh_index {
             Self::backfill_index(&txn)?;
         }
         txn.commit().map_err(se)?;
-        Ok(Self { gw, db, blobs })
+        let store = Self { gw, db, blobs };
+        store.load_manifests()?;
+        Ok(store)
+    }
+
+    fn load_manifests(&self) -> Result<()> {
+        let txn = self.db.begin_read().map_err(se)?;
+        let t = txn.open_table(MANIFESTS).map_err(se)?;
+        for item in t.iter().map_err(se)? {
+            let (_, v) = item.map_err(se)?;
+            let sm = StoredManifest::decode(v.value())?;
+            let tok = self.blob(&sm.tokenizer_blob)?;
+            self.gw.load_community(sm.owner, sm.manifest, tok, sm.registered_at)?;
+        }
+        Ok(())
+    }
+
+    pub fn register_manifest(&self, owner: Address, manifest_bytes: &[u8], tokenizer: Option<&[u8]>, now: u64) -> Result<(Hash48, String, bool)> {
+        let (model, tok, is_new) = self.gw.admit_community_manifest(owner, manifest_bytes, tokenizer)?;
+        let hash = model.meter.hash();
+        let name = model.meter.name().to_string();
+        if !is_new {
+            return Ok((hash, name, false));
+        }
+        let tok_blob = self.put_blob(&tok)?;
+        let sm = StoredManifest { owner, registered_at: now, manifest: manifest_bytes.to_vec(), tokenizer_blob: tok_blob };
+        let inserted = self.write(|txn| {
+            let inserted = self.gw.insert_community(owner, std::sync::Arc::clone(&model), now)?;
+            if inserted {
+                Self::put(txn, MANIFESTS, hash.as_bytes(), &sm.encode())?;
+            }
+            Ok(inserted)
+        })?;
+        Ok((hash, name, inserted))
     }
 
     fn backfill_index(txn: &WriteTransaction) -> Result<()> {
@@ -832,7 +897,7 @@ mod tests {
     fn setup() -> T {
         let (cust, prov) = (kp(1), kp(2));
         let gw = gateway();
-        let m = gw.models[0].meter.hash;
+        let m = gw.models[0].meter.hash();
         let terms = OrderTerms {
             customer: addr(&cust),
             provider: addr(&prov),

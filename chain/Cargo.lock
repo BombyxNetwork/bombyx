@@ -327,6 +327,7 @@ dependencies = [
  "bombyx-primitives",
  "bombyx-tx",
  "bombyx-wallet",
+ "bombyx-webx",
  "bombyxd",
  "clap",
  "getrandom 0.4.3",
@@ -414,6 +415,7 @@ dependencies = [
  "bombyx-primitives",
  "bombyx-tx",
  "bombyx-wallet",
+ "bombyx-webx",
  "clap",
  "futures-util",
  "getrandom 0.4.3",
@@ -596,6 +598,7 @@ version = "0.6.0"
 dependencies = [
  "html5ever",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@ pub mod blocks;
 pub mod features;
 pub mod fields;
 pub mod gbdt;
+pub mod tool;
 
 use gbdt::Model;
 

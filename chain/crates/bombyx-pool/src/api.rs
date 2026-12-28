@@ -30,6 +30,12 @@ pub struct Limits {
     pub burst: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WebLimits {
+    pub rate: u64,
+    pub burst: u64,
+}
+
 pub const IP_FACTOR: u64 = 4;
 
 impl Default for Limits {
@@ -38,10 +44,17 @@ impl Default for Limits {
     }
 }
 
+impl Default for WebLimits {
+    fn default() -> Self {
+        Self { rate: 2, burst: 8 }
+    }
+}
+
 pub struct App {
     pub pool: Pool,
     replay: ReplayGuard,
     by_ip: Limiter<IpAddr>,
+    web_by_ip: Limiter<IpAddr>,
     by_miner: Limiter<Address>,
 }
 
@@ -51,10 +64,15 @@ impl App {
     }
 
     pub fn with_limits(pool: Pool, l: Limits) -> Arc<Self> {
+        Self::with_web_limits(pool, l, WebLimits::default())
+    }
+
+    pub fn with_web_limits(pool: Pool, l: Limits, wl: WebLimits) -> Arc<Self> {
         Arc::new(Self {
             pool,
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
             by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
+            web_by_ip: Limiter::new(wl.rate, wl.burst),
             by_miner: Limiter::new(l.rate, l.burst),
         })
     }
@@ -84,6 +102,26 @@ pub fn router(app: Arc<App>) -> Router {
 
 pub fn public_router(app: Arc<App>) -> Router {
     read_routes(Router::new()).fallback(not_found).method_not_allowed_fallback(method_not_allowed).with_state(app)
+}
+
+pub fn public_mining_router(app: Arc<App>) -> Router {
+    read_routes(Router::new())
+        .route("/v1/job", get(job).options(cors_preflight))
+        .route("/v1/web-share", post(web_share).options(cors_preflight))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_SHARE_BODY))
+        .with_state(app)
+}
+
+async fn cors_preflight() -> Response {
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type"));
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    r
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, app: Arc<App>, identity: Arc<bombyx_crypto::Keypair>) -> std::io::Result<()> {
@@ -184,6 +222,86 @@ fn worker_of(query: Option<&str>) -> Result<WorkerName, String> {
     Ok(w)
 }
 
+fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u64) -> Response {
+    match pool.submit_share(who, worker, body, t) {
+        Ok(Ok(Accepted::Share { seq })) => ok(&json!({"result": "share", "seq": seq})),
+        Ok(Ok(Accepted::Block { seq, id, outcome })) => {
+            eprintln!("[pool] block {id} from {} ({}) -> {outcome:?}", who.0, worker.as_str());
+            let mut v = json!({"result": "block", "seq": seq, "block_id": id.to_string()});
+            v["outcome"] = json!(match outcome {
+                Outcome::Accepted => "accepted",
+                Outcome::AlreadyKnown => "already_known",
+            });
+            ok(&v)
+        }
+        Ok(Ok(Accepted::BlockRejected { seq, reason })) => {
+            eprintln!("[pool] node rejected block from {}: {reason}", who.0);
+            ok(&json!({"result": "block_rejected", "seq": seq, "reason": reason}))
+        }
+        Ok(Err(Reject::Invalid(m))) => fail(StatusCode::BAD_REQUEST, m),
+        Ok(Err(Reject::Duplicate)) => fail(StatusCode::CONFLICT, "duplicate share"),
+        Ok(Err(Reject::Stale)) => fail(StatusCode::CONFLICT, "stale job"),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn web_client_ip(parts: &axum::http::request::Parts) -> Option<IpAddr> {
+    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    let trust_forwarded = peer.is_none_or(bombyx_channel::server::is_private);
+    if trust_forwarded
+        && let Some(raw) = parts.headers.get("x-bombyx-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return Some(ip);
+    }
+    peer
+}
+
+fn web_params(query: Option<&str>, net: bombyx_crypto::NetClass) -> Result<(Address, WorkerName), String> {
+    let mut addr: Option<Address> = None;
+    let mut worker = WorkerName::parse("web")?;
+    for kv in query.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
+        match kv.split_once('=') {
+            Some(("address", v)) => addr = Some(parse_user_address(v, net)?),
+            Some(("worker", v)) => worker = WorkerName::parse(v)?,
+            _ => return Err(format!("unknown query parameter {kv:?}")),
+        }
+    }
+    let addr = addr.ok_or_else(|| "missing address query parameter".to_string())?;
+    Ok((addr, worker))
+}
+
+async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
+    let (parts, body) = req.into_parts();
+    if let Some(ip) = web_client_ip(&parts)
+        && !app.web_by_ip.allow(&ip)
+    {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
+    };
+    blocking(move || {
+        let t = now();
+        let (who, worker) = match web_params(parts.uri.query(), app.pool.net) {
+            Ok(v) => v,
+            Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+        };
+        if !app.by_miner.allow(&who) {
+            return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
+        }
+        match crate::pool::parse_share(&body) {
+            Ok((_, cert)) if cert.version == bombyx_pouw::plain::SHARE_PLAIN => {}
+            Ok(_) => return fail(StatusCode::BAD_REQUEST, "web-share requires plain share (0x8005)"),
+            Err(Reject::Invalid(m)) => return fail(StatusCode::BAD_REQUEST, m),
+            Err(Reject::Duplicate) => return fail(StatusCode::CONFLICT, "duplicate share"),
+            Err(Reject::Stale) => return fail(StatusCode::CONFLICT, "stale job"),
+        }
+        share_reply(&app.pool, who, worker, &body, t)
+    })
+    .await
+}
+
 async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
@@ -211,26 +329,7 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         if !app.by_miner.allow(&who) {
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
         }
-        match p.submit_share(who, worker, &body, t) {
-            Ok(Ok(Accepted::Share { seq })) => ok(&json!({"result": "share", "seq": seq})),
-            Ok(Ok(Accepted::Block { seq, id, outcome })) => {
-                eprintln!("[pool] block {id} from {} ({}) -> {outcome:?}", who.0, worker.as_str());
-                let mut v = json!({"result": "block", "seq": seq, "block_id": id.to_string()});
-                v["outcome"] = json!(match outcome {
-                    Outcome::Accepted => "accepted",
-                    Outcome::AlreadyKnown => "already_known",
-                });
-                ok(&v)
-            }
-            Ok(Ok(Accepted::BlockRejected { seq, reason })) => {
-                eprintln!("[pool] node rejected block from {}: {reason}", who.0);
-                ok(&json!({"result": "block_rejected", "seq": seq, "reason": reason}))
-            }
-            Ok(Err(Reject::Invalid(m))) => fail(StatusCode::BAD_REQUEST, m),
-            Ok(Err(Reject::Duplicate)) => fail(StatusCode::CONFLICT, "duplicate share"),
-            Ok(Err(Reject::Stale)) => fail(StatusCode::CONFLICT, "stale job"),
-            Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
+        share_reply(p, who, worker, &body, t)
     })
     .await
 }

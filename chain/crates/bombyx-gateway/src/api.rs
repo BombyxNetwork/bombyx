@@ -16,6 +16,7 @@ use bombyx_wallet::parse_hash;
 use serde_json::{Value, json};
 
 use crate::presence::Presence;
+use crate::pricing::Pricer;
 use crate::rules;
 use crate::store::{MAX_PAGE, OrderRecord, Party, Store};
 
@@ -80,7 +81,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/models/{m}/manifest", get(model_manifest))
         .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
+        .route("/v1/models/{m}/weights", get(model_weights))
         .route("/v1/providers", get(providers))
+        .route("/v1/provider/manifests", post(register_manifest))
         .route("/v1/provider/batches", get(provider_batches))
         .route("/v1/provider/heartbeat", post(provider_heartbeat))
         .route("/v1/provider/stats", get(get_provider_stats))
@@ -108,6 +111,7 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/models/{m}/manifest", get(model_manifest))
         .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
+        .route("/v1/models/{m}/weights", get(model_weights))
         .route("/v1/providers", get(providers))
         .layer(DefaultBodyLimit::max(0))
         .with_state(app)
@@ -239,22 +243,49 @@ fn auth_text(body: &[u8]) -> Result<AuthFile, ApiError> {
 async fn info(State(app): State<Arc<App>>) -> Response {
     let gw = &app.store.gw;
     let l = &gw.limits;
+    let all = gw.all_models();
     json_resp(json!({
         "gateway": gw.address.0.to_string(),
         "chain_id": gw.chain.0.to_string(),
-        "manifests": gw.models.iter().map(|m| m.meter.hash.to_string()).collect::<Vec<_>>(),
-        "models": gw.models.iter().map(|m| {
-            let f = &m.meter.manifest;
-            json!({
-                "manifest": m.meter.hash.to_string(),
-                "name": f.name,
-                "price_in_per_1k": f.price_in_per_1k,
-                "price_out_per_1k": f.price_out_per_1k,
-                "max_input_tokens": f.max_input_tokens,
-                "max_output_tokens": f.max_output_tokens,
-                "max_lines": f.max_lines,
-                "tokenizer_sha256": f.tokenizer_sha256,
-            })
+        "allow_provider_manifests": gw.allow_provider_manifests,
+        "manifests": all.iter().map(|(m, _)| m.meter.hash().to_string()).collect::<Vec<_>>(),
+        "models": all.iter().map(|(m, owner)| match &m.meter {
+            Pricer::Chat(c) => {
+                let f = &c.manifest;
+                let mut v = json!({
+                    "manifest": c.hash.to_string(),
+                    "kind": "chat",
+                    "tier": if owner.is_some() { "community" } else { "official" },
+                    "name": f.name,
+                    "price_in_per_1k": f.price_in_per_1k,
+                    "price_out_per_1k": f.price_out_per_1k,
+                    "max_input_tokens": f.max_input_tokens,
+                    "max_output_tokens": f.max_output_tokens,
+                    "max_lines": f.max_lines,
+                    "tokenizer_sha256": f.tokenizer_sha256,
+                });
+                if let Some(o) = owner {
+                    v["owner"] = json!(o.0.to_string());
+                }
+                v
+            }
+            Pricer::Tool(t) => {
+                let f = &t.manifest;
+                json!({
+                    "manifest": t.hash.to_string(),
+                    "kind": "tool",
+                    "tier": "official",
+                    "name": f.name,
+                    "tool": f.tool,
+                    "price_per_call": f.price_per_call,
+                    "escalate_below": f.escalate_below,
+                    "fallback_manifest": f.fallback_manifest_hash,
+                    "fallback_max_output_tokens": f.fallback_max_output_tokens,
+                    "max_input_bytes": f.max_input_bytes,
+                    "max_lines": f.max_lines,
+                    "model_weights_hash": f.model_weights_hash,
+                })
+            }
         }).collect::<Vec<_>>(),
         "limits": {
             "max_input_bytes": l.max_input_bytes,
@@ -267,19 +298,24 @@ async fn info(State(app): State<Arc<App>>) -> Response {
     }))
 }
 
-fn model_file(app: &App, m: &str, pick: fn(&crate::rules::Model) -> &[u8]) -> Response {
-    match parse_hash(m).map_err(|e| e.to_string()).and_then(|h| app.store.gw.model(&h).map(|m| pick(m).to_vec())) {
+fn model_file(app: &App, m: &str, pick: fn(&crate::rules::Model) -> Option<&[u8]>) -> Response {
+    let found = parse_hash(m).map_err(|e| e.to_string()).and_then(|h| app.store.gw.model(&h).map(|x| pick(x.as_ref()).map(<[u8]>::to_vec)));
+    match found.and_then(|b| b.ok_or_else(|| format!("model {m} has no such file"))) {
         Ok(b) => octets(b),
         Err(e) => not_found(e).into_response(),
     }
 }
 
 async fn model_manifest(State(app): State<Arc<App>>, Path(m): Path<String>) -> Response {
-    model_file(&app, &m, |x| &x.manifest)
+    model_file(&app, &m, |x| Some(&x.manifest))
 }
 
 async fn model_tokenizer(State(app): State<Arc<App>>, Path(m): Path<String>) -> Response {
-    model_file(&app, &m, |x| &x.tokenizer)
+    model_file(&app, &m, crate::rules::Model::tokenizer)
+}
+
+async fn model_weights(State(app): State<Arc<App>>, Path(m): Path<String>) -> Response {
+    model_file(&app, &m, crate::rules::Model::weights)
 }
 
 async fn upload_batch(
@@ -303,7 +339,7 @@ async fn upload_batch(
             return Err(forbidden("only the order's customer may upload batches"));
         }
         if app.presence.serves(&e.terms.provider, &manifest, now) == Some(false) {
-            let name = app.store.gw.model(&manifest).map_err(bad)?.meter.manifest.name.clone();
+            let name = app.store.gw.model(&manifest).map_err(bad)?.meter.name().to_string();
             return Err(bad(format!("the order's provider does not serve model {name}")));
         }
         let b = app.store.submit_batch(&e, tip, &auth, &manifest, input, forbid_plain, now).map_err(bad)?;
@@ -328,7 +364,7 @@ async fn providers(State(app): State<Arc<App>>) -> Response {
             let queued = app.store.todo_for_provider(&a).map_err(bad)?.len();
             let manifests: Vec<String> = match &b.models {
                 Some(m) => m.iter().map(ToString::to_string).collect(),
-                None => app.store.gw.models.iter().map(|m| m.meter.hash.to_string()).collect(),
+                None => app.store.gw.models.iter().map(|m| m.meter.hash().to_string()).collect(),
             };
             out.push(json!({ "provider": a.0.to_string(), "workers": b.workers, "idle": b.idle, "queued": queued, "last_seen": b.last_seen, "manifests": manifests }));
         }
@@ -358,11 +394,27 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
     .await
 }
 
+async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
+    run(app, m, u, h, body, |app, who, body, now| {
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
+        let manifest = v.get("manifest").and_then(Value::as_str).ok_or_else(|| bad("missing string field manifest"))?;
+        let tokenizer = match v.get("tokenizer") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_bytes()),
+            Some(_) => return Err(bad("tokenizer must be a string")),
+        };
+        let (hash, name, created) = app.store.register_manifest(who, manifest.as_bytes(), tokenizer, now).map_err(bad)?;
+        Ok(json_resp(json!({ "manifest": hash.to_string(), "name": name, "tier": "community", "owner": who.0.to_string(), "created": created })))
+    })
+    .await
+}
+
 fn declared_models(app: &App, v: Option<&Value>) -> Result<Option<Vec<Hash48>>, ApiError> {
     let Some(v) = v else { return Ok(None) };
     let list = v.as_array().ok_or_else(|| bad("manifests must be an array of manifest IDs"))?;
-    if list.is_empty() || list.len() > app.store.gw.models.len() {
-        return Err(bad(format!("manifests must list 1 to {} models this gateway serves", app.store.gw.models.len())));
+    let cap = app.store.gw.model_count();
+    if list.is_empty() || list.len() > cap {
+        return Err(bad(format!("manifests must list 1 to {cap} models this gateway serves")));
     }
     let mut out = Vec::with_capacity(list.len());
     for m in list {
@@ -865,7 +917,7 @@ mod tests {
 
     fn setup_models(tag: &str, limits: Limits, models: Vec<crate::rules::Model>) -> T {
         let chain = ChainId::from_network("devnet");
-        let m = models[0].meter.hash;
+        let m = models[0].meter.hash();
         let gk = kp(4);
         let gw = addr(&gk);
         let terms = OrderTerms {
@@ -1031,7 +1083,7 @@ mod tests {
         std::fs::write(&res, result()).unwrap();
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(t.addr, &key, &pd) };
         let cmd = format!("echo \"$BOMBYX_WORKER $BOMBYX_SEQ\" >> '{}'; cat '{}'", log.display(), res.display());
-        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), models: Vec::new(), workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts()).unwrap();
         crate::provider::work(&conn, opts()).unwrap();
         let lines = std::fs::read_to_string(&log).unwrap();
@@ -1049,7 +1101,7 @@ mod tests {
     #[test]
     fn uploads_follow_the_models_a_provider_declares() {
         let t = setup_models("models", Limits::default(), vec![toy_model(), toy_model_2()]);
-        let m2 = toy_model_2().meter.hash;
+        let m2 = toy_model_2().meter.hash();
         let (cust, prov) = (t.client(1), t.client(2));
         let beat = |ms: Option<Vec<String>>| {
             let mut b = json!({ "workers": 1, "idle": 1 });
@@ -1134,6 +1186,198 @@ mod tests {
         let kinds: Vec<&str> = v["batches"][0]["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["BatchAccepted", "InputFetched", "ResultAvailable", "ResultFetched", "ReceiptAccepted"]);
         assert_eq!(v["batches"][0]["result_commitment"], rc.to_string());
+    }
+
+    #[test]
+    fn tool_batch_end_to_end() {
+        use crate::pricing::tool::tests::{
+            ARTICLE, EMPTY, GOOD, WEIGHTS, fallback_manifest, fallback_meter, line, tool_manifest,
+        };
+        let fb = crate::rules::Model::new(
+            fallback_manifest().encode().into_bytes(),
+            TOY_TOKENIZER.as_bytes().to_vec(),
+        )
+        .unwrap();
+        let tmb = tool_manifest(&fallback_meter(), 500).encode().into_bytes();
+        let tool =
+            crate::rules::Model::tool(tmb.clone(), WEIGHTS.as_bytes().to_vec(), &fb).unwrap();
+        let tm = tool.meter.hash();
+        let t = setup_models("tool", Limits::default(), vec![fb, tool]);
+        let (cust, prov) = (t.client(1), t.client(2));
+
+        let v = http(t.addr, "GET", "/v1/info", &[], b"")
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(
+            (
+                v["models"][1]["kind"].as_str(),
+                v["models"][1]["price_per_call"].as_u64()
+            ),
+            (Some("tool"), Some(7))
+        );
+        assert_eq!(
+            http(t.addr, "GET", &format!("/v1/models/{tm}/weights"), &[], b"")
+                .unwrap()
+                .ok()
+                .unwrap(),
+            WEIGHTS.as_bytes()
+        );
+        assert_eq!(
+            http(
+                t.addr,
+                "GET",
+                &format!("/v1/models/{tm}/tokenizer"),
+                &[],
+                b""
+            )
+            .unwrap()
+            .status,
+            404
+        );
+        assert_eq!(
+            http(
+                t.addr,
+                "GET",
+                &format!("/v1/models/{}/weights", t.m),
+                &[],
+                b""
+            )
+            .unwrap()
+            .status,
+            404
+        );
+
+        let keyed = |i: u8, name: &str| {
+            let d = t.dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("key"), hex::encode([i; 32])).unwrap();
+            crate::cli::Conn {
+                network: "devnet".into(),
+                ..crate::cli::conn(t.addr, &d.join("key"), &d)
+            }
+        };
+        let (cc, pc) = (keyed(1, "cust"), keyed(2, "prov"));
+        let input =
+            format!("{}\n{}\n", line("a", ARTICLE, None), line("b", EMPTY, None)).into_bytes();
+        let pricer = crate::cli::meter(&cc, &tmb).unwrap();
+        let price = pricer.quote(&input).unwrap().max_price;
+        assert!(price.atoms() > 2 * 7 && price.atoms() < 1_000);
+        let ic = input_commitment(&tm, &t.e.order_id, 1, &input);
+        let body = |p: Amount| {
+            let req = AuthRequest::Batch {
+                seq: 1,
+                cumulative: p,
+                price: p,
+                deliver_by: 100,
+                input: ic,
+            };
+            let f = sign(&t.chain, &kp(1), t.e.order_id, req).unwrap();
+            json!({ "auth": f.encode(), "manifest": tm.to_string(), "input": String::from_utf8(input.clone()).unwrap() }).to_string().into_bytes()
+        };
+        assert_eq!(
+            cust.call("POST", &t.p("/batches"), &body(amt(price.atoms() - 1)))
+                .unwrap()
+                .status,
+            400
+        );
+        cust.call("POST", &t.p("/batches"), &body(price))
+            .unwrap()
+            .json()
+            .unwrap();
+
+        let forged = crate::toolexec::run_tool(
+            match &pricer {
+                crate::pricing::Pricer::Tool(x) => x,
+                crate::pricing::Pricer::Chat(_) => unreachable!(),
+            },
+            &input,
+            &mut |_: &[u8]| Ok(format!("{}\n", ok_line("a", GOOD)).into_bytes()),
+        )
+        .unwrap();
+        let forged = String::from_utf8(forged)
+            .unwrap()
+            .replace("\"confidence\":", "\"confidence\":1");
+        assert!(forged.matches("\"confidence\":1").count() == 2);
+        assert_eq!(
+            prov.call("PUT", &t.p("/batches/1/result"), forged.as_bytes())
+                .unwrap()
+                .status,
+            400
+        );
+
+        let answers = t.dir.join("answers.jsonl");
+        std::fs::write(&answers, format!("{}\n", ok_line("a", GOOD))).unwrap();
+        let seen = t.dir.join("fallback-input.jsonl");
+        let cmd = format!("cat > '{}'; cat '{}'", seen.display(), answers.display());
+        let opts = crate::provider::WorkOpts {
+            cmd,
+            models: Vec::new(),
+            register_manifests: false,
+            workers: 1,
+            once: true,
+            interval_ms: 10,
+            heartbeat_secs: 30,
+            accept: None,
+            watch: None,
+        };
+        crate::provider::work(&pc, opts).unwrap();
+        let sub = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(
+            sub.lines().count(),
+            1,
+            "only the escalated line goes to the fallback model"
+        );
+        let sv: Value = serde_json::from_str(sub.trim()).unwrap();
+        assert_eq!(
+            (
+                sv["custom_id"].as_str(),
+                sv["body"]["model"].as_str(),
+                sv["body"]["max_tokens"].as_u64()
+            ),
+            (Some("a"), Some("toy-1"), Some(32))
+        );
+
+        let res = cust
+            .call("GET", &t.p("/batches/1/result"), b"")
+            .unwrap()
+            .ok()
+            .unwrap();
+        let u = pricer.metered(&input, &res).unwrap();
+        assert_eq!(u.succeeded, 2);
+        assert!(u.cost < price);
+        let over = sign(
+            &t.chain,
+            &kp(1),
+            t.e.order_id,
+            AuthRequest::Receipt {
+                seq: 1,
+                cumulative: price,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cust.call("POST", &t.p("/receipt"), over.encode().as_bytes())
+                .unwrap()
+                .status,
+            400
+        );
+        let rf = sign(
+            &t.chain,
+            &kp(1),
+            t.e.order_id,
+            AuthRequest::Receipt {
+                seq: 1,
+                cumulative: u.cost,
+            },
+        )
+        .unwrap();
+        let r = cust
+            .call("POST", &t.p("/receipt"), rf.encode().as_bytes())
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(r["cumulative"].as_u64(), Some(u.cost.atoms()));
     }
 
     #[test]
@@ -1349,7 +1593,7 @@ mod tests {
         let (via, _) = relay(t.addr, trip.clone());
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(via, &key, &pd) };
         let cmd = format!("touch '{}'; cat '{}'", trip.display(), res.display());
-        let opts = crate::provider::WorkOpts { cmd, models: Vec::new(), workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        let opts = crate::provider::WorkOpts { cmd, models: Vec::new(), register_manifests: false, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts).unwrap();
         assert!(!trip.exists());
         assert_eq!(t.client(1).call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), result());
@@ -1417,5 +1661,95 @@ mod tests {
         let r = http(q, "GET", "/v1/provider/stats", &bearer(&tok), b"").unwrap();
         assert_eq!(r.status, 502);
         assert_eq!(http(q, "GET", "/v1/providers", &bearer(&tok), b"").unwrap().status, 502);
+    }
+
+    #[test]
+    fn provider_manifests_registration_self_pricing_anti_spoofing_and_persistence() {
+        let disabled = setup("prov-mf-off", Limits::default());
+        let mut custom = crate::pricing::dev::manifest(2000, 8000, 16);
+        custom.name = "community-1".into();
+        let body = json!({ "manifest": custom.encode(), "tokenizer": crate::pricing::dev::TOY_TOKENIZER }).to_string();
+        assert_eq!(disabled.client(2).call("POST", "/v1/provider/manifests", body.as_bytes()).unwrap().status, 400);
+
+        let chain = ChainId::from_network("devnet");
+        let gk_addr = addr(&kp(4));
+        let dir = std::env::temp_dir().join(format!("bombyx-gw-api-prov-mf-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gw = Gateway::new(chain, kp(4), vec![toy_model()], Limits::default()).unwrap().with_provider_manifests(true);
+        let mock = Arc::new(Mock(Mutex::new((10, None, false))));
+        let store = Store::open(&dir, gw).unwrap();
+        let app = App::new(store, Box::new(mock));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (addr_listen, pub_listen) = rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pa = pl.local_addr().unwrap();
+            let app_r = app.clone();
+            tokio::spawn(async move { serve(l, app_r).await.unwrap() });
+            tokio::spawn(async move { axum::serve(pl, public_router(app)).await.unwrap() });
+            (a, pa)
+        });
+        let c = |seed: u8| crate::client::Client {
+            addr: addr_listen.into(),
+            chain,
+            service: gk_addr,
+            signer: bombyx_wallet::signer::Signer::Local(kp(seed)),
+        };
+
+        assert_eq!(plain(pub_listen, "POST", "/v1/provider/manifests").0, 404);
+
+        let mut spoof = crate::pricing::dev::manifest(2000, 8000, 16);
+        spoof.model_weights_hash = format!("sha256:{}", "f".repeat(64));
+        let spoof_body = json!({ "manifest": spoof.encode() }).to_string();
+        let r = c(2).call("POST", "/v1/provider/manifests", spoof_body.as_bytes()).unwrap();
+        assert_eq!(r.status, 400);
+
+        let self_priced = crate::pricing::dev::manifest(2000, 8000, 16);
+        let sp_hash = bombyx_wallet::service::manifest_hash(self_priced.encode().as_bytes());
+        let sp_body = json!({ "manifest": self_priced.encode() }).to_string();
+        let rep = c(2).call("POST", "/v1/provider/manifests", sp_body.as_bytes()).unwrap().json().unwrap();
+        assert_eq!(rep["manifest"], sp_hash.to_string());
+        assert_eq!(rep["tier"], "community");
+        assert_eq!(rep["created"], true);
+
+        let rep2 = c(2).call("POST", "/v1/provider/manifests", sp_body.as_bytes()).unwrap().json().unwrap();
+        assert_eq!(rep2["created"], false);
+        assert_eq!(c(3).call("POST", "/v1/provider/manifests", sp_body.as_bytes()).unwrap().status, 400);
+
+        let rep3 = c(2).call("POST", "/v1/provider/manifests", body.as_bytes()).unwrap().json().unwrap();
+        let custom_hash = rep3["manifest"].as_str().unwrap().to_string();
+        assert_eq!(rep3["name"], "community-1");
+
+        let info_v = http(addr_listen, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert_eq!(info_v["allow_provider_manifests"], true);
+        let models = info_v["models"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        assert!(models.iter().any(|m| m["manifest"] == sp_hash.to_string() && m["tier"] == "community" && m["price_out_per_1k"] == 8000));
+        assert!(models.iter().any(|m| m["manifest"] == custom_hash && m["name"] == "community-1" && m["tier"] == "community"));
+
+        let hb = json!({ "workers": 1, "idle": 1, "manifests": [sp_hash.to_string(), custom_hash] }).to_string();
+        c(2).call("POST", "/v1/provider/heartbeat", hb.as_bytes()).unwrap().json().unwrap();
+        let plist = http(addr_listen, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
+        assert_eq!(plist.as_array().unwrap().len(), 1);
+        assert_eq!(plist[0]["manifests"].as_array().unwrap().len(), 2);
+
+        for i in 2..crate::rules::MAX_MANIFESTS_PER_PROVIDER {
+            let mut m = crate::pricing::dev::manifest(1000 + i as u64, 5000, 16);
+            m.name = format!("community-{i}");
+            let b = json!({ "manifest": m.encode() }).to_string();
+            assert_eq!(c(2).call("POST", "/v1/provider/manifests", b.as_bytes()).unwrap().status, 200);
+        }
+        let mut extra = crate::pricing::dev::manifest(9999, 9999, 16);
+        extra.name = "community-overflow".into();
+        let eb = json!({ "manifest": extra.encode() }).to_string();
+        assert_eq!(c(2).call("POST", "/v1/provider/manifests", eb.as_bytes()).unwrap().status, 400);
+
+        drop(rt);
+        let gw2 = Gateway::new(chain, kp(4), vec![toy_model()], Limits::default()).unwrap().with_provider_manifests(true);
+        let store2 = Store::open(&dir, gw2).unwrap();
+        assert!(store2.gw.model(&sp_hash).is_ok());
+        assert_eq!(store2.gw.model_count(), 1 + crate::rules::MAX_MANIFESTS_PER_PROVIDER);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

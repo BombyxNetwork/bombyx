@@ -486,15 +486,18 @@ fn leap(y: u32) -> bool {
     (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
 }
 
+pub fn month_days(y: u32, m: u32) -> Option<u32> {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if leap(y) => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
 fn valid(y: u32, m: u32, d: u32) -> bool {
-    let days = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap(y) => 29,
-        2 => 28,
-        _ => return false,
-    };
-    (1990..=2100).contains(&y) && (1..=days).contains(&d)
+    (1990..=2100).contains(&y) && month_days(y, m).is_some_and(|n| (1..=n).contains(&d))
 }
 
 pub fn days(y: u32, m: u32, d: u32) -> i64 {

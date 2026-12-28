@@ -238,6 +238,10 @@ fn response(id: Value, r: Result<Value, RpcError>) -> Value {
     }
 }
 
+pub fn handle_http_payload(svc: &Service, bytes: &[u8], max_batch: usize) -> Option<Value> {
+    handle_payload(svc, bytes, max_batch, None)
+}
+
 fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Option<&mut Subs>) -> Option<Value> {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return Some(response(Value::Null, Err(RpcError::parse())));

@@ -887,3 +887,128 @@ fn small_payout_pays_everyone_in_full() {
     assert_eq!(crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, coins(1, bomx(1), owner), &due, bomx(1)).unwrap(), None);
     assert_eq!(crate::payout::build_batch(&chain, &key, &std::collections::HashSet::new(), owner, Vec::new(), &due, bomx(1)).unwrap(), None);
 }
+
+#[test]
+fn public_mining_routes_cors_validation_plain_share_and_rate_limit() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use bombyx_pouw::plain::{Opening, PlainShare, PlainShareBackend, SHARE_PLAIN, leaf_indices, sibling_count, tile_indices, total_leaves};
+    use bombyx_pouw::{CERT_POUW_V2_PQ, PUBLIC_DATA_LEN, PouwHeader, statement_commitment};
+
+    fn fake_pd(share: &PlainShare) -> [u8; PUBLIC_DATA_LEN] {
+        let mut pd = [0u8; PUBLIC_DATA_LEN];
+        pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+        pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+        pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+        pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+        pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+        pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+        pd
+    }
+
+    struct FakePlain;
+    impl PlainShareBackend for FakePlain {
+        fn evaluate(&self, _header: &PouwHeader, share: &PlainShare) -> Result<[u8; PUBLIC_DATA_LEN], &'static str> {
+            Ok(fake_pd(share))
+        }
+
+        fn meets(&self, header: &PouwHeader, _public_data: &[u8; PUBLIC_DATA_LEN], bound_nbits: u32) -> bool {
+            bound_nbits != header.nbits
+        }
+
+        fn prove(&self, _header: &PouwHeader, share: &PlainShare) -> Result<([u8; PUBLIC_DATA_LEN], Vec<u8>), String> {
+            Ok((fake_pd(share), vec![0u8; 64]))
+        }
+    }
+
+    fn send_http(addr: SocketAddr, method: &str, path: &str, extra_headers: &[(&str, &str)], body: &[u8]) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head.to_lowercase(), resp_body.to_string())
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut t = net("webmine");
+    t.pool = t.pool.with_plain(Box::new(FakePlain));
+    let m1 = miner(11);
+    let m1_text = m1.to_text(t.pool.net);
+    let app = App::with_web_limits(t.pool, crate::api::Limits::default(), crate::api::WebLimits { rate: 1, burst: 2 });
+
+    let (ro_addr, wm_addr) = rt.block_on(async {
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let r1 = crate::api::public_router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l1, r1.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let r2 = crate::api::public_mining_router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l2, r2.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        (a1, a2)
+    });
+
+    assert_eq!(send_http(ro_addr, "GET", "/v1/job", &[], b"").0, 404);
+
+    let (st, head, _) = send_http(wm_addr, "OPTIONS", "/v1/web-share", &[], b"");
+    assert_eq!(st, 204);
+    assert!(head.contains("access-control-allow-origin: *"), "{head}");
+
+    let (st, _, job_body) = send_http(wm_addr, "GET", "/v1/job", &[], b"");
+    assert_eq!(st, 200);
+    let job_json: serde_json::Value = serde_json::from_str(&job_body).unwrap();
+    let header_raw = hex::decode(job_json["header_hex"].as_str().unwrap()).unwrap();
+    let mut r = bombyx_tx::codec::Reader::new(&header_raw);
+    let mut hdr = Header::read(&mut r).unwrap();
+
+    let a_leaves = leaf_indices(&tile_indices(0), 1024);
+    let na = a_leaves.len();
+    let sa = sibling_count(&a_leaves, total_leaves(128, 1024));
+    let (nb, sb) = (na, sa);
+    let share = PlainShare {
+        m: 128,
+        n: 128,
+        k: 1024,
+        rank: 64,
+        t_rows: 0,
+        t_cols: 0,
+        a: Opening { leaves: vec![[0u8; 1024]; na], siblings: vec![[0u8; 32]; sa] },
+        bt: Opening { leaves: vec![[0u8; 1024]; nb], siblings: vec![[0u8; 32]; sb] },
+    };
+    let pd = fake_pd(&share);
+    hdr.statement_commitment = statement_commitment(CERT_POUW_V2_PQ, &pd);
+
+    let cert = Certificate { version: SHARE_PLAIN, proof: share.encode() };
+    let body = encode_share(&hdr, &cert);
+
+    let non_plain = encode_share(&hdr, &Certificate { version: CERT_POUW_V2_PQ, proof: vec![1, 2, 3] });
+    let path = format!("/v1/web-share?address={m1_text}&worker=browser-1");
+    assert_eq!(send_http(wm_addr, "POST", &path, &[("X-Bombyx-IP", "203.0.113.10")], &non_plain).0, 400);
+
+    let (st, _, ok_body) = send_http(wm_addr, "POST", &path, &[("X-Bombyx-IP", "203.0.113.10")], &body);
+    assert_eq!(st, 200, "{ok_body}");
+    let ok_json: serde_json::Value = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(ok_json["result"], "share");
+
+    assert_eq!(send_http(wm_addr, "POST", &path, &[("X-Bombyx-IP", "203.0.113.10")], &body).0, 429);
+    assert_eq!(send_http(wm_addr, "POST", &path, &[("X-Bombyx-IP", "203.0.113.11")], &body).0, 409);
+
+    let (st, _, m_body) = send_http(wm_addr, "GET", &format!("/v1/miner/{m1_text}"), &[], b"");
+    assert_eq!(st, 200);
+    let m_json: serde_json::Value = serde_json::from_str(&m_body).unwrap();
+    assert_eq!(m_json["shares"], 1);
+    assert_eq!(m_json["hashrate"]["workers"][0]["name"], "browser-1");
+}

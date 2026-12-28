@@ -412,6 +412,52 @@ fn success_content(r: &Map<String, Value>) -> std::result::Result<Option<&str>, 
 }
 
 pub mod dev;
+pub mod tool;
+
+pub use tool::{ToolManifest, ToolMeter, is_tool_manifest};
+
+#[derive(Debug)]
+pub enum Pricer {
+    Chat(Box<Meter>),
+    Tool(Box<ToolMeter>),
+}
+
+impl Pricer {
+    pub fn hash(&self) -> Hash48 {
+        match self {
+            Self::Chat(m) => m.hash,
+            Self::Tool(t) => t.hash,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Chat(m) => &m.manifest.name,
+            Self::Tool(t) => &t.manifest.name,
+        }
+    }
+
+    pub fn max_lines(&self) -> u64 {
+        match self {
+            Self::Chat(m) => m.manifest.max_lines,
+            Self::Tool(t) => t.manifest.max_lines,
+        }
+    }
+
+    pub fn quote(&self, input: &[u8]) -> Result<Quote> {
+        match self {
+            Self::Chat(m) => m.quote(input),
+            Self::Tool(t) => t.quote(input),
+        }
+    }
+
+    pub fn metered(&self, input: &[u8], result: &[u8]) -> Result<Usage> {
+        match self {
+            Self::Chat(m) => m.metered(input, result),
+            Self::Tool(t) => t.metered(input, result),
+        }
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

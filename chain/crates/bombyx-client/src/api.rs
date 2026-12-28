@@ -248,16 +248,56 @@ fn model_json(b: &Bridge, m: &Value) -> Value {
     })
 }
 
-async fn models(State(b): State<Arc<Bridge>>) -> Response {
-    let data: Vec<Value> = b.gw.raw["models"].as_array().map(|ms| ms.iter().map(|m| model_json(&b, m)).collect()).unwrap_or_default();
-    ok(json!({ "object": "list", "data": data }))
+async fn models(State(b): State<Arc<Bridge>>) -> ApiResult {
+    let raw = tokio::task::spawn_blocking({
+        let b = b.clone();
+        move || crate::bridge::GatewayInfo::fetch(&b.cfg.conn).map(|g| g.raw).unwrap_or_else(|_| b.gw.raw.clone())
+    })
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let data: Vec<Value> = raw["models"].as_array().map(|ms| ms.iter().map(|m| model_json(&b, m)).collect()).unwrap_or_default();
+    Ok(ok(json!({ "object": "list", "data": data })))
 }
 
-async fn model(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> Response {
-    match b.gw.raw["models"].as_array().and_then(|ms| ms.iter().find(|m| m["name"] == id.as_str())) {
-        Some(m) => ok(model_json(&b, m)),
-        None => error(StatusCode::NOT_FOUND, &format!("no such model {id}")),
-    }
+async fn model(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+    let found = tokio::task::spawn_blocking({
+        let b = b.clone();
+        let id = id.clone();
+        move || -> bombyx_wallet::Result<Option<(Value, bool)>> {
+            let fresh = crate::bridge::GatewayInfo::fetch(&b.cfg.conn).unwrap_or_else(|_| b.gw.clone());
+            let candidates: Vec<(bombyx_primitives::Hash48, Value)> = fresh
+                .raw["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m["name"].as_str() == Some(id.as_str()))
+                .filter_map(|m| bombyx_wallet::parse_hash(m["manifest"].as_str()?).ok().map(|h| (h, m.clone())))
+                .collect();
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let served = b.provider_manifests()?;
+            if let Some(list) = &served
+                && let Some((_, v)) = candidates.iter().find(|(h, _)| list.is_empty() || list.contains(h))
+            {
+                return Ok(Some((v.clone(), true)));
+            }
+            let chosen = candidates
+                .iter()
+                .find(|(_, v)| v["tier"].as_str() == Some("official"))
+                .unwrap_or(&candidates[0]);
+            Ok(Some((chosen.1.clone(), false)))
+        }
+    })
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    .map_err(|e| error(StatusCode::BAD_GATEWAY, &e))?;
+    let Some((m, available)) = found else {
+        return Err(error(StatusCode::NOT_FOUND, &format!("no such model {id}")));
+    };
+    let mut v = model_json(&b, &m);
+    v["bombyx"]["available"] = json!(available);
+    Ok(ok(v))
 }
 
 async fn upload(State(b): State<Arc<Bridge>>, mut mp: Multipart) -> ApiResult {

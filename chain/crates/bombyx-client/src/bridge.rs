@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::Address;
 use bombyx_gateway::cli::{self, Conn};
-use bombyx_gateway::pricing::Meter;
+use bombyx_gateway::pricing::Pricer;
 use bombyx_gateway::rules;
 use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::{Lock, OrderAction, OrderTerms, Party, Transaction};
@@ -48,6 +48,9 @@ pub struct Config {
     pub explorer: Option<std::net::SocketAddr>,
     pub origins: Vec<String>,
 }
+
+pub const CHAT_ENDPOINT: &str = "/v1/chat/completions";
+pub const TOOL_ENDPOINT: &str = "/v1/bombyx/tools/";
 
 #[derive(Clone, Debug)]
 pub struct GatewayInfo {
@@ -196,18 +199,57 @@ impl Bridge {
         Ok(b)
     }
 
-    fn meter(&self, manifest: &[u8]) -> Result<Meter> {
+    fn meter(&self, manifest: &[u8]) -> Result<Pricer> {
         cli::meter(&self.cfg.conn, manifest)
     }
 
-    fn provider_serves(&self, manifest: &Hash48) -> Result<Option<bool>> {
+    pub fn provider_manifests(&self) -> Result<Option<Vec<Hash48>>> {
         let v = http(self.cfg.conn.gateway, "GET", "/v1/providers", &[], b"")?.json()?;
         let me = self.cfg.policy.provider.0.to_string();
         let Some(p) = v.as_array().and_then(|a| a.iter().find(|p| p["provider"].as_str() == Some(me.as_str()))) else {
             return Ok(None);
         };
-        let m = manifest.to_string();
-        Ok(Some(p["manifests"].as_array().is_none_or(|l| l.iter().any(|x| x.as_str() == Some(m.as_str())))))
+        let Some(arr) = p["manifests"].as_array() else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                out.push(parse_hash(s)?);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub fn provider_serves(&self, manifest: &Hash48) -> Result<Option<bool>> {
+        Ok(self.provider_manifests()?.map(|l| l.is_empty() || l.contains(manifest)))
+    }
+
+    pub fn resolve_manifest(&self, model: &str) -> Result<(Hash48, Value)> {
+        let fresh = GatewayInfo::fetch(&self.cfg.conn)?;
+        let candidates: Vec<(Hash48, Value)> = fresh
+            .raw["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["name"].as_str() == Some(model))
+            .filter_map(|m| parse_hash(m["manifest"].as_str()?).ok().map(|h| (h, m.clone())))
+            .collect();
+        if candidates.is_empty() {
+            return Err(format!("the gateway does not serve model {model:?}"));
+        }
+        let served = self.provider_manifests()?;
+        if let Some(list) = &served {
+            if let Some((h, v)) = candidates.iter().find(|(h, _)| list.is_empty() || list.contains(h)) {
+                return Ok((*h, v.clone()));
+            }
+            return Err(format!("the provider does not serve model {model:?}"));
+        }
+        let chosen = candidates
+            .iter()
+            .find(|(_, v)| v["tier"].as_str() == Some("official"))
+            .unwrap_or(&candidates[0]);
+        Ok(chosen.clone())
     }
 
     pub fn plan(&self, input_file_id: &str) -> Result<Plan> {
@@ -217,19 +259,10 @@ impl Bridge {
         }
         let data = self.store.blob(input_file_id)?.ok_or("file content missing")?;
         let model = check_upload(&data, self.gw.max_line_bytes)?.model;
-        let manifest = self
-            .gw
-            .models
-            .iter()
-            .find(|(n, _)| *n == model)
-            .map(|(_, m)| *m)
-            .ok_or_else(|| format!("the gateway does not serve model {model:?}"))?;
-        if self.provider_serves(&manifest)? == Some(false) {
-            return Err(format!("the provider does not serve model {model:?}"));
-        }
+        let (manifest, _) = self.resolve_manifest(&model)?;
         let manifest_bytes = self.manifest_bytes(&manifest)?;
         let meter = self.meter(&manifest_bytes)?;
-        let max_lines = meter.manifest.max_lines.min(self.gw.max_lines);
+        let max_lines = meter.max_lines().min(self.gw.max_lines);
         let (mut chunks, mut tin, mut tout) = (Vec::new(), 0u64, 0u64);
         for (start, end) in input::split(&data, max_lines, self.gw.max_input_bytes)? {
             let q = meter.quote(&input::lines(&data, start, end)?).map_err(|e| format!("lines {}..{}: {e}", start + 1, end))?;
@@ -251,8 +284,8 @@ impl Bridge {
                 return replay(prior, input_file_id, endpoint, window, &metadata);
             }
         }
-        if endpoint != "/v1/chat/completions" {
-            return Err("endpoint must be /v1/chat/completions".into());
+        if endpoint != CHAT_ENDPOINT && !endpoint.starts_with(TOOL_ENDPOINT) {
+            return Err(format!("endpoint must be {CHAT_ENDPOINT} or {TOOL_ENDPOINT}<tool>"));
         }
         if window != "24h" {
             return Err("completion_window must be 24h".into());
@@ -270,6 +303,13 @@ impl Bridge {
         }
         rules::parse_plain_shares(metadata.get("plain_shares")).map_err(|e| format!("metadata.{e}"))?;
         let p = self.plan(input_file_id)?;
+        let want = match bombyx_gateway::pricing::is_tool_manifest(&p.manifest_bytes) {
+            true => bombyx_gateway::pricing::ToolManifest::parse(&p.manifest_bytes)?.url(),
+            false => CHAT_ENDPOINT.to_string(),
+        };
+        if endpoint != want {
+            return Err(format!("model {} takes endpoint {want}", p.model));
+        }
         if p.total > cap {
             return Err(format!("quote {} exceeds the price limit {cap}", p.total));
         }

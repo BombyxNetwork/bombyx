@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::api::{App, RpcChain, router};
 use crate::client::{Client, Endpoint, info};
-use crate::pricing::{Manifest, Meter, Usage};
+use crate::pricing::{Manifest, Meter, Pricer, ToolMeter, Usage};
 use crate::provider::Policy;
 use crate::rules::{Gateway, Limits, Model, chain_view, settled_cumulative};
 use crate::store::Store;
@@ -52,6 +52,12 @@ pub enum Cmd {
         /// `tokenizer.json` for each manifest (SHA-256 must match the manifest)
         #[arg(long, required = true)]
         tokenizer: Vec<PathBuf>,
+        /// Tool manifest (repeatable, paired in order with `--tool-weights`); its fallback must be one of the `--manifest` models
+        #[arg(long)]
+        tool_manifest: Vec<PathBuf>,
+        /// Canonical `weights.json` for each tool manifest (hash must match the manifest)
+        #[arg(long)]
+        tool_weights: Vec<PathBuf>,
         /// Plain HTTP (loopback or private addresses only, for development)
         #[arg(long)]
         plaintext: bool,
@@ -61,6 +67,8 @@ pub enum Cmd {
         /// Days to keep results: input and result bytes of settled batches are deleted this long after their last event (commitments, authorizations, and events stay). Never deleted by default
         #[arg(long)]
         retain_days: Option<u64>,
+        #[arg(long)]
+        allow_provider_manifests: bool,
     },
     /// Show the gateway's view of an order (progress, batches, events; open to all three parties)
     View {
@@ -322,6 +330,14 @@ pub enum ProviderCmd {
         #[arg(long)]
         seq: u64,
     },
+    Register {
+        #[command(flatten)]
+        conn: Conn,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+    },
     /// Run continuously: heartbeat, accept orders under the policy (if enabled), and dispatch tasks to a worker pool; each worker runs `sh -c <cmd>` with the input on stdin and submits stdout as the result
     Work {
         #[command(flatten)]
@@ -346,6 +362,8 @@ pub enum ProviderCmd {
         /// Interval between heartbeats to the gateway (seconds)
         #[arg(long, default_value_t = 30)]
         heartbeat_secs: u64,
+        #[arg(long)]
+        register_manifests: bool,
         #[command(flatten)]
         accept: AcceptArgs,
     },
@@ -361,8 +379,9 @@ pub enum ProviderCmd {
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Serve { data, key, rpc, listen, network, manifest, tokenizer, plaintext, public_listen, retain_days } => {
-            serve_cmd(&data, &key, rpc.require()?, listen, &network, &manifest, &tokenizer, plaintext, public_listen, retain_days)
+        Cmd::Serve { data, key, rpc, listen, network, manifest, tokenizer, tool_manifest, tool_weights, plaintext, public_listen, retain_days, allow_provider_manifests } => {
+            let models = load_models(&manifest, &tokenizer, &tool_manifest, &tool_weights)?;
+            serve_cmd(&data, &key, rpc.require()?, listen, &network, models, plaintext, public_listen, retain_days, allow_provider_manifests)
         }
         Cmd::View { conn, order } => {
             let v = connect(&conn)?.call("GET", &opath(&parse_hash(&order)?, ""), b"")?.json()?;
@@ -377,7 +396,7 @@ pub fn run(cli: Cli) -> Result<()> {
             for (name, data) in [("manifest.json", m.as_str()), ("tokenizer.json", dev::TOY_TOKENIZER)] {
                 std::fs::write(dir.join(name), data).map_err(|e| format!("write {name}: {e}"))?;
             }
-            println!("manifest {}", model.meter.hash);
+            println!("manifest {}", model.meter.hash());
             Ok(())
         }
         Cmd::DevEcho => {
@@ -458,7 +477,12 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("avail {}", fetch_avail(&conn, &parse_hash(&order)?, seq)?.display());
             Ok(())
         }
-        Cmd::Provider(ProviderCmd::Work { conn, cmd, manifests, workers, once, interval_ms, heartbeat_secs, accept }) => {
+        Cmd::Provider(ProviderCmd::Register { conn, manifest, tokenizer }) => {
+            let (hash, name, created) = crate::provider::register_manifest(&conn, &manifest, tokenizer.as_deref())?;
+            println!("manifest {hash}\nname {name}\ncreated {created}");
+            Ok(())
+        }
+        Cmd::Provider(ProviderCmd::Work { conn, cmd, manifests, workers, once, interval_ms, heartbeat_secs, register_manifests, accept }) => {
             let models = manifests.iter().map(|p| crate::provider::Served::load(p)).collect::<Result<Vec<_>>>()?;
             let watch = match accept.rpc.connect()? {
                 Some(rpc) => {
@@ -471,7 +495,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 }
             };
             let accept = accept.policy(&conn.network)?;
-            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, models, workers, once, interval_ms, heartbeat_secs, accept, watch })
+            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, models, register_manifests, workers, once, interval_ms, heartbeat_secs, accept, watch })
         }
         Cmd::Provider(ProviderCmd::StatusServe { conn, listen }) => crate::status::serve(conn, listen),
         Cmd::Arbitrator(ArbitratorCmd::Disputes { conn }) => {
@@ -566,6 +590,34 @@ fn check_evidence(p: &bombyx_tx::Pending, manifest: &Hash48, order: &Hash48, inp
 }
 
 
+pub fn load_models(manifests: &[PathBuf], tokenizers: &[PathBuf], tools: &[PathBuf], weights: &[PathBuf]) -> Result<Vec<Model>> {
+    if manifests.len() != tokenizers.len() {
+        return Err("give one --tokenizer per --manifest, in the same order".into());
+    }
+    if tools.len() != weights.len() {
+        return Err("give one --tool-weights per --tool-manifest, in the same order".into());
+    }
+    let read = |p: &PathBuf| std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()));
+    let mut models = Vec::new();
+    for (m, t) in manifests.iter().zip(tokenizers) {
+        models.push(Model::new(read(m)?, read(t)?).map_err(|e| format!("{}: {e}", m.display()))?);
+    }
+    for (m, w) in tools.iter().zip(weights) {
+        let bytes = read(m)?;
+        let fh = crate::pricing::ToolManifest::parse(&bytes).map_err(|e| format!("{}: {e}", m.display()))?.fallback_manifest_hash;
+        let fallback = models
+            .iter()
+            .find(|x| x.meter.hash().to_string() == fh)
+            .ok_or_else(|| format!("{}: fallback model {fh} is not among --manifest", m.display()))?;
+        let model = Model::tool(bytes, read(w)?, fallback).map_err(|e| format!("{}: {e}", m.display()))?;
+        models.push(model);
+    }
+    for model in &models {
+        eprintln!("[gateway] model {} manifest {}", model.meter.name(), model.meter.hash());
+    }
+    Ok(models)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_cmd(
     data: &Path,
@@ -573,11 +625,11 @@ fn serve_cmd(
     rpc: Rpc,
     listen: SocketAddr,
     network: &str,
-    manifests: &[PathBuf],
-    tokenizers: &[PathBuf],
+    models: Vec<Model>,
     plaintext: bool,
     public_listen: Option<SocketAddr>,
     retain_days: Option<u64>,
+    allow_provider_manifests: bool,
 ) -> Result<()> {
     if plaintext && !bombyx_channel::server::is_private(listen.ip()) {
         return Err(format!("{listen}: plaintext gateway must bind a loopback or private address"));
@@ -587,21 +639,11 @@ fn serve_cmd(
     {
         return Err(format!("--public-listen {p}: only loopback or private addresses are allowed; put a reverse proxy in front"));
     }
-    if manifests.len() != tokenizers.len() {
-        return Err("give one --tokenizer per --manifest, in the same order".into());
-    }
-    let read = |p: &PathBuf| std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()));
-    let mut models = Vec::new();
-    for (m, t) in manifests.iter().zip(tokenizers) {
-        let model = Model::new(read(m)?, read(t)?).map_err(|e| format!("{}: {e}", m.display()))?;
-        eprintln!("[gateway] model {} manifest {}", model.meter.manifest.name, model.meter.hash);
-        models.push(model);
-    }
     let node = bombyx_wallet::rpc::info(&rpc)?.network;
     if ChainId::from_network(&node) != ChainId::from_network(network) {
         return Err(format!("node is on network {node:?}, but the gateway was started with --network {network:?}"));
     }
-    let gw = Gateway::new(ChainId::from_network(network), load_key(key)?, models, Limits::default())?;
+    let gw = Gateway::new(ChainId::from_network(network), load_key(key)?, models, Limits::default())?.with_provider_manifests(allow_provider_manifests);
     eprintln!("[gateway] address {}", gw.address.0);
     let identity = (!plaintext).then(|| gw.key.clone());
     let app = App::new(Store::open(data, gw)?, Box::new(RpcChain(rpc)));
@@ -726,21 +768,44 @@ fn batch_auth(c: &Client, order: &Hash48, seq: u64) -> Result<AuthFile> {
     Ok(f)
 }
 
-pub fn meter(conn: &Conn, manifest: &[u8]) -> Result<Meter> {
-    let m = Manifest::parse(manifest)?;
-    let cache = conn.dir.join(format!("tokenizer-{}.json", m.tokenizer_sha256));
-    if let Ok(t) = std::fs::read(&cache)
-        && let Ok(mt) = Meter::new(manifest, &t)
+fn cached(conn: &Conn, name: &str, path: &str, build: &dyn Fn(&[u8]) -> Result<()>) -> Result<Vec<u8>> {
+    let cache = conn.dir.join(name);
+    if let Ok(b) = std::fs::read(&cache)
+        && build(&b).is_ok()
     {
-        return Ok(mt);
+        return Ok(b);
     }
-    let path = format!("/v1/models/{}/tokenizer", manifest_hash(manifest));
-    let t = bombyx_wallet::http::http(conn.gateway, "GET", &path, &[], b"")?.ok()?;
-    let mt = Meter::new(manifest, &t)?;
+    let b = bombyx_wallet::http::http(conn.gateway, "GET", path, &[], b"")?.ok()?;
+    build(&b)?;
     std::fs::create_dir_all(&conn.dir).map_err(|e| format!("create {}: {e}", conn.dir.display()))?;
     let tmp = cache.with_extension("tmp");
-    std::fs::write(&tmp, &t).and_then(|()| std::fs::rename(&tmp, &cache)).map_err(|e| format!("cache tokenizer: {e}"))?;
-    Ok(mt)
+    std::fs::write(&tmp, &b).and_then(|()| std::fs::rename(&tmp, &cache)).map_err(|e| format!("cache {name}: {e}"))?;
+    Ok(b)
+}
+
+pub fn model_manifest(conn: &Conn, m: &Hash48) -> Result<Vec<u8>> {
+    cached(conn, &format!("manifest-{m}.json"), &format!("/v1/models/{m}/manifest"), &|b| {
+        if manifest_hash(b) == *m { Ok(()) } else { Err("gateway returned a manifest that does not match its hash".into()) }
+    })
+}
+
+pub fn chat_meter(conn: &Conn, manifest: &[u8]) -> Result<Meter> {
+    let m = Manifest::parse(manifest)?;
+    let path = format!("/v1/models/{}/tokenizer", manifest_hash(manifest));
+    let t = cached(conn, &format!("tokenizer-{}.json", m.tokenizer_sha256), &path, &|t| Meter::new(manifest, t).map(|_| ()))?;
+    Meter::new(manifest, &t)
+}
+
+pub fn meter(conn: &Conn, manifest: &[u8]) -> Result<Pricer> {
+    if !crate::pricing::is_tool_manifest(manifest) {
+        return chat_meter(conn, manifest).map(|m| Pricer::Chat(Box::new(m)));
+    }
+    let tm = crate::pricing::ToolManifest::parse(manifest)?;
+    let fb = model_manifest(conn, &parse_hash(&tm.fallback_manifest_hash)?)?;
+    let check = |w: &[u8]| ToolMeter::new(manifest, w, chat_meter(conn, &fb)?).map(|_| ());
+    let digest = tm.model_weights_hash.replace(':', "-");
+    let w = cached(conn, &format!("weights-{digest}.json"), &format!("/v1/models/{}/weights", manifest_hash(manifest)), &check)?;
+    Ok(Pricer::Tool(Box::new(ToolMeter::new(manifest, &w, chat_meter(conn, &fb)?)?)))
 }
 
 pub fn order_view(c: &Client, order: &Hash48) -> Result<Option<Value>> {

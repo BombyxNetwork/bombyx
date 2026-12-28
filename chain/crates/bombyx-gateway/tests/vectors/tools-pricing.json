@@ -1,0 +1,42 @@
+{
+  "about": "extract-article tool pricing: tool manifest, fallback chat manifest (toy word-level tokenizer from bombyx-gw dev-model), per-line in_f/out_f (null = failed line), max_price and metered. Weights are bombyx-webx tests/vectors/weights.json.",
+  "entries": [
+    {
+      "in_f": [
+        152,
+        0,
+        120
+      ],
+      "input": "{\"body\":{\"html\":\"<html><head><title>River survey finds clearer water</title><meta name=\\\"author\\\" content=\\\"Dana Lee\\\"></head><body><nav><a href=\\\"/\\\">Home</a> <a href=\\\"/w\\\">World</a></nav><article><h1>River survey finds clearer water</h1><p>By Dana Lee, March 14, 2026</p><p>A three-year survey of the lower river shows that water clarity has improved at nine of the twelve monitoring stations, the regional water board said on Friday.</p><p>Researchers measured turbidity every month and compared the readings with records from the previous decade.</p></article><footer>Example News</footer></body></html>\",\"model\":\"webx-1\",\"url\":\"https://news.example.com/a\"},\"custom_id\":\"a\",\"method\":\"POST\",\"url\":\"/v1/bombyx/tools/extract-article\"}\n{\"body\":{\"escalate\":false,\"html\":\"<html><head><title>River survey finds clearer water</title><meta name=\\\"author\\\" content=\\\"Dana Lee\\\"></head><body><nav><a href=\\\"/\\\">Home</a> <a href=\\\"/w\\\">World</a></nav><article><h1>River survey finds clearer water</h1><p>By Dana Lee, March 14, 2026</p><p>A three-year survey of the lower river shows that water clarity has improved at nine of the twelve monitoring stations, the regional water board said on Friday.</p><p>Researchers measured turbidity every month and compared the readings with records from the previous decade.</p></article><footer>Example News</footer></body></html>\",\"model\":\"webx-1\",\"url\":\"https://news.example.com/a\"},\"custom_id\":\"b\",\"method\":\"POST\",\"url\":\"/v1/bombyx/tools/extract-article\"}\n{\"body\":{\"html\":\"<p>x</p>\",\"model\":\"webx-1\",\"url\":\"https://news.example.com/a\"},\"custom_id\":\"c\",\"method\":\"POST\",\"url\":\"/v1/bombyx/tools/extract-article\"}\n",
+      "max_price": "421",
+      "metered": "221",
+      "name": "escalated-and-direct",
+      "out_f": [
+        24,
+        0,
+        0
+      ],
+      "result": "{\"custom_id\":\"a\",\"error\":null,\"id\":\"tool_req_0\",\"response\":{\"body\":{\"confidence\":244,\"escalated\":true,\"fallback_content\":\"{\\\"author\\\":\\\"a a\\\",\\\"date\\\":\\\"2026-03-14\\\",\\\"text\\\":\\\"a a a\\\",\\\"title\\\":\\\"a\\\"}\",\"output\":{\"author\":\"a a\",\"date\":\"2026-03-14\",\"text\":\"a a a\",\"title\":\"a\"},\"tool\":\"extract-article\"},\"status_code\":200}}\n{\"custom_id\":\"b\",\"error\":null,\"id\":\"tool_req_1\",\"response\":{\"body\":{\"confidence\":244,\"escalated\":false,\"output\":{\"author\":\"Dana Lee\",\"date\":\"2026-03-14\",\"text\":\"A three-year survey of the lower river shows that water clarity has improved at nine of the twelve monitoring stations, the regional water board said on Friday.\\nResearchers measured turbidity every month and compared the readings with records from the previous decade.\",\"title\":\"River survey finds clearer water\"},\"tool\":\"extract-article\"},\"status_code\":200}}\n{\"custom_id\":\"c\",\"error\":null,\"id\":\"tool_req_2\",\"response\":{\"body\":{\"confidence\":753,\"escalated\":false,\"output\":{\"author\":null,\"date\":null,\"text\":\"\",\"title\":null},\"tool\":\"extract-article\"},\"status_code\":200}}\n"
+    },
+    {
+      "in_f": [
+        152,
+        120
+      ],
+      "input": "{\"body\":{\"html\":\"<html><head><title>River survey finds clearer water</title><meta name=\\\"author\\\" content=\\\"Dana Lee\\\"></head><body><nav><a href=\\\"/\\\">Home</a> <a href=\\\"/w\\\">World</a></nav><article><h1>River survey finds clearer water</h1><p>By Dana Lee, March 14, 2026</p><p>A three-year survey of the lower river shows that water clarity has improved at nine of the twelve monitoring stations, the regional water board said on Friday.</p><p>Researchers measured turbidity every month and compared the readings with records from the previous decade.</p></article><footer>Example News</footer></body></html>\",\"model\":\"webx-1\",\"url\":\"https://news.example.com/a\"},\"custom_id\":\"a\",\"method\":\"POST\",\"url\":\"/v1/bombyx/tools/extract-article\"}\n{\"body\":{\"html\":\"<p>x</p>\",\"model\":\"webx-1\",\"url\":\"https://news.example.com/a\"},\"custom_id\":\"c\",\"method\":\"POST\",\"url\":\"/v1/bombyx/tools/extract-article\"}\n",
+      "max_price": "414",
+      "metered": "7",
+      "name": "fallback-invalid",
+      "out_f": [
+        null,
+        0
+      ],
+      "result": "{\"custom_id\":\"a\",\"error\":{\"code\":\"fallback_invalid\",\"message\":\"article keys must be exactly author, date, text, title\"},\"id\":\"tool_req_0\",\"response\":null}\n{\"custom_id\":\"c\",\"error\":null,\"id\":\"tool_req_1\",\"response\":{\"body\":{\"confidence\":753,\"escalated\":false,\"output\":{\"author\":null,\"date\":null,\"text\":\"\",\"title\":null},\"tool\":\"extract-article\"},\"status_code\":200}}\n"
+    }
+  ],
+  "fallback_manifest": "{\"decoding\":\"greedy\",\"eval_suite_hash\":\"sha256:abababababababababababababababababababababababababababababababab\",\"kernel_profile\":\"pouw-int7\",\"max_input_tokens\":4096,\"max_lines\":8,\"max_output_tokens\":64,\"model_weights_hash\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"name\":\"toy-1\",\"price_in_per_1k\":1000,\"price_out_per_1k\":2000,\"quantization\":\"w8a8-int7\",\"runtime\":\"vllm-0.9 bombyx-worker-0.1\",\"tokenizer_sha256\":\"d77674360e81314183263d2e2bf10624d07d91e1cdb7877124b596935c146e94\"}",
+  "fallback_tokenizer": "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Whitespace\"},\"post_processor\":null,\"decoder\":null,\"model\":{\"type\":\"WordLevel\",\"vocab\":{\"[UNK]\":0,\"a\":1},\"unk_token\":\"[UNK]\"}}",
+  "format": "bombyx-vectors/1",
+  "tool_manifest": "{\"escalate_below\":500,\"eval_suite_hash\":\"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"fallback_manifest_hash\":\"18654d9155f92e29fc6f4d62c09b362e88c959198e5072a666624efc3f604ed7eba0e082f48a209275072cdc4b15d611\",\"fallback_max_input_bytes\":160,\"fallback_max_output_tokens\":32,\"features_hash\":\"sha256:2104863fa51a77df88e74e0e370800cb11d77b89c8413d9685d233306e38be97\",\"kind\":\"tool\",\"max_input_bytes\":4096,\"max_lines\":8,\"model_weights_hash\":\"sha256:64cc90955fd747324a94ad1f3660025de50bcf2ec85888008993b676b641bd0d\",\"name\":\"webx-1\",\"price_per_call\":7,\"runtime\":\"bombyx-webx-1 html5ever-0.40.1\",\"tool\":\"extract-article\",\"vectors_hash\":\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}",
+  "tool_manifest_hash": "4f59ab79d20a0eb7a85f419f3070b4ef861caf389d5b5f5f902e342b88ed1f6074c8e85596b39130df1504bb72060ee1"
+}

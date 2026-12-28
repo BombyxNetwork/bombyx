@@ -1,0 +1,19 @@
+[package]
+name = "bombyx-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bombyx-primitives = { path = "../crates/bombyx-primitives" }
+bombyx-crypto = { path = "../crates/bombyx-crypto" }
+bombyx-tx = { path = "../crates/bombyx-tx" }
+bombyx-consensus = { path = "../crates/bombyx-consensus", features = ["dev-work"] }
+bombyx-chain = { path = "../crates/bombyx-chain" }
+bombyx-pouw = { path = "../crates/bombyx-pouw" }
+bombyx-net = { path = "../crates/bombyx-net" }
+bombyx-vm = { path = "../crates/bombyx-vm" }
+bombyxd = { path = "../crates/bombyxd" }
+serde_json = "1"

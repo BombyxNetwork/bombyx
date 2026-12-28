@@ -30,6 +30,7 @@ bombyxd = { workspace = true, features = ["testnode"] }
 bombyx-chain = { workspace = true }
 bombyx-net = { workspace = true }
 bombyx-consensus = { workspace = true, features = ["dev-work"] }
+bombyx-webx = { workspace = true }
 
 [[bin]]
 name = "bombyx-client"

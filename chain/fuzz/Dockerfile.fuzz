@@ -1,0 +1,7 @@
+FROM rust:bookworm
+
+RUN rustup toolchain install nightly --profile minimal \
+    && rustup component add llvm-tools-preview --toolchain nightly \
+    && cargo +nightly install cargo-fuzz --locked
+
+WORKDIR /work/chain/fuzz/libfuzzer

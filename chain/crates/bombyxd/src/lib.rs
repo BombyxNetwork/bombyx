@@ -17,6 +17,7 @@ pub mod contract_gen;
 pub mod dev;
 mod order;
 pub mod produce;
+pub mod release;
 #[cfg(any(test, feature = "testnode"))]
 pub mod testnode;
 pub mod rpc;
@@ -176,6 +177,11 @@ enum Cmd {
     Wallet {
         #[command(subcommand)]
         cmd: wallet::WalletCmd,
+    },
+    /// Release artifacts: ML-DSA-65 public key export, signing, and verification
+    Release {
+        #[command(subcommand)]
+        cmd: release::ReleaseCmd,
     },
 }
 
@@ -523,6 +529,7 @@ pub fn run(cli: Cli, eng: &dyn Engine) -> Result<()> {
             order::run(cmd, &p.chain_id, p.dev_fund)?;
         }
         Cmd::Wallet { cmd } => wallet::run(cmd, &p)?,
+        Cmd::Release { cmd } => release::run(cmd)?,
         Cmd::Contract { cmd } => contract::run(cmd, &p, net)?,
         Cmd::Info => {
             let c = open(&data, &p, eng)?;

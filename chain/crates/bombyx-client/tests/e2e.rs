@@ -13,7 +13,7 @@ use bombyx_crypto::{Address, Keypair};
 use bombyx_gateway::cli::{self as gcli, Conn};
 use bombyx_gateway::client::{Client, Endpoint, http};
 use bombyx_gateway::pricing::dev;
-use bombyx_gateway::provider::{Policy, auto_accept, committed, watch};
+use bombyx_gateway::provider::{Policy, WorkOpts, auto_accept, committed, watch, work};
 use bombyx_gateway::{api as gapi, rules, store as gstore};
 use bombyx_net::NodeHandle;
 use bombyx_primitives::Amount;
@@ -67,6 +67,19 @@ fn key_file(dir: &Path, i: u8) -> PathBuf {
 }
 
 fn world(tag: &str) -> World {
+    let mut m = dev::manifest(P_IN, P_OUT, 4);
+    m.max_lines = 2;
+    let model = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    m.name = "toy-2".into();
+    let model2 = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    world_with(tag, vec![model, model2])
+}
+
+fn world_with(tag: &str, models: Vec<rules::Model>) -> World {
+    world_with_opts(tag, models, false)
+}
+
+fn world_with_opts(tag: &str, models: Vec<rules::Model>, allow_provider_manifests: bool) -> World {
     let x = Amount::from_atoms(testnode::REWARD).unwrap();
     let funded: Vec<_> = [1, 1, 1, 2, 2].into_iter().map(|i| (address_of(&kp(i)), x)).collect();
     let t = TestNode::new(&format!("client-{tag}"), &funded);
@@ -82,12 +95,7 @@ fn world(tag: &str) -> World {
             }
         });
     }
-    let mut m = dev::manifest(P_IN, P_OUT, 4);
-    m.max_lines = 2;
-    let model = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
-    m.name = "toy-2".into();
-    let model2 = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
-    let g = rules::Gateway::new(p.chain_id, kp(4), vec![model, model2], rules::Limits::default()).unwrap();
+    let g = rules::Gateway::new(p.chain_id, kp(4), models, rules::Limits::default()).unwrap().with_provider_manifests(allow_provider_manifests);
     let app = gapi::App::new(gstore::Store::open(&dir.join("gw"), g).unwrap(), Box::new(gapi::RpcChain(rpc.clone())));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -106,6 +114,22 @@ impl World {
 
     fn provider(&self) {
         self.provider_mode(true);
+    }
+
+    fn provider_work(&self, cmd: String) {
+        let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
+        let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
+        let opts = move || WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: Some((rpc.clone(), policy.clone())), watch: Some((rpc.clone(), dev_fund)) };
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Err(e) = work(&prov, opts())
+                    && !stop.load(Ordering::SeqCst)
+                {
+                    eprintln!("[provider] {e}");
+                }
+            }
+        });
     }
 
     fn provider_mode(&self, deliver: bool) {
@@ -517,9 +541,13 @@ fn bridge_refuses_a_model_its_provider_does_not_serve() {
     let mut w = world("unserved");
     let info = http(Endpoint::from(w.gw), "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
     let toy2 = info["models"].as_array().unwrap().iter().find(|m| m["name"] == "toy-2").unwrap()["manifest"].clone();
-    w.client(2).call("POST", "/v1/provider/heartbeat", json!({ "workers": 1, "idle": 1, "manifests": [toy2] }).to_string().as_bytes()).unwrap().json().unwrap();
     let (_b, addr, key) = w.bridge(false);
     let api = Api { addr, key };
+    let available = |m: &str| api.ok("GET", &format!("/v1/models/{m}"), Value::Null)["bombyx"]["available"].clone();
+    assert_eq!((available("toy-1"), available("toy-2")), (json!(false), json!(false)));
+    w.client(2).call("POST", "/v1/provider/heartbeat", json!({ "workers": 1, "idle": 1, "manifests": [toy2] }).to_string().as_bytes()).unwrap().json().unwrap();
+    assert_eq!((available("toy-1"), available("toy-2")), (json!(false), json!(true)));
+    assert_eq!(api.json("GET", "/v1/models/nope", Value::Null).0, 404);
     let f = api.upload(&input(&["k1"]));
     let (code, v) = api.create(&f, Value::Null);
     assert_eq!(code, 400, "{v}");
@@ -527,6 +555,37 @@ fn bridge_refuses_a_model_its_provider_does_not_serve() {
     let f2 = api.upload(&format!("{}\n", dev::request("k2", "toy-2", "a a", Some(4))));
     let (code, v) = api.create(&f2, Value::Null);
     assert!((200..300).contains(&code), "{v}");
+}
+
+#[test]
+fn bridge_selects_provider_self_priced_community_manifest() {
+    let mut m = dev::manifest(P_IN, P_OUT, 4);
+    m.max_lines = 2;
+    let model = rules::Model::new(m.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    let mut w = world_with_opts("community-price", vec![model], true);
+    let mut custom_price = dev::manifest(P_IN * 2, P_OUT * 3, 4);
+    custom_price.max_lines = 2;
+    let sp_body = json!({ "manifest": custom_price.encode() }).to_string();
+    let reg = w.client(2).call("POST", "/v1/provider/manifests", sp_body.as_bytes()).unwrap().json().unwrap();
+    let sp_hash = reg["manifest"].as_str().unwrap().to_string();
+    w.client(2)
+        .call("POST", "/v1/provider/heartbeat", json!({ "workers": 1, "idle": 1, "manifests": [&sp_hash] }).to_string().as_bytes())
+        .unwrap()
+        .json()
+        .unwrap();
+    let (_b, addr, key) = w.bridge(false);
+    let api = Api { addr, key };
+    let mv = api.ok("GET", "/v1/models/toy-1", Value::Null);
+    assert_eq!(mv["bombyx"]["manifest"], sp_hash);
+    assert_eq!(mv["bombyx"]["tier"], "community");
+    assert_eq!(mv["bombyx"]["price_out_per_1k"], P_OUT * 3);
+    assert_eq!(mv["bombyx"]["available"], true);
+    let f = api.upload(&input(&["k1"]));
+    let q = api.ok("POST", "/v1/quotes", json!({ "input_file_id": f }));
+    assert_eq!(q["manifest"], sp_hash);
+    let (code, b) = api.create(&f, Value::Null);
+    assert!((200..300).contains(&code), "{b}");
+    assert_eq!(b["bombyx"]["manifest"], sp_hash);
 }
 
 #[test]
@@ -796,4 +855,84 @@ fn select_rows_are_tallied_in_the_output_file() {
     let rows: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(rows[0].get("bombyx_select").is_none());
     assert!(rows[1]["bombyx_select"]["error"].as_str().unwrap().contains("not JSON"), "{}", rows[1]);
+}
+
+const WEIGHTS: &str = include_str!("../../bombyx-webx/tests/vectors/weights.json");
+const ARTICLE: &str = r#"<html><head><title>River survey finds clearer water</title><meta name="author" content="Dana Lee"></head><body><nav><a href="/">Home</a></nav><article><h1>River survey finds clearer water</h1><p>By Dana Lee, March 14, 2026</p><p>A three-year survey of the lower river shows that water clarity has improved at nine of the twelve monitoring stations, the regional water board said on Friday.</p><p>Researchers measured turbidity every month and compared the readings with records from the previous decade.</p></article><footer>Example News</footer></body></html>"#;
+const GOOD: &str = r#"{"author":"a a","date":"2026-03-14","text":"a a a","title":"a"}"#;
+
+fn tool_line(id: &str, html: &str, escalate: bool) -> String {
+    json!({ "custom_id": id, "method": "POST", "url": "/v1/bombyx/tools/extract-article", "body": { "model": "webx-1", "html": html, "url": "https://news.example.com/a", "escalate": escalate } }).to_string()
+}
+
+#[test]
+fn tool_batch_through_the_bridge_settles_on_chain() {
+    use bombyx_webx::tool as webx;
+    let mut fm = dev::manifest(1_000, 2_000, 64);
+    fm.max_input_tokens = 4096;
+    let fb = rules::Model::new(fm.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    let tm = bombyx_gateway::pricing::ToolManifest {
+        escalate_below: 1000,
+        eval_suite_hash: format!("sha256:{}", "ee".repeat(32)),
+        fallback_manifest_hash: bombyx_wallet::service::manifest_hash(fm.encode().as_bytes()).to_string(),
+        fallback_max_input_bytes: 160,
+        fallback_max_output_tokens: 32,
+        features_hash: webx::features_hash(),
+        max_input_bytes: 4096,
+        max_lines: 8,
+        model_weights_hash: webx::sha256(WEIGHTS.as_bytes()),
+        name: "webx-1".into(),
+        price_per_call: 7,
+        runtime: webx::RUNTIME.into(),
+        tool: webx::TOOL.into(),
+        vectors_hash: format!("sha256:{}", "ff".repeat(32)),
+    };
+    let tool = rules::Model::tool(tm.encode().into_bytes(), WEIGHTS.as_bytes().to_vec(), &fb).unwrap();
+    let mut w = world_with("tool", vec![fb, tool]);
+    let answers = w.dir.join("answers.jsonl");
+    std::fs::write(&answers, format!("{}\n", dev::ok_line("a", GOOD))).unwrap();
+    let seen = w.dir.join("fallback-input.jsonl");
+    w.provider_work(format!("cat > '{}'; cat '{}'", seen.display(), answers.display()));
+    let (b, addr, key) = w.bridge_with(false, 120, 20);
+    let api = Api { addr, key };
+
+    let models = api.ok("GET", "/v1/models", Value::Null);
+    assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "webx-1"), "{models}");
+    let f = api.upload(&format!("{}\n{}\n", tool_line("a", ARTICLE, true), tool_line("b", "<p>x</p>", false)));
+    let q = api.ok("POST", "/v1/quotes", json!({ "input_file_id": f }));
+    assert_eq!(q["lines"].as_u64(), Some(2));
+    let max = atoms(&q["max_price"]);
+    assert!(max > 2 * 7, "{q}");
+    let (code, v) = api.create(&f, Value::Null);
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"]["message"], "model webx-1 takes endpoint /v1/bombyx/tools/extract-article");
+    let (code, v) = api.json("POST", "/v1/batches", json!({ "input_file_id": f, "endpoint": "/v1/bombyx/tools/extract-article", "completion_window": "24h" }));
+    assert_eq!(code, 200, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+
+    let v = api.wait(&id, "completed", |v| v["status"] == "completed");
+    assert_eq!(v["request_counts"], json!({ "total": 2, "completed": 2, "failed": 0 }));
+    let (s, out) = api.raw("GET", &format!("/v1/files/{}/content", v["output_file_id"].as_str().unwrap()), "", b"");
+    assert_eq!(s, 200);
+    let rows: Vec<Value> = out.split(|&c| c == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect();
+    let body = |id: &str| rows.iter().find(|r| r["custom_id"] == id).unwrap()["response"]["body"].clone();
+    let (a, bb) = (body("a"), body("b"));
+    assert_eq!((a["escalated"].as_bool(), a["fallback_content"].as_str()), (Some(true), Some(GOOD)));
+    assert_eq!(a["output"], serde_json::from_str::<Value>(GOOD).unwrap());
+    assert_eq!((bb["escalated"].as_bool(), bb["tool"].as_str()), (Some(false), Some(webx::TOOL)));
+    assert!(bb.get("fallback_content").is_none());
+    let sub = std::fs::read_to_string(&seen).unwrap();
+    assert_eq!(sub.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["custom_id"].clone()).collect::<Vec<_>>(), [json!("a")]);
+
+    let metered = atoms(&v["bombyx"]["metered"]);
+    assert!(metered > 2 * 7 && metered <= max, "metered {metered}, quoted {max}");
+    let order = b.store.orders().unwrap()[0].order.clone();
+    let oid = parse_hash(&order).unwrap();
+    let budget = escrow(&w, &oid).unwrap().terms.budget.atoms();
+    api.ok("POST", &format!("/v1/orders/{order}/close"), Value::Null);
+    wait_until("closing at the metered tool cost", 60, || escrow(&w, &oid).and_then(|e| e.closing).is_some_and(|c| c.cumulative.atoms() == metered));
+    let cust = address_of(&kp(1));
+    let c0 = coins(&w, cust);
+    wait_until("finalized", 120, || state(&w.rpc, &oid).unwrap().escrow.is_none());
+    wait_until("refund spendable", 30, || coins(&w, cust) == c0 + budget - metered);
 }

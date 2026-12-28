@@ -36,7 +36,7 @@ Send `Authorization: Bearer <key>`. Requests with a missing or invalid key retur
 | Method | Path | Request and response |
 |---|---|---|
 | GET | `/v1/models` | Returns `{object:"list", data:[{id: model_name, object:"model", created:0, owned_by: gateway_address, bombyx: model_entry}]}`, where `model_entry` is the gateway's `/v1/info` model entry. |
-| GET | `/v1/models/{id}` | Returns one model. |
+| GET | `/v1/models/{id}` | Returns one model. `bombyx.available` is `true` when the configured provider is online and serves the model. |
 | POST | `/v1/files` | Multipart request: `purpose=batch`, `file`. Returns a file object with `status:"processed"`. Limit: 128 MiB. |
 | GET | `/v1/files`, `/v1/files/{id}` | Returns a file list or a file object, respectively. |
 | GET | `/v1/files/{id}/content` | Returns file bytes (`application/octet-stream`). |

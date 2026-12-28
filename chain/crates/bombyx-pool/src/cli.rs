@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 
 use bombyx_channel::server::{bind_and_serve, serve_until_signal};
 
-use crate::api::{App, Limits, public_router, router};
+use crate::api::{App, Limits, WebLimits, public_mining_router, public_router, router};
 use crate::payout::{PayoutConfig, Step, step};
 use crate::pool::{Config, Pool};
 use crate::store::Store;
@@ -80,6 +80,15 @@ enum Cmd {
         /// Read-only plain HTTP endpoint for browsers (info/miner/blocks/payouts/stats, GET only); loopback or private addresses only
         #[arg(long)]
         public_listen: Option<SocketAddr>,
+        /// Also expose browser mining routes (GET /v1/job and POST /v1/web-share for 0x8005 plain shares) on --public-listen
+        #[arg(long, requires = "public_listen")]
+        public_mining: bool,
+        /// Web shares per second per client IP on --public-mining (0 = unlimited)
+        #[arg(long, default_value_t = 2)]
+        web_share_rate: u64,
+        /// Web share burst limit per client IP on --public-mining
+        #[arg(long, default_value_t = 8)]
+        web_share_burst: u64,
     },
     /// Show miner statistics
     Stats {
@@ -108,12 +117,14 @@ struct Payer {
 struct Serve {
     listen: SocketAddr,
     public_listen: Option<SocketAddr>,
+    public_mining: bool,
     settle_secs: u64,
     limits: Limits,
+    web_limits: WebLimits,
 }
 
 fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Option<Payer>) -> Result<()> {
-    let Serve { listen, public_listen, settle_secs, limits } = sv;
+    let Serve { listen, public_listen, public_mining, settle_secs, limits, web_limits } = sv;
     if let Some(p) = public_listen
         && !bombyx_channel::server::is_private(p.ip())
     {
@@ -123,7 +134,7 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
         return Err(format!("{listen}: plaintext pool must bind a loopback or private address"));
     }
     eprintln!("[pool] network {} address {} maturity {}", pool.network, pool.cfg.address.to_text(pool.net), pool.maturity);
-    let app = App::with_limits(pool, limits);
+    let app = App::with_web_limits(pool, limits, web_limits);
     let a2 = app.clone();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
@@ -155,7 +166,8 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
         match public_listen {
             None => main.await,
             Some(p) => {
-                let public = bind_and_serve("pool-public", p, public_router(app), None);
+                let pub_app = if public_mining { public_mining_router(app) } else { public_router(app) };
+                let public = bind_and_serve("pool-public", p, pub_app, None);
                 tokio::try_join!(main, public).map(|_| ())
             }
         }
@@ -196,6 +208,9 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
             share_rate,
             share_burst,
             public_listen,
+            public_mining,
+            web_share_rate,
+            web_share_burst,
         } => {
             let rpc = rpc.require()?;
             let key = key.map(|k| load_key(&k).map(Arc::new)).transpose()?;
@@ -231,7 +246,8 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
                 pool = pool.with_plain(plain);
             }
             let limits = Limits { rate: share_rate, burst: share_burst };
-            serve_cmd(pool, Serve { listen, public_listen, settle_secs, limits }, identity, payer)
+            let web_limits = WebLimits { rate: web_share_rate, burst: web_share_burst };
+            serve_cmd(pool, Serve { listen, public_listen, public_mining, settle_secs, limits, web_limits }, identity, payer)
         }
         Cmd::Stats { pool, address } => {
             parse_user_address_any(&address)?;

@@ -1,0 +1,39 @@
+[package]
+name = "bombyx-libfuzzer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bombyx-fuzz = { path = ".." }
+
+[[bin]]
+name = "tx"
+path = "fuzz_targets/tx.rs"
+doc = false
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+doc = false
+
+[[bin]]
+name = "p2p"
+path = "fuzz_targets/p2p.rs"
+doc = false
+
+[[bin]]
+name = "vm"
+path = "fuzz_targets/vm.rs"
+doc = false
+
+[[bin]]
+name = "rpc"
+path = "fuzz_targets/rpc.rs"
+doc = false

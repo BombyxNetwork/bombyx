@@ -16,7 +16,8 @@ use bombyx_wallet::{Result, parse_hash};
 use serde_json::json;
 
 use crate::client::Client;
-use crate::cli::{Conn, connect, fetch_task, file, latest_receipt, order_view, poll, run_model, submit_result};
+use crate::cli::{Conn, Task, connect, fetch_task, file, latest_receipt, meter, model_manifest, order_view, poll, run_model, submit_result};
+use crate::pricing::Pricer;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -135,21 +136,28 @@ pub struct Served {
     pub manifest: Hash48,
     pub name: String,
     pub dir: PathBuf,
+    pub path: PathBuf,
 }
 
 impl Served {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let name = crate::pricing::Manifest::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?.name;
+        let name = if crate::pricing::is_tool_manifest(&bytes) {
+            crate::pricing::ToolManifest::parse(&bytes).map(|m| m.name)
+        } else {
+            crate::pricing::Manifest::parse(&bytes).map(|m| m.name)
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let dir = path.parent().ok_or_else(|| format!("{}: no parent directory", path.display()))?.to_path_buf();
-        Ok(Self { manifest: bombyx_wallet::service::manifest_hash(&bytes), name, dir })
+        Ok(Self { manifest: bombyx_wallet::service::manifest_hash(&bytes), name, dir, path })
     }
 }
 
 pub struct WorkOpts {
     pub cmd: String,
     pub models: Vec<Served>,
+    pub register_manifests: bool,
     pub workers: u32,
     pub once: bool,
     pub interval_ms: u64,
@@ -261,13 +269,50 @@ fn heartbeat(conn: &Conn, workers: u32, idle: u32, models: &[Served]) -> Result<
     Ok(())
 }
 
-fn check_served(conn: &Conn, models: &[Served]) -> Result<()> {
+pub fn register_manifest(conn: &Conn, manifest_path: &Path, tokenizer_path: Option<&Path>) -> Result<(Hash48, String, bool)> {
+    let bytes = std::fs::read(manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let parsed = crate::pricing::Manifest::parse(&bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest_str = std::str::from_utf8(&bytes).map_err(|_| "manifest must be utf-8")?;
+    let c = connect(conn)?;
+    let info = c.call("GET", "/v1/info", b"")?.json()?;
+    let known_tok = info["models"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|m| m["tokenizer_sha256"].as_str() == Some(parsed.tokenizer_sha256.as_str())));
+    let mut body = json!({ "manifest": manifest_str });
+    let tok_path = tokenizer_path.map(Path::to_path_buf).or_else(|| {
+        let p = manifest_path.parent()?.join("tokenizer.json");
+        p.exists().then_some(p)
+    });
+    if !known_tok {
+        let tp = tok_path.ok_or_else(|| format!("tokenizer.json is required for {} (gateway does not have tokenizer_sha256 {})", parsed.name, parsed.tokenizer_sha256))?;
+        let tok_text = std::fs::read_to_string(&tp).map_err(|e| format!("read {}: {e}", tp.display()))?;
+        body["tokenizer"] = json!(tok_text);
+    }
+    let reply = c.call("POST", "/v1/provider/manifests", body.to_string().as_bytes())?.json()?;
+    let hash = parse_hash(reply["manifest"].as_str().ok_or("bad register reply: missing manifest")?)?;
+    let name = reply["name"].as_str().ok_or("bad register reply: missing name")?.to_string();
+    let created = reply["created"].as_bool().unwrap_or(false);
+    Ok((hash, name, created))
+}
+
+fn check_served(conn: &Conn, models: &[Served], auto_register: bool) -> Result<()> {
     let info = connect(conn)?.call("GET", "/v1/info", b"")?.json()?;
     let listed: Vec<&str> = info["manifests"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_str).collect()).unwrap_or_default();
-    match models.iter().find(|m| !listed.contains(&m.manifest.to_string().as_str())) {
-        Some(m) => Err(format!("the gateway does not serve model {} (manifest {})", m.name, m.manifest)),
-        None => Ok(()),
+    for m in models {
+        if listed.contains(&m.manifest.to_string().as_str()) {
+            continue;
+        }
+        if auto_register {
+            let (h, name, created) = register_manifest(conn, &m.path, None)?;
+            if h != m.manifest {
+                return Err(format!("registered manifest hash {h} does not match {}", m.manifest));
+            }
+            eprintln!("[provider] registered community manifest {name} {h} (created={created})");
+        } else {
+            return Err(format!("the gateway does not serve model {} (manifest {})", m.name, m.manifest));
+        }
     }
+    Ok(())
 }
 
 fn serve_task(conn: &Conn, cmd: &str, models: &[Served], o: &Hash48, s: u64, i: u32) -> Result<u64> {
@@ -276,7 +321,20 @@ fn serve_task(conn: &Conn, cmd: &str, models: &[Served], o: &Hash48, s: u64, i: 
     if served.is_none() && !models.is_empty() {
         return Err(format!("model manifest {} is not served by this provider", t.manifest));
     }
-    let r = run_model(cmd, o, s, i, &t, served)?;
+    let mb = model_manifest(conn, &t.manifest)?;
+    let r = if crate::pricing::is_tool_manifest(&mb) {
+        let Pricer::Tool(tm) = meter(conn, &mb)? else { return Err("tool manifest did not load as a tool".into()) };
+        let fh = tm.fallback.hash;
+        let fs = models.iter().find(|m| m.manifest == fh);
+        if fs.is_none() && !models.is_empty() {
+            return Err(format!("tool {} needs fallback model {fh}, which this provider does not serve", tm.manifest.name));
+        }
+        crate::toolexec::run_tool(&tm, &t.input, &mut |sub| {
+            run_model(cmd, o, s, i, &Task { manifest: fh, input: sub.to_vec(), forbid_plain: t.forbid_plain }, fs)
+        })?
+    } else {
+        run_model(cmd, o, s, i, &t, served)?
+    };
     upload(conn, o, s, &r)
 }
 
@@ -332,7 +390,7 @@ pub fn work(conn: &Conn, o: WorkOpts) -> Result<()> {
         conn.unlocked = Some(bombyx_wallet::account::key_source(&conn.key)?);
     }
     if !o.models.is_empty() {
-        check_served(&conn, &o.models)?;
+        check_served(&conn, &o.models, o.register_manifests)?;
     }
     let models = Arc::new(o.models);
     let sh = Arc::new(Shared { inflight: Mutex::default(), failed: Mutex::default(), idle: AtomicU32::new(o.workers) });
@@ -413,7 +471,7 @@ mod tests {
         let cmd = r#"printf '%s|%s|%s' "$BOMBYX_MANIFEST" "${BOMBYX_MODEL-unset}" "${BOMBYX_MODEL_DIR-unset}""#;
         let t = crate::cli::Task { manifest: m, input: Vec::new(), forbid_plain: false };
         assert_eq!(run_model(cmd, &o, 1, 0, &t, None).unwrap(), format!("{m}|unset|unset").as_bytes());
-        let s = Served { manifest: m, name: "qwen3.5-4b".into(), dir: PathBuf::from("/models/qwen3.5-4b") };
+        let s = Served { manifest: m, name: "qwen3.5-4b".into(), dir: PathBuf::from("/models/qwen3.5-4b"), path: PathBuf::from("/models/qwen3.5-4b/manifest.json") };
         assert_eq!(run_model(cmd, &o, 1, 0, &t, Some(&s)).unwrap(), format!("{m}|qwen3.5-4b|/models/qwen3.5-4b").as_bytes());
     }
     use bombyx_crypto::Keypair;

@@ -21,6 +21,7 @@ bombyx-pouw = { path = "crates/bombyx-pouw", version = "0.6.0" }
 bombyx-channel = { path = "crates/bombyx-channel", version = "0.6.0" }
 bombyx-net = { path = "crates/bombyx-net", version = "0.6.0" }
 bombyx-wallet = { path = "crates/bombyx-wallet", version = "0.6.0" }
+bombyx-webx = { path = "crates/bombyx-webx" }
 bombyx-gateway = { path = "crates/bombyx-gateway", version = "0.6.0" }
 bombyx-client = { path = "crates/bombyx-client", version = "0.6.0" }
 bombyxd = { path = "crates/bombyxd", version = "0.6.0" }

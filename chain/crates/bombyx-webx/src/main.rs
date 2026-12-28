@@ -62,7 +62,7 @@ fn load(dir: &str) -> Models {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: bombyx-webx blocks|features|extract --models DIR < pages.jsonl  (lines {{\"id\", \"url\", \"html\"}})"
+        "usage: bombyx-webx blocks|features|extract --models DIR < pages.jsonl  (lines {{\"id\", \"url\", \"html\"}})\n       bombyx-webx pack --models DIR > weights.json"
     );
     std::process::exit(2);
 }
@@ -70,6 +70,22 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or_default();
+    if let ("pack", Some("--models"), Some(d)) = (cmd, args.get(2).map(String::as_str), args.get(3))
+    {
+        let read = |n: &str| {
+            let f = Path::new(d).join(format!("{n}.json"));
+            std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()))
+        };
+        let w = bombyx_webx::tool::pack(
+            &read("main"),
+            &read("title"),
+            &read("author"),
+            &read("date"),
+        )
+        .unwrap_or_else(|e| panic!("{d}: {e}"));
+        print!("{w}");
+        return;
+    }
     let models = match (cmd, args.get(2).map(String::as_str), args.get(3)) {
         ("extract", Some("--models"), Some(d)) => Some(load(d)),
         ("blocks" | "features", None, None) => None,

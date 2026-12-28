@@ -7,10 +7,13 @@ use bombyx_wallet::Result;
 use bombyx_wallet::auth::{AuthFile, AuthRequest, sign};
 use bombyx_wallet::service::{input_commitment, result_commitment};
 
-use crate::pricing::{Meter, Usage};
+use crate::pricing::{Meter, Pricer, ToolMeter, Usage};
 
 pub const PLAIN_ALLOW: &str = "allow";
 pub const PLAIN_FORBID: &str = "forbid";
+pub const MAX_COMMUNITY_MANIFESTS: usize = 256;
+pub const MAX_MANIFESTS_PER_PROVIDER: usize = 8;
+pub const MAX_TOKENIZER_BYTES: usize = 16 << 20;
 
 pub fn parse_plain_shares(v: Option<&serde_json::Value>) -> Result<bool> {
     match v.map(serde_json::Value::as_str) {
@@ -35,43 +38,212 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_input_bytes: 8 << 20, max_result_bytes: 8 << 20, max_lines: 1024, max_line_bytes: 64 << 10 }
+        Self { max_input_bytes: 8 << 20, max_result_bytes: 8 << 20, max_lines: 1024, max_line_bytes: 8 << 20 }
     }
 }
 
 pub struct Model {
     pub manifest: Vec<u8>,
-    pub tokenizer: Vec<u8>,
-    pub meter: Meter,
+    pub file: Vec<u8>,
+    pub meter: Pricer,
 }
 
 impl Model {
     pub fn new(manifest: Vec<u8>, tokenizer: Vec<u8>) -> Result<Self> {
-        let meter = Meter::new(&manifest, &tokenizer)?;
-        Ok(Self { manifest, tokenizer, meter })
+        let meter = Pricer::Chat(Box::new(Meter::new(&manifest, &tokenizer)?));
+        Ok(Self { manifest, file: tokenizer, meter })
     }
+
+    pub fn tool(manifest: Vec<u8>, weights: Vec<u8>, fallback: &Model) -> Result<Self> {
+        let Pricer::Chat(_) = fallback.meter else { return Err("a tool's fallback must be a chat model".into()) };
+        let fb = Meter::new(&fallback.manifest, &fallback.file)?;
+        let meter = Pricer::Tool(Box::new(ToolMeter::new(&manifest, &weights, fb)?));
+        Ok(Self { manifest, file: weights, meter })
+    }
+
+    pub fn tokenizer(&self) -> Option<&[u8]> {
+        matches!(self.meter, Pricer::Chat(_)).then_some(self.file.as_slice())
+    }
+
+    pub fn weights(&self) -> Option<&[u8]> {
+        matches!(self.meter, Pricer::Tool(_)).then_some(self.file.as_slice())
+    }
+}
+
+#[derive(Clone)]
+pub struct CommunityModel {
+    pub model: std::sync::Arc<Model>,
+    pub owner: Address,
+    pub registered_at: u64,
 }
 
 pub struct Gateway {
     pub chain: ChainId,
     pub key: std::sync::Arc<Keypair>,
     pub address: Address,
-    pub models: Vec<Model>,
+    pub models: Vec<std::sync::Arc<Model>>,
+    community: std::sync::RwLock<std::collections::BTreeMap<Hash48, CommunityModel>>,
+    pub allow_provider_manifests: bool,
     pub limits: Limits,
 }
 
 impl Gateway {
     pub fn new(chain: ChainId, key: Keypair, models: Vec<Model>, limits: Limits) -> Result<Self> {
         let mut seen = std::collections::HashSet::new();
-        if let Some(m) = models.iter().find(|m| !seen.insert(m.meter.hash)) {
-            return Err(format!("manifest {} listed twice", m.meter.hash));
+        if let Some(m) = models.iter().find(|m| !seen.insert(m.meter.hash())) {
+            return Err(format!("manifest {} listed twice", m.meter.hash()));
+        }
+        for m in &models {
+            if let Pricer::Tool(t) = &m.meter
+                && !seen.contains(&t.fallback.hash)
+            {
+                return Err(format!("tool {}: fallback model {} is not served by this gateway", t.manifest.name, t.fallback.hash));
+            }
         }
         let address = SpendPolicy::MlDsa65(key.public_key().clone()).address();
-        Ok(Self { chain, key: std::sync::Arc::new(key), address, models, limits })
+        let models = models.into_iter().map(std::sync::Arc::new).collect();
+        Ok(Self {
+            chain,
+            key: std::sync::Arc::new(key),
+            address,
+            models,
+            community: std::sync::RwLock::default(),
+            allow_provider_manifests: false,
+            limits,
+        })
     }
 
-    pub fn model(&self, manifest: &Hash48) -> Result<&Model> {
-        self.models.iter().find(|m| m.meter.hash == *manifest).ok_or_else(|| format!("model manifest {manifest} is not served by this gateway"))
+    pub fn with_provider_manifests(mut self, allow: bool) -> Self {
+        self.allow_provider_manifests = allow;
+        self
+    }
+
+    pub fn model(&self, manifest: &Hash48) -> Result<std::sync::Arc<Model>> {
+        if let Some(m) = self.models.iter().find(|m| m.meter.hash() == *manifest) {
+            return Ok(std::sync::Arc::clone(m));
+        }
+        let c = self.community.read().unwrap_or_else(|e| e.into_inner());
+        c.get(manifest)
+            .map(|e| std::sync::Arc::clone(&e.model))
+            .ok_or_else(|| format!("model manifest {manifest} is not served by this gateway"))
+    }
+
+    pub fn model_count(&self) -> usize {
+        self.models.len() + self.community.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn all_models(&self) -> Vec<(std::sync::Arc<Model>, Option<Address>)> {
+        let mut out: Vec<_> = self.models.iter().map(|m| (std::sync::Arc::clone(m), None)).collect();
+        let c = self.community.read().unwrap_or_else(|e| e.into_inner());
+        out.extend(c.values().map(|e| (std::sync::Arc::clone(&e.model), Some(e.owner))));
+        out
+    }
+
+    pub fn tokenizer_by_sha256(&self, sha256: &str) -> Option<Vec<u8>> {
+        for m in &self.models {
+            if let Pricer::Chat(c) = &m.meter
+                && c.manifest.tokenizer_sha256 == sha256
+            {
+                return Some(m.file.clone());
+            }
+        }
+        let c = self.community.read().unwrap_or_else(|e| e.into_inner());
+        for e in c.values() {
+            if let Pricer::Chat(cm) = &e.model.meter
+                && cm.manifest.tokenizer_sha256 == sha256
+            {
+                return Some(e.model.file.clone());
+            }
+        }
+        None
+    }
+
+    pub fn admit_community_manifest(&self, owner: Address, manifest_bytes: &[u8], tokenizer: Option<&[u8]>) -> Result<(std::sync::Arc<Model>, Vec<u8>, bool)> {
+        if !self.allow_provider_manifests {
+            return Err("provider manifest registration is disabled on this gateway".into());
+        }
+        if crate::pricing::is_tool_manifest(manifest_bytes) {
+            return Err("tool manifests cannot be registered by providers".into());
+        }
+        let parsed = crate::pricing::Manifest::parse(manifest_bytes)?;
+        let hash = bombyx_wallet::service::manifest_hash(manifest_bytes);
+        if self.models.iter().any(|m| m.meter.hash() == hash) {
+            return Err("manifest is already an official model on this gateway".into());
+        }
+        for om in &self.models {
+            if let Pricer::Chat(c) = &om.meter
+                && c.manifest.name == parsed.name
+            {
+                let o = &c.manifest;
+                let same = o.model_weights_hash == parsed.model_weights_hash
+                    && o.tokenizer_sha256 == parsed.tokenizer_sha256
+                    && o.quantization == parsed.quantization
+                    && o.kernel_profile == parsed.kernel_profile
+                    && o.decoding == parsed.decoding
+                    && o.eval_suite_hash == parsed.eval_suite_hash;
+                if !same {
+                    return Err(format!(
+                        "official model {:?} cannot be registered with different weights, tokenizer, quantization, kernel_profile, decoding, or eval_suite_hash",
+                        parsed.name
+                    ));
+                }
+            }
+        }
+        {
+            let c = self.community.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = c.get(&hash) {
+                return if existing.owner == owner {
+                    Ok((std::sync::Arc::clone(&existing.model), existing.model.file.clone(), false))
+                } else {
+                    Err(format!("manifest {hash} is already registered by another provider"))
+                };
+            }
+            if c.len() >= MAX_COMMUNITY_MANIFESTS {
+                return Err(format!("gateway reached the limit of {MAX_COMMUNITY_MANIFESTS} community manifests"));
+            }
+            if c.values().filter(|e| e.owner == owner).count() >= MAX_MANIFESTS_PER_PROVIDER {
+                return Err(format!("provider reached the limit of {MAX_MANIFESTS_PER_PROVIDER} registered manifests"));
+            }
+        }
+        let tok = match tokenizer {
+            Some(b) => {
+                if b.len() > MAX_TOKENIZER_BYTES {
+                    return Err(format!("tokenizer exceeds {MAX_TOKENIZER_BYTES} bytes"));
+                }
+                b.to_vec()
+            }
+            None => self
+                .tokenizer_by_sha256(&parsed.tokenizer_sha256)
+                .ok_or_else(|| "tokenizer is required when tokenizer_sha256 is not already known to this gateway".to_string())?,
+        };
+        let model = std::sync::Arc::new(Model::new(manifest_bytes.to_vec(), tok.clone())?);
+        Ok((model, tok, true))
+    }
+
+    pub fn insert_community(&self, owner: Address, model: std::sync::Arc<Model>, registered_at: u64) -> Result<bool> {
+        let hash = model.meter.hash();
+        let mut c = self.community.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = c.get(&hash) {
+            return if existing.owner == owner { Ok(false) } else { Err(format!("manifest {hash} is already registered by another provider")) };
+        }
+        if c.len() >= MAX_COMMUNITY_MANIFESTS {
+            return Err(format!("gateway reached the limit of {MAX_COMMUNITY_MANIFESTS} community manifests"));
+        }
+        if c.values().filter(|e| e.owner == owner).count() >= MAX_MANIFESTS_PER_PROVIDER {
+            return Err(format!("provider reached the limit of {MAX_MANIFESTS_PER_PROVIDER} registered manifests"));
+        }
+        c.insert(hash, CommunityModel { model, owner, registered_at });
+        Ok(true)
+    }
+
+    pub fn load_community(&self, owner: Address, manifest_bytes: Vec<u8>, tokenizer: Vec<u8>, registered_at: u64) -> Result<()> {
+        let hash = bombyx_wallet::service::manifest_hash(&manifest_bytes);
+        if self.models.iter().any(|m| m.meter.hash() == hash) {
+            return Ok(());
+        }
+        let model = std::sync::Arc::new(Model::new(manifest_bytes, tokenizer)?);
+        self.community.write().unwrap_or_else(|e| e.into_inner()).insert(hash, CommunityModel { model, owner, registered_at });
+        Ok(())
     }
 }
 
@@ -357,7 +529,7 @@ pub(crate) mod tests {
         let (cust, prov, gk) = (kp(1), kp(2), kp(4));
         let chain = ChainId::from_network("devnet");
         let gw = Gateway::new(chain, gk, vec![toy_model()], Limits::default()).unwrap();
-        let m = gw.models[0].meter.hash;
+        let m = gw.models[0].meter.hash();
         let terms = OrderTerms {
             customer: addr(&cust),
             provider: addr(&prov),
