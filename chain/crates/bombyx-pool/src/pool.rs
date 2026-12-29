@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
 use bombyx_consensus::{Certificate, HEADER_LEN, Header, MAX_CERTIFICATE_BYTES, WorkError, WorkVerifier};
@@ -60,6 +60,28 @@ struct Jobs {
     best_changed_at: u64,
     refetch: bool,
     checked_at: Option<std::time::Instant>,
+    proving_slots: HashSet<(u64, Hash48)>,
+    won_slots: VecDeque<(u64, Hash48)>,
+}
+
+struct BlockSlotGuard<'a> {
+    jobs: &'a Mutex<Jobs>,
+    slot: (u64, Hash48),
+    won: bool,
+}
+
+impl Drop for BlockSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut j) = self.jobs.lock() {
+            j.proving_slots.remove(&self.slot);
+            if self.won && !j.won_slots.contains(&self.slot) {
+                if j.won_slots.len() >= MAX_JOBS * 4 {
+                    j.won_slots.pop_front();
+                }
+                j.won_slots.push_back(self.slot);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +161,17 @@ impl Pool {
         let tips = TipWatch::start(cfg.rpc.clone());
         let chain = ChainId::from_network(&i.network);
         let net = bombyx_crypto::NetClass::of(&i.network)?;
-        let jobs = Jobs { list: VecDeque::new(), tip: Hash48::ZERO, mined: 0, best: 0, best_changed_at: 0, refetch: true, checked_at: None };
+        let jobs = Jobs {
+            list: VecDeque::new(),
+            tip: Hash48::ZERO,
+            mined: 0,
+            best: 0,
+            best_changed_at: 0,
+            refetch: true,
+            checked_at: None,
+            proving_slots: HashSet::new(),
+            won_slots: VecDeque::new(),
+        };
         let vardiff = Mutex::new(Vardiff::new(cfg.vardiff));
         Ok(Self { cfg, chain, network: i.network, net, maturity, store, verifier, plain: None, jobs: Mutex::new(jobs), vardiff, tips })
     }
@@ -286,6 +318,14 @@ impl Pool {
         if !is_block {
             return Ok(Ok(Accepted::Share { seq }));
         }
+        let slot = (header.height, header.parent);
+        let mut guard = {
+            let mut j = self.lock()?;
+            if j.won_slots.contains(&slot) || !j.proving_slots.insert(slot) {
+                return Ok(Ok(Accepted::Share { seq }));
+            }
+            BlockSlotGuard { jobs: &self.jobs, slot, won: false }
+        };
         let cert = match (&plain, self.plain.as_deref()) {
             (Some(v), Some(backend)) => match prove_plain_share(backend, &header, v) {
                 Ok(c) => c,
@@ -295,9 +335,11 @@ impl Pool {
         };
         match submit_work(&self.cfg.rpc, &header, &cert) {
             Ok((bid, outcome)) => {
+                guard.won = true;
                 if outcome == Outcome::Accepted {
                     self.lock()?.refetch = true;
                 }
+                drop(guard);
                 let window = block_work(header.target).checked_mul(U256::from(self.cfg.window_factor)).unwrap_or(U256::MAX);
                 self.store.record_block(&bid, header.height, job.coinbase, seq, now, miner, window, self.cfg.fee_bps)?;
                 Ok(Ok(Accepted::Block { seq, id: bid, outcome }))

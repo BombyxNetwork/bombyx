@@ -1151,3 +1151,97 @@ fn vardiff_pool_integration_credits_exact_matched_target_work() {
     let rej = pool.submit_share(m, w, &expired_share, 2070).unwrap();
     assert!(matches!(rej, Err(Reject::Invalid(_))), "expected reject after grace, got {rej:?}");
 }
+
+#[test]
+fn same_height_competing_blocks_are_proved_and_recorded_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use bombyx_pouw::plain::{Opening, PlainShare, PlainShareBackend, SHARE_PLAIN, leaf_indices, sibling_count, tile_indices, total_leaves};
+    use bombyx_pouw::{CERT_POUW_V2_PQ, PUBLIC_DATA_LEN, PouwHeader, statement_commitment};
+
+    // 1. Sequential duplicate block-meeting shares on the same (height, parent):
+    //    both shares are credited, only ONE block is submitted and recorded as Pending.
+    let t = net("dedup-slot");
+    let m1 = miner(41);
+    let j = t.pool.job(1000).unwrap();
+    let mut nonce = 0u64;
+    let (h1, c1) = find(&j, &mut nonce, true);
+    let (h2, c2) = find(&j, &mut nonce, true);
+    assert_eq!(h1.height, h2.height);
+    assert_eq!(h1.parent, h2.parent);
+    assert_ne!(h1.statement_commitment, h2.statement_commitment);
+
+    let r1 = t.pool.submit_share(m1, Default::default(), &encode_share(&h1, &c1), 1001).unwrap().unwrap();
+    assert!(matches!(r1, Accepted::Block { .. }), "first winning share should submit block: {r1:?}");
+    let r2 = t.pool.submit_share(m1, Default::default(), &encode_share(&h2, &c2), 1002).unwrap().unwrap();
+    assert!(matches!(r2, Accepted::Share { .. }), "second winning share at same (height,parent) must downgrade to Share: {r2:?}");
+    assert_eq!(t.pool.store.blocks().unwrap().len(), 1);
+    assert_eq!(t.pool.store.miner(&m1).unwrap().shares, 2);
+
+    // 2. Concurrent plain-share race on the same (height, parent): prove() must execute only ONCE.
+    let prove_calls = Arc::new(AtomicUsize::new(0));
+    struct SlowBlockPlain(Arc<AtomicUsize>);
+    impl PlainShareBackend for SlowBlockPlain {
+        fn evaluate(&self, _header: &PouwHeader, share: &PlainShare) -> Result<[u8; PUBLIC_DATA_LEN], &'static str> {
+            let mut pd = [0u8; PUBLIC_DATA_LEN];
+            pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+            pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+            pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+            pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+            pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+            pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+            Ok(pd)
+        }
+        fn meets(&self, _header: &PouwHeader, _public_data: &[u8; PUBLIC_DATA_LEN], _bound_nbits: u32) -> bool {
+            true
+        }
+        fn prove(&self, header: &PouwHeader, share: &PlainShare) -> Result<([u8; PUBLIC_DATA_LEN], Vec<u8>), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok((self.evaluate(header, share).unwrap(), vec![0u8; 32]))
+        }
+    }
+
+    let mut t2 = net("dedup-race");
+    t2.pool = t2.pool.with_plain(Box::new(SlowBlockPlain(prove_calls.clone())));
+    let pool = Arc::new(t2.pool);
+    let jp = pool.job(2000).unwrap();
+    let mk_plain = |m: u32| {
+        let a_leaves = leaf_indices(&tile_indices(0), 1024);
+        let na = a_leaves.len();
+        let sa = sibling_count(&a_leaves, total_leaves(m, 1024));
+        let b_leaves = leaf_indices(&tile_indices(0), 1024);
+        let nb = b_leaves.len();
+        let sb = sibling_count(&b_leaves, total_leaves(128, 1024));
+        let share = PlainShare {
+            m,
+            n: 128,
+            k: 1024,
+            rank: 64,
+            t_rows: 0,
+            t_cols: 0,
+            a: Opening { leaves: vec![[0u8; 1024]; na], siblings: vec![[0u8; 32]; sa] },
+            bt: Opening { leaves: vec![[0u8; 1024]; nb], siblings: vec![[0u8; 32]; sb] },
+        };
+        let mut pd = [0u8; PUBLIC_DATA_LEN];
+        pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+        pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+        pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+        pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+        pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+        pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+        let mut h = jp.header;
+        h.statement_commitment = statement_commitment(CERT_POUW_V2_PQ, &pd);
+        encode_share(&h, &Certificate { version: SHARE_PLAIN, proof: share.encode() })
+    };
+    let b1 = mk_plain(128);
+    let b2 = mk_plain(256);
+    let p1 = pool.clone();
+    let p2 = pool.clone();
+    let th1 = std::thread::spawn(move || p1.submit_share(m1, Default::default(), &b1, 2001).unwrap().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let th2 = std::thread::spawn(move || p2.submit_share(m1, Default::default(), &b2, 2001).unwrap().unwrap());
+    let _ = th1.join().unwrap();
+    let r_second = th2.join().unwrap();
+    assert!(matches!(r_second, Accepted::Share { .. }), "racing second plain share must not prove concurrently: {r_second:?}");
+    assert_eq!(prove_calls.load(Ordering::SeqCst), 1, "prove() must run strictly once per (height, parent)");
+}
