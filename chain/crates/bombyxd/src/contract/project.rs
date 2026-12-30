@@ -59,7 +59,7 @@ fn contract_packages(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(super) fn build_commands(dir: &Path) -> Result<(Vec<Command>, PathBuf)> {
+pub(super) fn build_commands(dir: &Path) -> Result<(Vec<(String, Command)>, PathBuf)> {
     let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let commands = contract_packages(&dir)?
         .into_iter()
@@ -70,25 +70,49 @@ pub(super) fn build_commands(dir: &Path) -> Result<(Vec<Command>, PathBuf)> {
                 .args(["-p", &package, "--lib", "--crate-type", "cdylib"])
                 .current_dir(&dir)
                 .env_remove("RUSTFLAGS");
-            cmd
+            (package, cmd)
         })
         .collect();
     Ok((commands, dir.join("target/wasm32v1-none/release")))
 }
 
-pub fn build(dir: &Path) -> Result<Vec<Artifact>> {
-    let (commands, out) = build_commands(dir)?;
-    for mut cmd in commands {
-        let output = cmd.output().map_err(|e| format!("run cargo: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "{BUILD_ERROR}\n{}",
-                String::from_utf8_lossy(&output.stderr).trim_end()
-            ));
+fn run_streaming(cmd: &mut Command) -> Result<(bool, String)> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run cargo: {e}"))?;
+    let mut captured = String::new();
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines() {
+            let line = line.map_err(|e| format!("read cargo stderr: {e}"))?;
+            eprintln!("{line}");
+            if captured.len() < 16_384 {
+                if !captured.is_empty() {
+                    captured.push('\n');
+                }
+                captured.push_str(&line);
+            }
         }
     }
+    let status = child.wait().map_err(|e| format!("wait cargo: {e}"))?;
+    Ok((status.success(), captured))
+}
+
+pub fn build(dir: &Path) -> Result<Vec<Artifact>> {
+    let (commands, out) = build_commands(dir)?;
+    let mut packages = Vec::with_capacity(commands.len());
+    for (package, mut cmd) in commands {
+        let (ok, stderr) = run_streaming(&mut cmd)?;
+        if !ok {
+            return Err(format!("{BUILD_ERROR}\n{}", stderr.trim_end()));
+        }
+        packages.push(package);
+    }
     let mut errors = Vec::new();
-    validate_build(&out, |artifact, error| {
+    validate_build_packages(&out, &packages, |artifact, error| {
         if let Some(reason) = error {
             errors.push(format!("{}: {reason}", artifact.path.display()));
         }
@@ -102,20 +126,28 @@ pub fn build(dir: &Path) -> Result<Vec<Artifact>> {
     })
 }
 
-pub(super) fn validate_build(
+pub(super) fn validate_build_packages(
     out: &Path,
+    packages: &[String],
     mut report: impl FnMut(&Artifact, Option<&str>),
 ) -> Result<Vec<Artifact>> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(out)
-        .map_err(|e| format!("{}: {e}", out.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
-        .collect();
+    let mut files: Vec<PathBuf> = if packages.is_empty() {
+        std::fs::read_dir(out)
+            .map_err(|e| format!("{}: {e}", out.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "wasm"))
+            .collect()
+    } else {
+        packages
+            .iter()
+            .map(|p| out.join(format!("{}.wasm", p.replace('-', "_"))))
+            .collect()
+    };
     files.sort();
     let mut modules = Vec::new();
     let mut bad = 0;
     for path in files {
-        let code = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let code = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let module = Artifact {
             path,
             bytes: code.len(),
@@ -156,22 +188,23 @@ fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
     })
 }
 
-fn package_name(dir: &Path) -> Result<&str> {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+fn package_name(dir: &Path) -> Result<String> {
+    let abs = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if !valid_package_name(name) {
         return Err(format!(
             "{}: directory name must be a package name ([a-z][a-z0-9_-]*, at most 64 bytes)",
             dir.display()
         ));
     }
-    Ok(name)
+    Ok(name.to_string())
 }
 
 pub fn new_project(dir: &Path, chain_dir: Option<PathBuf>) -> Result<String> {
     let name = package_name(dir)?;
     let Some(chain_dir) = chain_dir else {
         let version = concat!("version = \"", env!("CARGO_PKG_VERSION"), "\"");
-        return write_project(dir, name, version, version);
+        return write_project(dir, &name, version, version);
     };
     let path_of = |rel: &str| -> Result<String> {
         let p = chain_dir.join(rel);
@@ -198,17 +231,33 @@ pub fn new_project(dir: &Path, chain_dir: Option<PathBuf>) -> Result<String> {
     );
     write_project(
         dir,
-        name,
+        &name,
         &format!("path = \"{sdk}\""),
         &format!("path = \"{test}\""),
     )
 }
 
 fn write_project(dir: &Path, name: &str, sdk: &str, test: &str) -> Result<String> {
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!("{}: exists and is not a directory", dir.display()));
+        }
+        if std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .next()
+            .is_some()
+        {
+            return Err(format!(
+                "{}: directory already exists and is not empty",
+                dir.display()
+            ));
+        }
+    } else {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let krate = name.replace('-', "_");
     let vars = [("name", name), ("crate", &krate), ("sdk", sdk), ("test", test)];
     for (rel, tpl) in [

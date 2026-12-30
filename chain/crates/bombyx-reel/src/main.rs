@@ -3,7 +3,7 @@ mod config;
 mod journal;
 mod resolve;
 mod script;
-use bombyx_wallet::{address_of, parse_user_address};
+use bombyx_wallet::{address_of, parse_id};
 use client::Client;
 use journal::Journal;
 use resolve::Call;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{ExitCode, Stdio},
 };
 
 #[derive(Parser)]
@@ -28,9 +28,19 @@ struct Cli {
     #[arg(long, global = true)]
     rpc: Option<String>,
     #[arg(long, global = true)]
+    chain: Option<String>,
+    #[arg(long, global = true)]
     key: Option<String>,
     #[arg(long, global = true)]
     json: bool,
+    #[arg(
+        long,
+        global = true,
+        help = "Explicitly sign a replacement for a recorded step"
+    )]
+    restart: Option<String>,
+    #[arg(long = "final", global = true, help = "Wait for finality")]
+    wait_final: bool,
     #[arg(
         long,
         help = "Forget the selected network's records without sending transactions"
@@ -40,12 +50,9 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
-#[derive(clap::Args)]
-struct Resume {
-    #[arg(long, help = "Explicitly sign a replacement for a recorded step")]
-    restart: Option<String>,
-    #[arg(long = "final", help = "Wait for finality")]
-    wait_final: bool,
+pub struct Resume {
+    pub restart: Option<String>,
+    pub wait_final: bool,
 }
 
 #[derive(Subcommand)]
@@ -54,10 +61,8 @@ enum Cmd {
     Run {
         #[arg(long, default_value = "deploy.toml")]
         file: PathBuf,
-        #[arg(long,conflicts_with_all=["restart","wait_final"])]
+        #[arg(long)]
         dry_run: bool,
-        #[command(flatten)]
-        resume: Resume,
     },
     #[command(about = "Build, deploy and register the IDL")]
     Deploy {
@@ -65,16 +70,18 @@ enum Cmd {
         #[arg(long)]
         no_idl: bool,
         #[arg(long)]
+        keep_idl: bool,
+        #[arg(long)]
+        salt: Option<String>,
+        #[arg(long)]
         fee: Option<u64>,
-        #[command(flatten)]
-        resume: Resume,
     },
     #[command(about = "Simulate and submit a contract call")]
     Call {
         #[command(flatten)]
         call: Call,
-        #[command(flatten)]
-        resume: Resume,
+        #[arg(long, help = "Skip preflight simulation (requires --gas)")]
+        skip_preflight: bool,
     },
     #[command(about = "Preview a call without submitting it")]
     Simulate {
@@ -85,6 +92,32 @@ enum Cmd {
     },
     #[command(about = "Inspect a program or account")]
     Show { account: String },
+    #[command(about = "Derive a PDA for a program and seeds")]
+    Pda {
+        program: String,
+        #[arg(required = true)]
+        seeds: Vec<String>,
+    },
+    #[command(about = "Inspect, register or clear a program IDL")]
+    Idl {
+        program: String,
+        #[arg(long, conflicts_with_all = ["clear", "raw"])]
+        set: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["set", "raw"])]
+        clear: bool,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        fee: Option<u64>,
+    },
+    #[command(about = "Show recorded deployments and steps for this network")]
+    Status,
+    #[command(about = "Verify local Wasm bytecode against an on-chain program")]
+    Verify {
+        contract: Option<String>,
+        #[arg(long)]
+        program: Option<String>,
+    },
     #[command(about = "Decode the receipt for a confirmed transaction")]
     Logs {
         txid: String,
@@ -94,12 +127,7 @@ enum Cmd {
     #[command(about = "Show a spendable balance")]
     Balance { address: Option<String> },
     #[command(about = "Send a decimal amount of BOMX")]
-    Send {
-        address: String,
-        amount: String,
-        #[command(flatten)]
-        resume: Resume,
-    },
+    Send { address: String, amount: String },
     #[command(about = "Start a private loopback chain with ten public test keys")]
     Node {
         #[arg(long, default_value = "127.0.0.1")]
@@ -124,18 +152,25 @@ enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    #[command(about = "Generate a client from an IDL or built Wasm module")]
+    #[command(about = "Generate a client from an IDL, on-chain program or built Wasm module")]
     Gen {
         #[arg(long)]
         lang: contract_gen::Lang,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["program", "contract"])]
         idl: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["idl", "contract"])]
+        program: Option<String>,
+        #[arg(long, conflicts_with_all = ["idl", "program"])]
+        contract: Option<String>,
     },
 }
 
 fn write(path: &Path, data: &str) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -162,17 +197,39 @@ fn build(s: &Settings) -> Result<Vec<contract::Artifact>> {
     })
 }
 
+fn reject_resume(resume: &Resume, context: &str) -> Result<()> {
+    if resume.restart.is_some() || resume.wait_final {
+        return Err(format!("--restart and --final are not supported with {context}."));
+    }
+    Ok(())
+}
+
 fn execute(cli: Cli) -> Result<Option<Value>> {
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let resume = Resume {
+        restart: cli.restart,
+        wait_final: cli.wait_final,
+    };
     let load = || {
         Settings::load(
             &cwd,
             cli.network.as_deref(),
             cli.rpc.as_deref(),
+            cli.chain.as_deref(),
+            cli.key.as_deref(),
+        )
+    };
+    let load_standalone = || {
+        Settings::load_or_standalone(
+            &cwd,
+            cli.network.as_deref(),
+            cli.rpc.as_deref(),
+            cli.chain.as_deref(),
             cli.key.as_deref(),
         )
     };
     if cli.reset {
+        reject_resume(&resume, "--reset")?;
         if cli.cmd.is_some() {
             return Err("Use reel --reset alone to clear this network's records.".into());
         }
@@ -180,35 +237,55 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
     }
     let cmd = cli.cmd.ok_or("Choose a command. Run reel --help.")?;
     if let Cmd::Init { dir, sdk_path } = cmd {
+        reject_resume(&resume, "reel init")?;
         return init(&dir, sdk_path).map(Some);
     }
     if let Cmd::Node { host, port, data } = cmd {
+        reject_resume(&resume, "reel node")?;
         node::run(host, port, data.as_deref(), cli.json)?;
         return Ok(None);
     }
     if matches!(cmd, Cmd::Accounts) && !cwd.ancestors().any(|p| p.join("reel.toml").is_file()) {
+        reject_resume(&resume, "reel accounts")?;
         if cli.network.as_deref().is_some_and(|n| n != "local") {
             return Err("Use the local network for reel accounts.".into());
         }
         node::accounts(
-            "devnet",
+            cli.chain.as_deref().unwrap_or("devnet"),
             cli.rpc.as_deref().unwrap_or("http://127.0.0.1:18545"),
             cli.json,
         )?;
         return Ok(None);
     }
-    let s = load()?;
+    let allows_standalone = matches!(
+        &cmd,
+        Cmd::Show { .. }
+            | Cmd::Pda { .. }
+            | Cmd::Logs { .. }
+            | Cmd::Balance { .. }
+            | Cmd::Simulate { .. }
+            | Cmd::Idl { set: None, clear: false, .. }
+            | Cmd::Gen { idl: Some(_), .. }
+            | Cmd::Gen { program: Some(_), .. }
+    );
+    let s = if allows_standalone {
+        load_standalone()?
+    } else {
+        load()?
+    };
     let v = match cmd {
-        Cmd::Run {
-            file,
-            dry_run,
-            resume,
-        } => script::run(&s, &file, dry_run, resume)?,
+        Cmd::Run { file, dry_run } => {
+            if dry_run {
+                reject_resume(&resume, "--dry-run")?;
+            }
+            script::run(&s, &file, dry_run, resume)?
+        }
         Cmd::Deploy {
             contract,
             no_idl,
+            keep_idl,
+            salt,
             fee,
-            resume,
         } => {
             let c = Client::new(&s)?;
             let mut j = Journal::open(&c, resume.restart, resume.wait_final)?;
@@ -218,41 +295,86 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 ids.push(format!("{id}.idl"))
             }
             j.check_restart(&ids)?;
+            let salt = salt.as_deref().map(parse_id).transpose()?;
             build(&s)?;
-            c.deploy(&mut j, &c.payer()?, &id, &id, no_idl, fee)?
+            c.deploy(&mut j, &c.payer()?, &id, &id, no_idl, keep_idl, salt, fee)?
         }
-        Cmd::Call { call, resume } => {
+        Cmd::Call {
+            call,
+            skip_preflight,
+        } => {
             let c = Client::new(&s)?;
             let mut j = Journal::open(&c, resume.restart, resume.wait_final)?;
             j.repeat = true;
             let id = format!("{}-{}", call.program, call.instruction);
             j.check_restart(std::slice::from_ref(&id))?;
             let key = c.payer()?;
-            c.call(&mut j, &id, &call, Some(&key), address_of(&key))?
+            c.call(&mut j, &id, &call, Some(&key), address_of(&key), skip_preflight)?
         }
         Cmd::Simulate { call, signer } => {
+            reject_resume(&resume, "reel simulate")?;
             let c = Client::new(&s)?;
-            let mut j = Journal::open(&c, None, false)?;
+            let mut j = Journal::read_only(&c)?;
             let a = match signer {
-                Some(a) => parse_user_address(&a, c.net)?,
+                Some(a) => crate::resolve::wallet_address(&a, c.net, (&s.chain, &s.rpc))?,
                 None => address_of(&c.payer()?),
             };
-            c.call(&mut j, "", &call, None, a)?
+            c.call(&mut j, "", &call, None, a, false)?
         }
         Cmd::Show { account } => {
+            reject_resume(&resume, "reel show")?;
             let c = Client::new(&s)?;
-            c.show(&Journal::open(&c, None, false)?, &account)?
+            let j = Journal::read_only(&c)?;
+            c.show(&j, &account)?
+        }
+        Cmd::Pda { program, seeds } => {
+            reject_resume(&resume, "reel pda")?;
+            let c = Client::new(&s)?;
+            let j = Journal::read_only(&c)?;
+            c.pda(&j, &program, &seeds)?
+        }
+        Cmd::Idl {
+            program,
+            set,
+            clear,
+            raw,
+            fee,
+        } => {
+            let c = Client::new(&s)?;
+            if set.is_some() || clear {
+                let mut j = Journal::open(&c, resume.restart, resume.wait_final)?;
+                let step_id = format!("{program}.idl");
+                j.check_restart(std::slice::from_ref(&step_id))?;
+                c.idl_set(&mut j, &program, set.as_deref(), clear, fee)?
+            } else {
+                reject_resume(&resume, "reel idl")?;
+                let j = Journal::read_only(&c)?;
+                c.idl_inspect(&j, &program, raw)?
+            }
+        }
+        Cmd::Status => {
+            reject_resume(&resume, "reel status")?;
+            let c = Client::new(&s)?;
+            let j = Journal::read_only(&c)?;
+            j.status_json(&s.network, &s.rpc)
+        }
+        Cmd::Verify { contract, program } => {
+            reject_resume(&resume, "reel verify")?;
+            let c = Client::new(&s)?;
+            let j = Journal::read_only(&c)?;
+            c.verify(&j, contract.as_deref(), program.as_deref())?
         }
         Cmd::Logs { txid, idl } => {
+            reject_resume(&resume, "reel logs")?;
             let c = Client::new(&s)?;
-            c.logs(&Journal::open(&c, None, false)?, &txid, idl.as_deref())?
+            let j = Journal::read_only(&c)?;
+            c.logs(&j, &txid, idl.as_deref())?
         }
-        Cmd::Balance { address } => Client::new(&s)?.balance(address.as_deref())?,
-        Cmd::Send {
-            address,
-            amount,
-            resume,
-        } => {
+        Cmd::Balance { address } => {
+            reject_resume(&resume, "reel balance")?;
+            Client::new(&s)?.balance(address.as_deref())?
+        }
+        Cmd::Send { address, amount } => {
             let c = Client::new(&s)?;
             let mut j = Journal::open(&c, resume.restart, resume.wait_final)?;
             j.repeat = true;
@@ -261,33 +383,56 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         }
         Cmd::Init { .. } | Cmd::Node { .. } => unreachable!(),
         Cmd::Accounts => {
+            reject_resume(&resume, "reel accounts")?;
             node::accounts(&s.chain, &s.rpc, cli.json)?;
             return Ok(None);
         }
         Cmd::Build => {
+            reject_resume(&resume, "reel build")?;
             let artifacts:Vec<_>=build(&s)?.iter().map(|a|json!({"path":a.path,"bytes":a.bytes,"deposit_atoms":a.deposit.to_string()})).collect();
             json!({"artifacts":artifacts})
         }
         Cmd::Test { args } => {
+            reject_resume(&resume, "reel test")?;
             build(&s)?;
-            let output = contract::test_command(&s.root, &args)
-                .output()
+            let status = contract::test_command(&s.root, &args)
+                .stdout(Stdio::from(std::io::stderr()))
+                .stderr(Stdio::inherit())
+                .status()
                 .map_err(|e| format!("run cargo test: {e}"))?;
-            eprint!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout)
-            );
-            if !output.status.success() {
+            if !status.success() {
                 return Err("cargo test failed. Check the diagnostics above.".into());
             }
             json!({"tests":"passed"})
         }
-        Cmd::Gen { lang, out, idl } => {
-            let file = idl.map_or_else(|| s.wasm(&s.name), |p| s.root.join(p));
-            let idl = contract::load_idl(&file)
-                .map_err(|e| format!("{e}. Run reel build or supply --idl."))?;
-            let out = s.root.join(out);
+        Cmd::Gen {
+            lang,
+            out,
+            idl,
+            program,
+            contract: target_contract,
+        } => {
+            reject_resume(&resume, "reel gen")?;
+            let idl = if let Some(path) = idl {
+                contract::load_idl(&s.cli_path(&path))
+                    .map_err(|e| format!("{e}. Supply a valid IDL JSON or Wasm file."))?
+            } else if let Some(prog) = program {
+                let c = Client::new(&s)?;
+                let j = Journal::read_only(&c)?;
+                let programs = c.programs(&j)?;
+                let pid = c
+                    .names(&programs, bombyx_crypto::Address(bombyx_primitives::Hash32([0; 32])))
+                    .program(&prog)?;
+                c.idl(&j, pid, None)?
+                    .ok_or_else(|| format!("No IDL found on chain for program {pid}."))?
+            } else {
+                let name = target_contract.as_deref().unwrap_or(&s.name);
+                config::name(name)?;
+                let file = s.wasm(name);
+                contract::load_idl(&file)
+                    .map_err(|e| format!("{e}. Run reel build or supply --idl."))?
+            };
+            let out = s.cli_path(&out);
             write(&out, &contract_gen::generate(&idl, lang))?;
             json!({"client":out})
         }
@@ -325,4 +470,16 @@ fn main() -> ExitCode {
 fn command_arguments_are_consistent() {
     use clap::CommandFactory;
     Cli::command().debug_assert();
+}
+
+#[test]
+fn global_final_and_restart_parse_in_both_positions() {
+    let a = Cli::try_parse_from(["reel", "--final", "deploy"]).expect("before subcommand");
+    assert!(a.wait_final);
+    let b = Cli::try_parse_from(["reel", "deploy", "--final"]).expect("after subcommand");
+    assert!(b.wait_final);
+    let c = Cli::try_parse_from(["reel", "--restart", "step1", "run"]).expect("restart before");
+    assert_eq!(c.restart.as_deref(), Some("step1"));
+    let d = Cli::try_parse_from(["reel", "run", "--restart", "step1"]).expect("restart after");
+    assert_eq!(d.restart.as_deref(), Some("step1"));
 }

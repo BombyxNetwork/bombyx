@@ -256,6 +256,11 @@ fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u6
             let next_shift = pool.worker_shift(&who, &worker);
             ok(&json!({"result": "share", "seq": seq, "next_share_shift": next_shift}))
         }
+        Ok(Ok(Accepted::BlockPending { seq, id })) => {
+            eprintln!("[pool] block candidate {id} from {} ({}) queued for proving (seq {seq})", who.0, worker.as_str());
+            let next_shift = pool.worker_shift(&who, &worker);
+            ok(&json!({"result": "share", "seq": seq, "proving_block": true, "block_id": id.to_string(), "next_share_shift": next_shift}))
+        }
         Ok(Ok(Accepted::Block { seq, id, outcome })) => {
             eprintln!("[pool] block {id} from {} ({}) -> {outcome:?}", who.0, worker.as_str());
             let next_shift = pool.worker_shift(&who, &worker);

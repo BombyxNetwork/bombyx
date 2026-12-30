@@ -188,8 +188,12 @@ pub fn simulate(rpc: &Rpc, body: &CallBody, signers: &[bombyx_crypto::Address]) 
 pub fn fit_gas(rpc: &Rpc, body: &mut CallBody, signers: &[bombyx_crypto::Address], max: u64) -> Result<serde_json::Value> {
     body.gas_limit = max;
     let sim = simulate(rpc, body, signers)?;
-    let used = sim.get("gas_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
-    body.gas_limit = used.saturating_mul(3).div_ceil(2).saturating_add(10_000).min(max);
+    if sim.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        let used = sim.get("gas_used").and_then(serde_json::Value::as_u64).unwrap_or(max);
+        body.gas_limit = used.saturating_mul(3).div_ceil(2).saturating_add(10_000).min(max);
+    } else {
+        body.gas_limit = max.min(1_000_000);
+    }
     Ok(sim)
 }
 

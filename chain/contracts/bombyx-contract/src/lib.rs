@@ -63,6 +63,7 @@ pub mod prelude {
         Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, Result, State, Uninit, Writer, emit, error_code, event,
         program, require, state,
     };
+    pub use crate::ext::{MAX_AMOUNT, min_balance};
 }
 
 use core::fmt;
@@ -888,6 +889,9 @@ impl<'a> Writer<'a> {
     }
 }
 
+pub mod ext;
+pub use ext::{MAX_AMOUNT, min_balance};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1273,52 @@ mod tests {
             Ok(x)
         }
         assert_eq!((f(3), f(10)), (Ok(3), Err(Error::BAD_ARGUMENT)));
+    }
+
+    #[allow(dead_code)]
+    mod constraints_demo {
+        use crate::prelude::*;
+
+        #[state(tag = b'D')]
+        pub struct Data {
+            pub authority: crate::Id,
+            pub vault: Id,
+        }
+
+        #[program]
+        pub mod demo {
+            use super::*;
+
+            #[error_code]
+            pub enum DemoErr {
+                Unauthorized = 0,
+                WrongVault = 1,
+                InvalidPda = 2,
+            }
+
+            #[derive(Accounts)]
+            pub struct Check {
+                #[account(mut, signed_by = authority @ DemoErr::Unauthorized, has_one = vault @ DemoErr::WrongVault, seeds = [b"data", vault.id()] @ DemoErr::InvalidPda)]
+                pub data: Account<Data>,
+                #[account(owner = *ctx.program_id())]
+                pub vault: Acc,
+                #[account(executable)]
+                pub callee: Acc,
+            }
+
+            pub fn ping(_ctx: &Ctx, _accounts: &mut Check, amount: u64) -> Result {
+                let _ = amount;
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn new_constraints_cpi_and_min_balance() {
+        type PingCpi = fn(&Ctx, Acc, Acc, Acc, Acc, u64, &[&[&[u8]]]) -> Result;
+        assert_eq!(min_balance(0), 400_000);
+        assert_eq!(min_balance(40), 440_000);
+        let _: PingCpi = constraints_demo::demo::cpi::ping;
+        assert!(constraints_demo::demo::IDL.contains(r#""name":"authority","type":"id""#));
     }
 }

@@ -32,7 +32,7 @@ fn no_generics(s: &ItemStruct) -> Result<()> {
 }
 
 fn is_id(ty: &Type) -> bool {
-    matches!(ty, Type::Path(p) if p.qself.is_none() && p.path.is_ident("Id"))
+    matches!(ty, Type::Path(p) if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "Id" && s.arguments.is_empty()))
 }
 
 fn idl_ty(ty: &Type) -> Tokens {
@@ -241,9 +241,20 @@ pub fn error_code(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     let k = krate();
     let name = &item.ident;
+    let checks = item.variants.iter().map(|v| {
+        let vn = &v.ident;
+        quote! {
+            const _: () = assert!(
+                (#name::#vn as isize) >= 0 && (#name::#vn as isize) <= (u16::MAX as isize),
+                "#[error_code] discriminants must be in 0..=65535"
+            );
+        }
+    });
     quote! {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         #item
+
+        #( #checks )*
 
         impl ::core::convert::From<#name> for #k::Error {
             fn from(e: #name) -> Self {
@@ -257,9 +268,9 @@ pub fn error_code(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The accounts of an instruction, in order. Field types: `Account<T>` (owned by this program, holding `T`),
 /// `Uninit<T>` (created by the handler), `Acc` (no checks).
 ///
-/// `#[account(...)]`: `mut`, `signer`, `signed_by = field` (the address in that field of this account must sign),
-/// `has_one = other` (this account's field `other` equals the ID of account `other`), `address = expr`,
-/// `constraint = expr`. `address` and `constraint` take `@ error` to choose the error (default `WRONG_ACCOUNT`).
+/// `#[account(...)]`: `mut`, `signer`, `executable`, `signed_by = field [@ err]`, `has_one = other [@ err]`,
+/// `owner = expr [@ err]`, `address = expr [@ err]`, `seeds = [e1, ...] [@ err]`, `seeds_program = expr`,
+/// `constraint = expr [@ err]`.
 #[proc_macro_derive(Accounts, attributes(account))]
 pub fn derive_accounts(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemStruct);
@@ -269,8 +280,12 @@ pub fn derive_accounts(item: TokenStream) -> TokenStream {
 enum Rule {
     Mut,
     Signer,
-    SignedBy(Ident),
-    HasOne(Ident),
+    Executable(Option<Expr>),
+    SignedBy(Ident, Option<Expr>),
+    HasOne(Ident, Option<Expr>),
+    Owner(Expr, Option<Expr>),
+    Seeds(Vec<Expr>, Option<Expr>),
+    SeedsProgram(Expr),
     Address(Expr, Option<Expr>),
     Constraint(Expr, Option<Expr>),
 }
@@ -292,13 +307,32 @@ impl Parse for Rule {
         };
         match k.to_string().as_str() {
             "signer" => Ok(Rule::Signer),
+            "executable" => Ok(Rule::Executable(err(input)?)),
             "signed_by" => {
                 input.parse::<Token![=]>()?;
-                Ok(Rule::SignedBy(input.parse()?))
+                let field = input.parse()?;
+                Ok(Rule::SignedBy(field, err(input)?))
             }
             "has_one" => {
                 input.parse::<Token![=]>()?;
-                Ok(Rule::HasOne(input.parse()?))
+                let other = input.parse()?;
+                Ok(Rule::HasOne(other, err(input)?))
+            }
+            "owner" => {
+                input.parse::<Token![=]>()?;
+                let e = input.parse()?;
+                Ok(Rule::Owner(e, err(input)?))
+            }
+            "seeds" => {
+                input.parse::<Token![=]>()?;
+                let content;
+                syn::bracketed!(content in input);
+                let list = Punctuated::<Expr, Token![,]>::parse_terminated(&content)?;
+                Ok(Rule::Seeds(list.into_iter().collect(), err(input)?))
+            }
+            "seeds_program" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::SeedsProgram(input.parse()?))
             }
             "address" => {
                 input.parse::<Token![=]>()?;
@@ -310,9 +344,10 @@ impl Parse for Rule {
                 let e = input.parse()?;
                 Ok(Rule::Constraint(e, err(input)?))
             }
-            _ => {
-                Err(Error::new(k.span(), "expected `mut`, `signer`, `signed_by`, `has_one`, `address` or `constraint`"))
-            }
+            _ => Err(Error::new(
+                k.span(),
+                "expected `mut`, `signer`, `executable`, `signed_by`, `has_one`, `owner`, `seeds`, `seeds_program`, `address` or `constraint`",
+            )),
         }
     }
 }
@@ -347,13 +382,40 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
         bits.push(quote!((#w) as u8 | ((#signer as u8) << 1)));
         loads.push(quote!(<#ty as #k::FromAcc>::load_into(ctx, #k::Acc(#ix), &raw mut (*dst).#id)?;));
         let wrong = quote!(#k::Error::WRONG_ACCOUNT);
+        let seeds_prog = rules.iter().find_map(|r| match r {
+            Rule::SeedsProgram(e) => Some(quote!(#e)),
+            _ => None,
+        });
         for r in rules {
             checks.push(match r {
-                Rule::Mut | Rule::Signer => continue,
-                Rule::SignedBy(field) => quote!(ctx.require_signer(&#id.#field)?;),
-                Rule::HasOne(other) => quote! {
-                    #k::require!(#id.#other == #k::FromAcc::acc(#other).id(), #wrong);
+                Rule::Mut | Rule::Signer | Rule::SeedsProgram(_) => continue,
+                Rule::Executable(err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    quote!(#k::require!(#k::FromAcc::acc(#id).is_program(), #err);)
+                }
+                Rule::SignedBy(field, err) => match err {
+                    Some(e) => quote!(#k::require!(ctx.is_signer(&#id.#field), #e);),
+                    None => quote!(ctx.require_signer(&#id.#field)?;),
                 },
+                Rule::HasOne(other, err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    quote!(#k::require!(#id.#other == #k::FromAcc::acc(#other).id(), #err);)
+                }
+                Rule::Owner(e, err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    quote!(#k::require!(#k::FromAcc::acc(#id).owner() == ::core::option::Option::Some(#e), #err);)
+                }
+                Rule::Seeds(list, err) => {
+                    let err = err.map_or(wrong.clone(), |e| quote!(#e));
+                    let prog = seeds_prog.clone().unwrap_or_else(|| quote!(*ctx.program_id()));
+                    quote! {
+                        {
+                            let __pda_prog: #k::Id = #prog;
+                            let __expected_pda = ctx.pda(&__pda_prog, &[ #( ::core::convert::AsRef::<[u8]>::as_ref(&(#list)) ),* ])?;
+                            #k::require!(#k::FromAcc::acc(#id).id() == __expected_pda, #err);
+                        }
+                    }
+                }
                 Rule::Address(e, err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
                     quote!(#k::require!(#k::FromAcc::acc(#id).id() == #e, #err);)
@@ -501,6 +563,61 @@ fn builder(ix: &Ix, accounts_of: &std::collections::HashMap<String, Vec<Ident>>)
     }
 }
 
+fn cpi_builder(ix: &Ix, accounts_of: &std::collections::HashMap<String, Vec<Ident>>) -> Tokens {
+    let k = krate();
+    let Ix { tag, name, accounts, args } = ix;
+    let (params, metas_expr) = match accounts {
+        Some(t) => {
+            let key = match t {
+                Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                _ => None,
+            };
+            let specs = quote!(<#t as #k::Accounts>::SPECS);
+            match key.and_then(|key| accounts_of.get(&key)) {
+                Some(ps) => {
+                    let p_idents: Vec<_> = ps.iter().map(|p| format_ident!("__acc_{p}")).collect();
+                    let entries = p_idents.iter().enumerate().map(|(i, p)| {
+                        quote!((#p, #specs[#i].writable))
+                    });
+                    (
+                        quote!(#( #p_idents: #k::Acc, )*),
+                        quote!(&[ #( #entries ),* ]),
+                    )
+                }
+                None => (
+                    quote!(__accounts: [#k::Acc; #specs.len()],),
+                    quote!(&{
+                        let mut __m = [(#k::Acc(0), false); #specs.len()];
+                        let mut __i = 0;
+                        while __i < #specs.len() {
+                            __m[__i] = (__accounts[__i], #specs[__i].writable);
+                            __i += 1;
+                        }
+                        __m
+                    }),
+                ),
+            }
+        }
+        None => (quote!(), quote!(&[])),
+    };
+    let arg_idents: Vec<_> = args.iter().map(|(a, _)| format_ident!("__arg_{a}")).collect();
+    let arg_params = arg_idents.iter().zip(args.iter()).map(|(id, (_, t))| quote!(#id: #t,));
+    let encoded = arg_idents.iter().zip(args.iter()).map(|(id, (_, t))| quote!(<#t as #k::Field>::encoded(&#id)));
+    let doc = format!("Invokes `{name}` via CPI (usable inside wasm32 contracts without heap allocation).");
+    quote! {
+        #[doc = #doc]
+        pub fn #name(
+            __ctx: &#k::Ctx,
+            __program: #k::Acc,
+            #params
+            #( #arg_params )*
+            __pda_signers: &[&[&[u8]]],
+        ) -> #k::Result {
+            __ctx.invoke_parts(__program, #metas_expr, #tag, &[ #( #encoded ),* ], __pda_signers)
+        }
+    }
+}
+
 fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     let k = krate();
     let Some((_, items)) = &mut item.content else {
@@ -614,6 +731,7 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     });
 
     let builders: Vec<_> = ixs.iter().map(|ix| builder(ix, &accounts_of)).collect();
+    let cpi_builders: Vec<_> = ixs.iter().map(|ix| cpi_builder(ix, &accounts_of)).collect();
     let generated: Tokens = quote! {
         #[doc(hidden)]
         #[allow(unused_mut)]
@@ -648,6 +766,13 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(link_section = "bombyx.idl")]
         static __BOMBYX_IDL_SECTION: [u8; __BOMBYX_IDL_LEN] = __BOMBYX_IDL_BYTES;
+
+        /// Cross-program invocation helpers usable inside wasm32 contracts.
+        #[allow(clippy::too_many_arguments, unused_imports, dead_code)]
+        pub mod cpi {
+            use super::*;
+            #( #cpi_builders )*
+        }
 
         /// Instruction builders for tests and clients (not compiled into the contract).
         #[cfg(not(target_arch = "wasm32"))]

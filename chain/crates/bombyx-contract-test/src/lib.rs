@@ -33,7 +33,7 @@ pub use bombyx_contract::client::Instruction;
 pub use bombyx_crypto::{Address, Keypair, SpendPolicy};
 pub use bombyx_primitives::{Amount, Hash32};
 pub use bombyx_tx::{AccountMeta, CallBody, Deposit};
-pub use bombyx_vm::{Account, Env, Failure, min_balance};
+pub use bombyx_vm::{Account, Env, Failure, min_balance, system_program_id};
 
 use bombyx_vm::{encode_seeds, pda};
 
@@ -72,6 +72,7 @@ pub fn build_wasm(dir: impl AsRef<Path>, package: &str) -> Vec<u8> {
     );
     let path = dir.join("target/wasm32v1-none/release").join(format!("{}.wasm", package.replace('-', "_")));
     let code = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    bombyx_vm::validate_code(&code).unwrap_or_else(|e| panic!("{}: invalid wasm module: {e}", path.display()));
     cache.insert(key, code.clone());
     code
 }
@@ -187,10 +188,33 @@ pub fn events<'a>(rep: &'a Report, name: &str) -> Vec<&'a [u8]> {
     rep.logs.iter().filter_map(|l| l.data.strip_prefix(b"EVT".as_slice())?.strip_prefix(topic.as_slice())).collect()
 }
 
+/// Like [`events`], filtered to logs emitted by `program` (useful when a call performs CPIs).
+pub fn events_from<'a>(rep: &'a Report, program: Hash32, name: &str) -> Vec<&'a [u8]> {
+    let mut topic = [0u8; 8];
+    if name.len() > topic.len() {
+        return vec![];
+    }
+    topic[..name.len()].copy_from_slice(name.as_bytes());
+    rep.logs
+        .iter()
+        .filter(|l| l.program == program)
+        .filter_map(|l| l.data.strip_prefix(b"EVT".as_slice())?.strip_prefix(topic.as_slice()))
+        .collect()
+}
+
 /// Typed calls and state on a [`Sandbox`].
 pub trait SandboxExt {
     /// Calls `program` with an instruction built by the program's `ix` module, signed by `signers`. Gas limit 10 million, price 1.
     fn send(&mut self, program: Hash32, ix: Instruction, signers: &[Address]) -> Report;
+    /// Like [`SandboxExt::send`] with an explicit gas limit and gas price.
+    fn send_with_gas(
+        &mut self,
+        program: Hash32,
+        ix: Instruction,
+        signers: &[Address],
+        gas_limit: u64,
+        gas_price: u64,
+    ) -> Report;
     /// Decodes account `id` as the `#[state]` type `T`; `None` if the account does not exist.
     ///
     /// # Panics
@@ -200,8 +224,22 @@ pub trait SandboxExt {
 
 impl SandboxExt for Sandbox {
     fn send(&mut self, program: Hash32, ix: Instruction, signers: &[Address]) -> Report {
+        self.send_with_gas(program, ix, signers, 10_000_000, 1)
+    }
+
+    fn send_with_gas(
+        &mut self,
+        program: Hash32,
+        ix: Instruction,
+        signers: &[Address],
+        gas_limit: u64,
+        gas_price: u64,
+    ) -> Report {
         let accounts = ix.accounts.into_iter().map(|(id, writable)| AccountMeta { id: Hash32(id), writable }).collect();
-        self.call(&call(program, accounts, ix.data, ix.deposit), signers)
+        let mut body = call(program, accounts, ix.data, ix.deposit);
+        body.gas_limit = gas_limit;
+        body.gas_price = gas_price;
+        self.call(&body, signers)
     }
 
     fn state<T: State>(&self, id: impl Into<[u8; 32]>) -> Option<T> {
@@ -215,11 +253,17 @@ impl SandboxExt for Sandbox {
 pub trait ReportExt {
     /// The events of type `E` emitted by the call, in order.
     fn events<E: Event>(&self) -> Vec<E>;
+    /// The events of type `E` emitted specifically by `program` (filtering out CPI callees/callers).
+    fn events_from<E: Event>(&self, program: Hash32) -> Vec<E>;
 }
 
 impl ReportExt for Report {
     fn events<E: Event>(&self) -> Vec<E> {
         self.logs.iter().filter_map(|l| E::decode(&l.data)).collect()
+    }
+
+    fn events_from<E: Event>(&self, program: Hash32) -> Vec<E> {
+        self.logs.iter().filter(|l| l.program == program).filter_map(|l| E::decode(&l.data)).collect()
     }
 }
 
@@ -245,7 +289,22 @@ mod tests {
         let logs = [log, b"EVTburn\0\0\0\0x".to_vec(), b"plain".to_vec()].map(|data| bombyx_vm::Log { program: id, data }).to_vec();
         let rep = Report { failure: None, gas_used: 0, logs, return_data: vec![], appended: vec![], fee_refund: 0 };
         assert_eq!(events(&rep, "mint"), vec![[9u8].as_slice()]);
+        assert_eq!(events_from(&rep, id, "mint"), vec![[9u8].as_slice()]);
+        assert!(events_from(&rep, Hash32([8; 32]), "mint").is_empty());
         assert!(events(&rep, "transfer").is_empty());
+    }
+
+    #[test]
+    fn sandbox_system_programs_and_advance() {
+        let mut sb = Sandbox::with_system_programs();
+        for (name, _) in bombyx_vm::system::PROGRAMS {
+            let id = system_program_id(name);
+            assert!(sb.account(&id).is_some_and(|a| a.executable), "missing {name}");
+        }
+        sb.advance(10, 600);
+        assert_eq!(sb.env.height, 10);
+        assert_eq!(sb.env.mining_height, 10);
+        assert_eq!(sb.env.time, 600);
     }
 
     #[test]

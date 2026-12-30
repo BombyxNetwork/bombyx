@@ -90,7 +90,7 @@ fn rpc_path(addr: SocketAddr) -> Result<PathBuf> {
 }
 
 fn cookie(url: &str) -> Result<Option<(SocketAddr, PathBuf)>> {
-    let Some(addr) = loopback(url).filter(|a| a.ip() == Ipv4Addr::LOCALHOST) else {
+    let Some(addr) = loopback(url) else {
         return Ok(None);
     };
     let path = rpc_path(addr)?;
@@ -101,14 +101,20 @@ pub fn connect(url: &str) -> Result<Rpc> {
     if let Some((addr, path)) = cookie(url)? {
         return Rpc::with_cookie(addr, &path);
     }
-    if let Some(addr) = loopback(url).filter(|a| a.ip() == Ipv4Addr::LOCALHOST) {
-        return Err(format!(
-            "no local node is ready at {addr}. Start `reel node` and wait until it prints the test accounts"
-        ));
+    if let Some(addr) = loopback(url) {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+            return Err(format!(
+                "no local node is ready at {addr}. Start `reel node` and wait until it prints the test accounts"
+            ));
+        }
+        return RpcArgs {
+            rpc: Some(format!("http://{addr}")),
+            ..Default::default()
+        }
+        .require();
     }
-    let target = loopback(url).map_or_else(|| url.to_owned(), |addr| format!("http://{addr}"));
     RpcArgs {
-        rpc: Some(target),
+        rpc: Some(url.to_owned()),
         ..Default::default()
     }
     .require()
@@ -336,10 +342,12 @@ fn mine(svc: &Service, stop: &Stop) -> Result<()> {
 }
 
 pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<()> {
-    let listener = TcpListener::bind((host, port))
-        .map_err(|e| format!("cannot bind RPC {}: {e}. Choose another --port", SocketAddr::from((host, port))))?;
-    listener.set_nonblocking(true).map_err(err)?;
-    let mut addr = listener.local_addr().map_err(err)?;
+    let bind_addr = SocketAddr::from((host, port));
+    let mut addr = {
+        let probe = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("cannot bind RPC {bind_addr}: {e}. Choose another --port"))?;
+        probe.local_addr().map_err(err)?
+    };
     if host.is_unspecified() {
         addr.set_ip(Ipv4Addr::LOCALHOST.into());
     }
@@ -372,6 +380,25 @@ pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<(
         .map_err(err)?;
     let signal = stop.clone();
     rt.spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal as unix_signal};
+            let mut term = unix_signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => {
+                    if let Err(e) = res {
+                        eprintln!("cannot watch Ctrl-C: {e}");
+                    }
+                }
+                _ = async {
+                    match term.as_mut() {
+                        Some(s) => { s.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
         if let Err(e) = tokio::signal::ctrl_c().await {
             eprintln!("cannot watch Ctrl-C: {e}");
         }
@@ -396,6 +423,9 @@ pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<(
         let staged = tempfile::NamedTempFile::new_in(&cache).map_err(err)?;
         fs::write(staged.path(), id).map_err(err)?;
         staged.persist(&marker).map_err(err)?;
+        let listener = TcpListener::bind(SocketAddr::from((host, addr.port())))
+            .map_err(|e| format!("cannot bind RPC {}: {e}. Choose another --port", SocketAddr::from((host, addr.port()))))?;
+        listener.set_nonblocking(true).map_err(err)?;
         let socket = rt
             .block_on(async { tokio::net::TcpListener::from_std(listener) })
             .map_err(err)?;

@@ -2,25 +2,13 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use bombyx_wallet::idl::{Idl, Instruction, Ty};
+pub use bombyx_wallet::idl::BUILTIN_ERRORS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum Lang {
     Ts,
     Py,
 }
-
-pub const BUILTIN_ERRORS: [(i32, &str); 10] = [
-    (1, "BAD_INSTRUCTION"),
-    (2, "MISSING_SIGNER"),
-    (3, "WRONG_ACCOUNT"),
-    (4, "ALREADY_INITIALIZED"),
-    (5, "INSUFFICIENT"),
-    (6, "OVERFLOW"),
-    (7, "NOT_WRITABLE"),
-    (8, "BAD_TIMING"),
-    (9, "BAD_ARGUMENT"),
-    (10, "BUFFER_FULL"),
-];
 
 const TS_RESERVED: &[&str] = &[
     "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false",
@@ -33,8 +21,8 @@ const PY_RESERVED: &[&str] = &[
     "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
     "with", "yield",
 ];
-const TS_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "decodeAccount", "_field", "decodeEvent", "errorName", "_u", "_u64", "_bool", "_raw", "_fixed", "_var"];
-const PY_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "decode_account", "_field", "decode_event", "error_name", "_u", "_bool", "_raw", "_fixed", "_var"];
+const TS_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "STATE_LENGTHS", "minBalance", "decodeAccount", "_field", "decodeEvent", "errorName", "_u", "_u64", "_bool", "_raw", "_fixed", "_var"];
+const PY_FIXED: &[&str] = &["INSTRUCTIONS", "ERRORS", "EVENTS", "ACCOUNTS", "STATE_LENGTHS", "min_balance", "decode_account", "decode_account_with_trailing", "_field", "decode_event", "error_name", "_u", "_bool", "_raw", "_fixed", "_var"];
 
 struct Names(HashSet<String>);
 
@@ -139,8 +127,13 @@ function _field(kind: string, b: Uint8Array): EventValue | undefined {
   return b.slice();
 }
 
+/** Minimum storage deposit in atoms for an account holding `dataLen` bytes. */
+export function minBalance(dataLen: number): bigint {
+  return BigInt(400 + dataLen) * 1000n;
+}
+
 /** Decode account data by the `#[state]` layout it matches; `null` if no single layout matches. */
-export function decodeAccount(data: Uint8Array): { name: string, fields: Record<string, EventValue> } | null {
+export function decodeAccount(data: Uint8Array): { name: string, fields: Record<string, EventValue>, trailing?: Uint8Array } | null {
   const size = (f: readonly [string, string, number]) => (f[1] === "var" ? f[2] + 1 : f[2]);
   const hits = ACCOUNTS.filter((a) => {
     const n = (a.tag === null ? 0 : 1) + a.fields.reduce((t, f) => t + size(f), 0);
@@ -157,7 +150,7 @@ export function decodeAccount(data: Uint8Array): { name: string, fields: Record<
     fields[f[0]] = v;
     p += size(f);
   }
-  return { name: st.name, fields };
+  return st.trailing ? { name: st.name, fields, trailing: data.slice(p) } : { name: st.name, fields };
 }
 
 /** Decode a contract log as an event of this IDL; `null` if prefix, topic or length do not match. */
@@ -236,6 +229,14 @@ fn ts(idl: &Idl) -> String {
         let _ = write!(o, "\n/** `{}` (tag {}) */\nexport function {fname}({sig}): Uint8Array {{\n  return new Uint8Array([{}]);\n}}\n", ix.name, ix.tag, bytes.join(", "));
         let accts = ix.accounts.iter().map(|a| format!("\n  {{ name: {:?}, writable: {}, signer: {} }},", a.name, a.writable, a.signer)).collect::<String>();
         let _ = writeln!(o, "export const {} = [{accts}{}] as const;", top.take(format!("{}_ACCOUNTS", ix.name.to_uppercase())), if accts.is_empty() { "" } else { "\n" });
+        if !ix.accounts.is_empty() {
+            let mut acct_names = Names::new(&[TS_RESERVED]);
+            let ak: Vec<_> = ix.accounts.iter().map(|a| acct_names.take(a.name.clone())).collect();
+            let aparams = ak.iter().map(|k| format!("{k}: string")).collect::<Vec<_>>().join(", ");
+            let entries = ix.accounts.iter().zip(&ak).map(|(a, k)| format!("{{ id: accounts.{k}, writable: {} }}", a.writable)).collect::<Vec<_>>().join(", ");
+            let aname = top.take(format!("accounts{}", pascal(&ix.name)));
+            let _ = writeln!(o, "export function {aname}(accounts: {{ {aparams} }}): Array<{{ id: string, writable: boolean }}> {{\n  return [{entries}];\n}}");
+        }
     }
     o.push_str("\nexport const INSTRUCTIONS = {\n");
     for ix in &idl.instructions {
@@ -257,7 +258,27 @@ fn ts(idl: &Idl) -> String {
         let tag = st.tag.map_or("null".to_string(), |t| t.to_string());
         let _ = writeln!(o, "  {{ name: {:?}, tag: {tag}, trailing: {}, fields: [{fields}] }},", st.name, st.trailing);
     }
-    o.push_str("];\n");
+    o.push_str("];\n\nexport const STATE_LENGTHS = {\n");
+    for st in &idl.states {
+        let len = usize::from(st.tag.is_some())
+            + st.fields
+                .iter()
+                .map(|f| match f.ty {
+                    Ty::Bytes(n) => n + 1,
+                    t => t.fixed_len().unwrap_or(0),
+                })
+                .sum::<usize>();
+        let _ = writeln!(o, "  {}: {},", ts_key(&st.name), len);
+    }
+    o.push_str("} as const;\n");
+    for st in &idl.states {
+        let iname = top.take(format!("{}State", pascal(&st.name)));
+        let _ = writeln!(o, "\nexport interface {iname} {{");
+        for f in &st.fields {
+            let _ = writeln!(o, "  {}: {};", ts_key(&f.name), ts_ty(f.ty));
+        }
+        o.push_str("}\n");
+    }
     o.push_str(TS_DECODE);
     o
 }
@@ -309,8 +330,13 @@ def _field(kind: str, b: bytes):
     return b
 
 
-def decode_account(data: bytes) -> tuple[str, dict] | None:
-    """Decode account data by the `#[state]` layout it matches; None if no single layout matches."""
+def min_balance(data_len: int) -> int:
+    """Minimum storage deposit in atoms for an account holding `data_len` bytes."""
+    return (400 + data_len) * 1000
+
+
+def decode_account_with_trailing(data: bytes) -> tuple[str, dict, bytes] | None:
+    """Decode account data by the `#[state]` layout it matches, including any trailing bytes."""
     data = bytes(data)
 
     def size(f):
@@ -326,14 +352,20 @@ def decode_account(data: bytes) -> tuple[str, dict] | None:
     if st is None:
         return None
     out = {}
-    p = st[1] is not None
+    p = int(st[1] is not None)
     for f in st[3]:
         v = _field(f[1], data[p:p + size(f)])
         if v is None:
             return None
         out[f[0]] = v
         p += size(f)
-    return st[0], out
+    return st[0], out, data[p:]
+
+
+def decode_account(data: bytes) -> tuple[str, dict] | None:
+    """Decode account data by the `#[state]` layout it matches; None if no single layout matches."""
+    res = decode_account_with_trailing(data)
+    return None if res is None else (res[0], res[1])
 
 
 def decode_event(log: bytes) -> tuple[str, dict] | None:
@@ -405,6 +437,14 @@ fn py(idl: &Idl) -> String {
             .map(|a| format!("\n    {{\"name\": {:?}, \"writable\": {}, \"signer\": {}}},", a.name, py_bool(a.writable), py_bool(a.signer)))
             .collect::<String>();
         let _ = writeln!(o, "\n\n{} = [{accts}{}]", top.take(format!("{}_ACCOUNTS", ix.name.to_uppercase())), if accts.is_empty() { "" } else { "\n" });
+        if !ix.accounts.is_empty() {
+            let mut acct_names = Names::new(&[PY_RESERVED, PY_FIXED]);
+            let ak: Vec<_> = ix.accounts.iter().map(|a| acct_names.take(a.name.clone())).collect();
+            let aparams = ak.iter().map(|k| format!("{k}: str")).collect::<Vec<_>>().join(", ");
+            let entries = ix.accounts.iter().zip(&ak).map(|(a, k)| format!("{{\"id\": {k}, \"writable\": {}}}", py_bool(a.writable))).collect::<Vec<_>>().join(", ");
+            let aname = top.take(format!("accounts_{}", ix.name));
+            let _ = write!(o, "\n\ndef {aname}({aparams}) -> list[dict]:\n    return [{entries}]\n");
+        }
     }
     o.push_str("\n\nINSTRUCTIONS = {\n");
     for ix in &idl.instructions {
@@ -425,7 +465,19 @@ fn py(idl: &Idl) -> String {
         let tag = st.tag.map_or("None".to_string(), |t| t.to_string());
         let _ = writeln!(o, "    ({:?}, {tag}, {}, [{fields}]),", st.name, py_bool(st.trailing));
     }
-    o.push_str("]\n");
+    o.push_str("]\n\nSTATE_LENGTHS = {\n");
+    for st in &idl.states {
+        let len = usize::from(st.tag.is_some())
+            + st.fields
+                .iter()
+                .map(|f| match f.ty {
+                    Ty::Bytes(n) => n + 1,
+                    t => t.fixed_len().unwrap_or(0),
+                })
+                .sum::<usize>();
+        let _ = writeln!(o, "    {:?}: {},", st.name, len);
+    }
+    o.push_str("}\n");
     o.push_str(PY_DECODE);
     o
 }

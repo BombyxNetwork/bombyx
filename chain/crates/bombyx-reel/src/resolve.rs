@@ -39,6 +39,13 @@ pub struct Names<'a> {
     pub local: (&'a str, &'a str),
 }
 
+pub fn system_program(name: &str) -> Option<Hash32> {
+    bombyx_vm::system::PROGRAMS
+        .iter()
+        .any(|(n, _)| *n == name)
+        .then(|| bombyx_vm::system_program_id(name))
+}
+
 pub fn wallet_address(value: &str, net: NetClass, local: (&str, &str)) -> Result<Address> {
     if value.starts_with("dev:") {
         return Ok(address_of(&crate::node::dev_key(value, local.0, local.1)?));
@@ -58,9 +65,54 @@ impl Names<'_> {
             .get(name)
             .copied()
             .or_else(|| parse_id(name).ok())
+            .or_else(|| system_program(name))
             .ok_or_else(|| {
-                format!("Unknown program {name:?}. Deploy it, add it to [programs] in reel.toml or use a 64-digit program ID.")
+                format!("Unknown program {name:?}. Deploy it, add it to [programs] in reel.toml, use a system program name or a 64-digit program ID.")
             })
+    }
+
+    pub fn alias_needs_signer(aliases: &BTreeMap<String, Alias>, name: &str) -> bool {
+        fn check(
+            aliases: &BTreeMap<String, Alias>,
+            value: &str,
+            stack: &mut Vec<String>,
+        ) -> bool {
+            if value == "$signer" {
+                return true;
+            }
+            let name = value.strip_prefix('$').unwrap_or(value);
+            let Some(alias) = aliases.get(name) else {
+                return false;
+            };
+            if stack.iter().any(|v| v == name) {
+                return false;
+            }
+            stack.push(name.into());
+            let needs = alias.seeds.iter().any(|seed| {
+                seed.strip_prefix("id:")
+                    .is_some_and(|s| s == "$signer" || (s.starts_with('$') && check(aliases, s, stack)))
+            });
+            stack.pop();
+            needs
+        }
+        check(aliases, name, &mut Vec::new())
+    }
+
+    pub fn pda(&self, program: &str, raw_seeds: &[String]) -> Result<Hash32> {
+        let prog = self.program(program)?;
+        let mut seeds = Vec::with_capacity(raw_seeds.len());
+        let mut stack = Vec::new();
+        for seed in raw_seeds {
+            if let Some(id) = seed
+                .strip_prefix("id:")
+                .filter(|s| s.starts_with('$') || s.starts_with("dev:"))
+            {
+                seeds.push(format!("id:{}", self.resolve(id, &mut stack)?));
+            } else {
+                seeds.push(seed.clone());
+            }
+        }
+        contract::pda_of(&prog, &seeds, self.net)
     }
 
     pub fn account(&self, value: &str) -> Result<Hash32> {
@@ -94,7 +146,14 @@ impl Names<'_> {
             return contract::pda_of(&program, &seeds, self.net)
                 .map_err(|e| format!("reel.toml accounts.{name}.seeds: {e}"));
         }
-        self.programs.get(name).copied().or_else(||parse_user_address(name,self.net).ok().map(|a|a.0)).ok_or_else(||format!("Unknown account {value:?}. Supply an ID or define [accounts.{name}] in reel.toml."))
+        self.programs
+            .get(name)
+            .copied()
+            .or_else(|| system_program(name))
+            .or_else(|| parse_user_address(name, self.net).ok().map(|a| a.0))
+            .ok_or_else(|| {
+                format!("Unknown account {value:?}. Supply an ID or define [accounts.{name}] in reel.toml.")
+            })
     }
 
     pub fn body(&self, call: &Call, idl: &Idl, max: u64) -> Result<CallBody> {

@@ -153,7 +153,7 @@ class Request(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if query["method"] not in ("getinfo", "getblockhash", "getaccount", "getutxos",
+        if query["method"] not in ("getinfo", "getblockhash", "getaccount", "getutxos", "getpolicy",
                                    "simulatecall", "gettx", "getreceipts", "txstatus", "sendrawtx"):
             self.send_error(403)
             return
@@ -201,13 +201,22 @@ def check_flow(relay, direct, accounts):
     deployed = cli(*deploy)
     check(deployed["program"] and relay.accepted == [tx["txid"], steps()["counter.idl"]["txid"]],
           "exactly one deployment and registration")
-    init = [*call, "init", "owner=$signer", "--deposit", "counter:min:56"]
+    init = [*call, "init", "owner=$signer", "--deposit", "counter:min:40"]
     cli(*init)
     counter_id = cli(*opts, "show", "$counter")["id"]
     bump = [*call, "bump", "by=5"]
     sent = len(relay.attempts)
     sim = cli(*opts, "--key", "absent.json", "simulate", "counter", "bump", "by=5", "--signer", owner)
-    check(sim["ok"], "simulation with explicit signer needs no wallet")
+    check(sim["ok"] and len(sim.get("logs", [])) == 1 and sim["logs"][0].get("event") == "bumped",
+          "simulation with explicit signer needs no wallet and decodes events")
+    pda_out = cli(*opts, "pda", "counter", "text:counter", "id:" + owner)
+    check(pda_out["pda"] == counter_id, "reel pda matches counter account")
+    idl_out = cli(*opts, "idl", "counter")
+    check(idl_out["name"] == "counter" and len(idl_out["instructions"]) >= 2, "reel idl inspects program")
+    status_out = cli(*opts, "status")
+    check(any(s["id"] == "counter" for s in status_out["steps"]), "reel status lists recorded steps")
+    verify_out = cli(*opts, "verify", "counter")
+    check(verify_out["matched"] is True, "reel verify matches on-chain bytecode")
     failed = cli(*bump, "--key", "dev:1", "--account", "counter=" + counter_id, error=True)
     check("NOT_OWNER" in failed and len(relay.attempts) == sent and "counter-bump" not in steps(),
           "failed simulation neither records nor sends a call")
@@ -340,8 +349,8 @@ def standards(relay, accounts, work):
 
     check(amount("mint", 33) == 1000 and [amount(n, 65) for n in ("source", "recipient", "holder")] == [300, 400, 300],
           "1000 tokens split between source, recipient and escrow holder")
-    check(data["vault"][1:3] == bytes([2, 3]) and data["vault"][44:] == bytes.fromhex("".join(members))
-          and int(views["vault"]["balance_atoms"]) == 1_540_000, "funded 2-of-3 vault")
+    check(data["vault"][1:3] == bytes([2, 3]) and data["vault"][84:] == bytes.fromhex("".join(members))
+          and int(views["vault"]["balance_atoms"]) == 1_580_000, "funded 2-of-3 vault")
     check(amount("offer", 97) == 300 and amount("offer", 138) == 50_000_000
           and int(views["offer"]["balance_atoms"]) == 587_000
           and int(views["holder"]["balance_atoms"]) == 473_000, "escrow terms and storage deposits")

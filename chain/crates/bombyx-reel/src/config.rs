@@ -51,6 +51,9 @@ pub struct Alias {
 
 pub struct Settings {
     pub root: PathBuf,
+    pub cwd: PathBuf,
+    pub has_project: bool,
+    pub key_from_cli: bool,
     pub name: String,
     pub network: String,
     pub rpc: String,
@@ -94,6 +97,12 @@ fn defaults(network: &str) -> Network {
             "wallet.json:0",
             Some("https://explorer.devnet.bombyx.network".into()),
         ),
+        "testnet" => (
+            "https://rpc.testnet.bombyx.network",
+            "testnet",
+            "wallet.json:0",
+            Some("https://explorer.testnet.bombyx.network".into()),
+        ),
         _ => return Network::default(),
     };
     Network {
@@ -105,11 +114,16 @@ fn defaults(network: &str) -> Network {
     }
 }
 
+fn valid_chain(chain: &str) -> bool {
+    matches!(chain, "devnet" | "devnet-pouw" | "testnet")
+}
+
 impl Settings {
     pub fn load(
         start: &Path,
         network: Option<&str>,
         rpc: Option<&str>,
+        chain: Option<&str>,
         key: Option<&str>,
     ) -> Result<Self> {
         let root = start
@@ -118,24 +132,55 @@ impl Settings {
             .ok_or("reel.toml not found. Run reel init <dir> and enter the project.")?;
         let path = root.join("reel.toml");
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::resolve(root, parse(&path, &text)?, network, rpc, key)
+        Self::resolve(root, start, true, parse(&path, &text)?, network, rpc, chain, key)
     }
 
+    pub fn load_or_standalone(
+        start: &Path,
+        network: Option<&str>,
+        rpc: Option<&str>,
+        chain: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Self> {
+        if start.ancestors().any(|d| d.join("reel.toml").is_file()) {
+            return Self::load(start, network, rpc, chain, key);
+        }
+        let default_network = match network {
+            Some(n) => n.to_string(),
+            None if rpc.is_some_and(|u| crate::node::loopback(u).is_none()) => "devnet".into(),
+            None => "local".into(),
+        };
+        let cfg = Config {
+            project: Project {
+                name: "standalone".into(),
+                default_network,
+            },
+            networks: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            programs: BTreeMap::new(),
+        };
+        Self::resolve(start, start, false, cfg, network, rpc, chain, key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         root: &Path,
+        cwd: &Path,
+        has_project: bool,
         mut cfg: Config,
         network: Option<&str>,
         rpc: Option<&str>,
+        chain_override: Option<&str>,
         key: Option<&str>,
     ) -> Result<Self> {
         name(&cfg.project.name).map_err(|e| format!("reel.toml project.name: {e}"))?;
         for (n, v) in &cfg.networks {
             name(n).map_err(|e| format!("reel.toml networks: {e}"))?;
             if let Some(chain) = &v.chain
-                && !matches!(chain.as_str(), "devnet" | "devnet-pouw")
+                && !valid_chain(chain)
             {
                 return Err(format!(
-                    "reel.toml networks.{n}.chain: use devnet or devnet-pouw"
+                    "reel.toml networks.{n}.chain: use devnet, devnet-pouw or testnet"
                 ));
             }
             if let Some(key) = &v.key {
@@ -185,7 +230,15 @@ impl Settings {
         }
         .require()
         .map_err(|e| format!("reel.toml networks.{network}.rpc: {e}"))?;
-        let chain = v.chain.or(base.chain).ok_or_else(|| missing("chain"))?;
+        let chain = chain_override
+            .map(str::to_owned)
+            .or(v.chain)
+            .or(base.chain)
+            .ok_or_else(|| missing("chain"))?;
+        if !valid_chain(&chain) {
+            return Err("Unsupported --chain: use devnet, devnet-pouw or testnet".into());
+        }
+        let key_from_cli = key.is_some();
         let key = key
             .map(str::to_owned)
             .or(v.key)
@@ -194,6 +247,9 @@ impl Settings {
         validate_key(&key)?;
         Ok(Self {
             root: root.into(),
+            cwd: cwd.into(),
+            has_project,
+            key_from_cli,
             name: cfg.project.name,
             network: network.into(),
             rpc,
@@ -203,6 +259,25 @@ impl Settings {
             accounts: cfg.accounts,
             programs,
         })
+    }
+
+    pub fn cli_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    pub fn key_path(&self, spec: &str, from_cli: bool) -> PathBuf {
+        let p = Path::new(spec);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if from_cli {
+            self.cwd.join(p)
+        } else {
+            self.root.join(p)
+        }
     }
 
     pub fn wasm(&self, name: &str) -> PathBuf {
@@ -233,7 +308,10 @@ mod tests {
     fn config(text: &str) -> Result<Settings> {
         Settings::resolve(
             Path::new("."),
+            Path::new("."),
+            true,
             parse(Path::new("reel.toml"), text)?,
+            None,
             None,
             None,
             None,
@@ -274,8 +352,11 @@ mod tests {
         assert_eq!(local.programs["token"].to_string(), a);
         let devnet = Settings::resolve(
             Path::new("."),
+            Path::new("."),
+            true,
             parse(Path::new("reel.toml"), &text)?,
             Some("devnet"),
+            None,
             None,
             None,
         )?;
@@ -301,9 +382,12 @@ mod tests {
         );
         let c = Settings::resolve(
             Path::new("."),
+            Path::new("."),
+            true,
             parse(Path::new("reel.toml"), text)?,
             Some("devnet"),
             Some("http://localhost:3456"),
+            None,
             Some("w:2"),
         )?;
         assert_eq!(

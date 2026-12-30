@@ -61,6 +61,7 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
         <tbody id="bal-rows"></tbody>
       </table>
       <p class="muted" id="bal-empty" hidden>No spendable coins yet.</p>
+      <div id="bal-timed"></div>
       <div class="msg err" id="bal-msg"></div>
     </section>
 
@@ -148,6 +149,7 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
       <form id="call-form" autocomplete="off">
         <label for="call-from-index">Sign as</label><select id="call-from-index"><option value="">Automatic (any address)</option></select>
         <label for="call-program">Program ID (64 hex characters)</label><input id="call-program" required spellcheck="false">
+        <strong id="call-system"></strong>
         <button class="btn" type="button" id="idl-chain-load">Read chain IDL</button><p class="field-help" id="idl-status" aria-live="polite">Enter a program ID to read its chain IDL.</p>
         <label for="idl-file">Load IDL JSON</label><input id="idl-file" type="file" accept=".json,application/json">
         <label for="idl-json">Or paste IDL JSON</label><textarea id="idl-json" spellcheck="false"></textarea>
@@ -161,13 +163,16 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
           <label for="call-gas-limit">Gas limit (optional, simulated by default)</label><input id="call-gas-limit" inputmode="numeric">
           <label for="call-gas-price">Gas price (integer atoms per gas, optional)</label><input id="call-gas-price" inputmode="numeric">
           <label for="call-fee">Fee (atoms, optional)</label><input id="call-fee" inputmode="numeric">
-        </details><div class="row"><button class="btn primary" id="call-btn">Prepare call</button></div>
+        </details><div class="row"><button class="btn" type="button" id="simulate-btn">Simulate</button><button class="btn primary" id="call-btn">Prepare call</button></div>
+        <pre class="raw-summary" id="simulate-result" hidden></pre>
       </form>
       <h3>Deploy program</h3>
       <form id="deploy-form" autocomplete="off">
         <label for="deploy-from-index">Sign as</label><select id="deploy-from-index"><option value="">Automatic (any address)</option></select>
         <label for="wasm-file">WASM file</label><input id="wasm-file" type="file" accept=".wasm,application/wasm">
         <label for="deploy-code">Or paste WASM code (hex)</label><textarea id="deploy-code" spellcheck="false" required></textarea>
+        <label for="deploy-salt">Salt (64 hex, optional for deterministic program ID)</label><input id="deploy-salt" spellcheck="false" placeholder="optional 64 hex chars">
+        <label style="display:flex;align-items:center;gap:8px"><input id="deploy-strip-idl" type="checkbox" checked style="width:auto">Strip embedded <code>bombyx.idl</code> section to reduce deposit &amp; load gas</label>
         <label for="deploy-fee">Fee (atoms, optional)</label><input id="deploy-fee" inputmode="numeric">
         <div class="row"><button class="btn primary" id="deploy-btn">Prepare deployment</button></div>
       </form><div class="msg err" id="contracts-msg"></div>
@@ -189,6 +194,8 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
     <section id="operation-review" hidden aria-live="polite">
       <h2>Review prepared action</h2><p class="field-help">Original server response. Verify amounts, parties, sequence and fees before confirming.</p>
       <dl class="review" id="operation-signing" hidden><dt>Sign as</dt><dd id="operation-signers" style="white-space:pre-line"></dd></dl>
+      <strong id="operation-system"></strong>
+      <div class="msg" id="operation-sim-status" hidden></div>
       <pre class="raw-summary" id="operation-summary"></pre><p id="operation-expiry"></p>
       <div class="row"><button class="btn primary" id="operation-confirm" type="button">Confirm</button><button class="btn" id="operation-cancel" type="button">Cancel</button></div>
     </section>
@@ -417,6 +424,14 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
       tr.append(el("td", "muted", r.index), addrCell(r.address), el("td", "num", r.bomx), el("td", "num muted", r.coins));
       rows.append(tr);
     }
+    const timed = $("bal-timed"); clear(timed);
+    for (const output of b.utxos ?? []) {
+      if ((output.lock?.kind ?? output.lock) !== "timed" || output.spent_by) continue;
+      const lock = output.lock === "timed" ? output : output.lock;
+      if (!timed.firstChild) timed.append(el("strong", "", "Timed outputs · Not spendable"));
+      const status = b.mining_height >= lock.unlock_height ? "Unlocked at" : "Locked until";
+      timed.append(el("p", "muted", atomsToBomx(output.value_atoms ?? output.amount) + " BOMX · " + status + " mining height " + lock.unlock_height));
+    }
     $("bal-table").hidden = list.length === 0;
     $("bal-empty").hidden = list.length !== 0;
   }
@@ -535,6 +550,17 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
     $("sent").hidden = false;
   });
 
+  const systemPrograms = new Map([
+    ["219e270215571df4e34537b6ac6dbe878d0089864d55dc039de92e6790c89a1b", "System: BRC-1"],
+    ["b0ba78821855e2a0bab52c550de94bc008cf8ba60c4ec098c69d7205ae42c333", "System: Multisig"],
+    ["f13698677daa5b3b9c68d2b0974677648981bbe5a9eb396134d6dea8e3bcae67", "System: Escrow"],
+    ["67eb3bd7f4df4c895801b80e972a850ec65c657372bb7092dffc14bfba77c8c1", "System: Airdrop"],
+    ["35a45e1d124b4799269eb8bada34c0251756758c2158856a4554c85d64ce258d", "System: WBOMX"],
+  ]);
+  function systemProgram(id) {
+    return typeof id === "string" ? systemPrograms.get(id.toLowerCase()) || "" : "";
+  }
+
   // ---- history ----
   async function loadHistory() {
     text($("hist-msg"), "");
@@ -549,6 +575,7 @@ select,textarea{width:100%;box-sizing:border-box;background:var(--surface,#211f1
     for (const t of txs) {
       const tr = el("tr");
       const td = el("td");
+      tr.dataset.system = systemProgram(t.contract?.program_id ?? t.program_id ?? t.program);
       const s = el("span", "mono", middle(t.txid, 12, 8));
       s.title = t.txid;
       const b = el("button", "copy", "copy"); b.type = "button";
@@ -592,7 +619,7 @@ function type(value ) {
   if (typeof value !== "string") fail("field.type: expected a string");
   if (["u8", "u16", "u32", "u64", "bool", "id"].includes(value)) return value ;
   const match = /^(bytes|array)\(([1-9][0-9]*)\)$/.exec(value);
-  if (!match || Number(match[2]) > (match[1] === "bytes" ? 255 : 1024)) fail(`Invalid type: ${value}`);
+  if (!match || Number(match[2]) > (match[1] === "bytes" ? 255 : 8192)) fail(`Invalid type: ${value}`);
   return value ;
 }
 function width(type ) {
@@ -676,6 +703,8 @@ function parseIdl(json ) {
     clearInterval(operationTimer); operationTimer=null;
     $("operation-review").hidden=true;
     $("operation-result").hidden=true;
+    $("operation-sim-status").hidden=true;
+    $("simulate-result").hidden=true;
     text($("operation-result"), "");
     text($("operation-msg"), "");
   }
@@ -694,10 +723,30 @@ function parseIdl(json ) {
       if(revision!==operationRevision || !unlocked || fatal)return;
       if(!p || typeof p.id!=="string")throw new Error("Missing preparation ID");
       operation={id:p.id,path:path+"/confirm",deadline:Date.now()+Math.min(120,Number.isInteger(p.expires_in_secs)?p.expires_in_secs:120)*1000};
+      const review=p.preview ?? p;
+      text($("operation-system"),systemProgram(review.program ?? review.program_id));
+      const sim=review.simulation;
+      const simEl=$("operation-sim-status");
+      let simBlocked=false;
+      if(sim && typeof sim==="object"){
+        simEl.hidden=false;
+        if(sim.ok===true){
+          simEl.className="msg ok";
+          const ret=sim.return_hex?(" · return 0x"+sim.return_hex):"";
+          text(simEl,"Simulation OK · "+(sim.gas_used??0)+" gas"+ret);
+        }else{
+          simBlocked=true;
+          simEl.className="msg err";
+          const why=sim.error_name ? (sim.error||"failed")+" ("+sim.error_name+", exit "+(sim.exit_code??0)+")" : (sim.error||("exit "+(sim.exit_code??0)));
+          text(simEl,"Simulation FAILED: "+why+" · Confirmation blocked to prevent wasted fees.");
+        }
+      }else{
+        simEl.hidden=true;
+      }
       text($("operation-summary"),rawResponses.get(p));
       $("operation-signing").hidden=!path.startsWith("/api/contract/");
       text($("operation-signers"),Array.isArray(p.signers)&&p.signers.length?p.signers.join("\n"):"Error: server response is missing a non-empty signer list.");
-      $("operation-confirm").disabled=false;
+      $("operation-confirm").disabled=simBlocked;
       $("operation-review").hidden=false;
       operationTick();operationTimer=setInterval(operationTick,500);
       $("operation-review").scrollIntoView({block:"start"});
@@ -727,8 +776,32 @@ function parseIdl(json ) {
     if(title)card.append(el("h3","",title));
     card.append(el("pre","raw-summary",wireJson(value)));return card;
   }
+  const BECH32_CHARSET="qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  function bech32mToHex32(addr){
+    const s=addr.toLowerCase();
+    if(s!==addr&&addr.toUpperCase()!==addr)return null;
+    const pos=s.lastIndexOf("1");
+    if(pos<1||pos+7>s.length)return null;
+    const hrp=s.slice(0,pos);
+    if(!["bx","tbx","dbx"].includes(hrp))return null;
+    const vals=[];
+    for(let i=pos+1;i<s.length;i++){const v=BECH32_CHARSET.indexOf(s[i]);if(v<0)return null;vals.push(v);}
+    const polymod=(vs)=>{let c=1;const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];for(const v of vs){const b=c>>>25;c=((c&0x1ffffff)<<5)^v;for(let i=0;i<5;i++)if((b>>>i)&1)c^=G[i];}return c;};
+    const exp=[];for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)>>>5);exp.push(0);for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)&31);
+    if(polymod(exp.concat(vals))!==0x2bc830a3)return null;
+    const data=vals.slice(0,-6);
+    let acc=0,bits=0;const out=[];
+    for(const v of data){acc=(acc<<5)|v;bits+=5;while(bits>=8){bits-=8;out.push((acc>>>bits)&255);}}
+    if(bits>=5||((acc<<(8-bits))&255)!==0||out.length!==32)return null;
+    return out.map(b=>b.toString(16).padStart(2,"0")).join("");
+  }
   function hash(value){if(!/^[a-f0-9]{96}$/i.test(value))throw new Error("ID must contain 96 hexadecimal characters");return value;}
-  function accountId(value){if(!/^[a-f0-9]{64}$/i.test(value))throw new Error("Program and account IDs must contain 64 hexadecimal characters");return value;}
+  function accountId(value){
+    if(/^[a-f0-9]{64}$/i.test(value))return value.toLowerCase();
+    const b=bech32mToHex32(value);
+    if(b)return b;
+    throw new Error("Program and account IDs must be 64 hexadecimal characters or a valid bx1/tbx1/dbx1 address");
+  }
   function hex(value){if(!/^(?:[0-9a-f]{2})*$/i.test(value))throw new Error("Expected hexadecimal byte pairs");return value;}
   async function loadOrders(){
     text($("orders-msg"),"");
@@ -769,7 +842,15 @@ function parseIdl(json ) {
     if(type==="bool"){if(value!=="true"&&value!=="false")throw new Error("Expected true or false");return value==="true"?"01":"00";}
     if(type==="id")return accountId(value);
     const match=/^(bytes|array)\((\d+)\)$/.exec(type);if(!match)throw new Error("Unsupported IDL type");
-    const data=hex(value),length=data.length/2,max=Number(match[2]);
+    let data;
+    if(value.startsWith("text:")){
+      data=Array.from(new TextEncoder().encode(value.slice(5)),b=>b.toString(16).padStart(2,"0")).join("");
+    }else if(value.startsWith("hex:")){
+      data=hex(value.slice(4));
+    }else{
+      data=hex(value);
+    }
+    const length=data.length/2,max=Number(match[2]);
     if(match[1]==="bytes"){if(length>max)throw new Error("Byte argument exceeds declared length");return length.toString(16).padStart(2,"0")+data;}
     if(length!==max)throw new Error("Array must have exactly "+max+" bytes");return data;
   }
@@ -801,6 +882,7 @@ function parseIdl(json ) {
   }
   async function loadChainIdl(){
     const revision=++idlRevision,program=$("call-program").value.trim().toLowerCase();
+    text($("call-system"),systemProgram(program));
     checkedProgram="";chainIdl=null;resetIdl();text($("idl-source"),"");
     if(!/^[0-9a-f]{64}$/.test(program)){text($("idl-status"),"Program ID must be 64 hexadecimal characters.");return;}
     text($("idl-status"),"Reading chain IDL…");
@@ -834,33 +916,56 @@ function parseIdl(json ) {
   $("idl-instruction").addEventListener("change",renderInstruction);
   $("idl-file").addEventListener("change",async()=>{discardOperation();try{const file=$("idl-file").files[0];if(!file)return;if(file.size>16384)throw new Error("IDL exceeds 16 KiB");$("idl-json").value=await file.text();await readIdl();}catch(e){errMsg("contracts-msg",e);}});
   $("wasm-file").addEventListener("change",async()=>{discardOperation();try{const file=$("wasm-file").files[0];if(!file)return;const bytes=new Uint8Array(await file.arrayBuffer());discardOperation();$("deploy-code").value=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");}catch(e){errMsg("contracts-msg",e);}});
+  async function buildCallPayload(){
+    if(checkedProgram!==accountId($("call-program").value.trim()).toLowerCase()){await loadChainIdl();throw new Error("Review the loaded IDL and input fields before preparing the call.");}
+    let accounts,data_hex;
+    if(contractIdl){
+      const ix=contractIdl.instructions[$("idl-instruction").value];
+      if(!ix)throw new Error("IDL has no callable instruction");
+      accounts=ix.accounts.map((a,i)=>({id:accountId($("ix-account-"+i).value.trim()),writable:a.writable}));
+      data_hex=ix.tag.toString(16).padStart(2,"0")+ix.args.map((a,i)=>encodeArg(a.type,$("ix-arg-"+i).value.trim())).join("");
+    }else{
+      accounts=JSON.parse($("call-accounts").value);if(!Array.isArray(accounts))throw new Error("Accounts must be an array");
+      accounts=accounts.map(a=>{if(typeof a.writable!=="boolean")throw new Error("Account writable must be a boolean");return {id:accountId(a.id),writable:a.writable};});
+      data_hex=hex($("call-data").value.trim());
+    }
+    const body={program:accountId($("call-program").value.trim()),accounts,data_hex,...contractFromIndex("call-from-index")};
+    const position=$("call-deposit-account").value.trim(),amount=$("call-deposit-amount").value.trim();
+    if(position||amount){const account=Number(unsigned(position,255n));if(account>=accounts.length)throw new Error("Deposit position must refer to a listed account");body.deposit={account,amount:atoms(amount)};}
+    if($("call-gas-limit").value.trim())body.gas_limit=unsigned($("call-gas-limit").value.trim());
+    if($("call-gas-price").value.trim())body.gas_price=unsigned($("call-gas-price").value.trim());
+    if($("call-fee").value.trim())body.fee_atoms=atoms($("call-fee").value.trim());
+    return body;
+  }
+  $("simulate-btn").addEventListener("click",async()=>{
+    text($("contracts-msg"),"");$("simulate-result").hidden=true;
+    $("simulate-btn").disabled=true;
+    try{
+      const body=await buildCallPayload();
+      const sim=await api("POST","/api/contract/simulate",body);
+      text($("simulate-result"),JSON.stringify(sim,null,2));
+      $("simulate-result").hidden=false;
+      if(sim.ok===true)setMsg("contracts-msg","Simulation OK · "+(sim.gas_used??0)+" gas",true);
+      else setMsg("contracts-msg","Simulation failed: "+(sim.error_name||sim.error||("exit "+(sim.exit_code??0))),false);
+    }catch(e){errMsg("contracts-msg",e);}finally{$("simulate-btn").disabled=false;}
+  });
   $("call-form").addEventListener("submit",async ev=>{
     ev.preventDefault();text($("contracts-msg"),"");
     try{
-      if(checkedProgram!==accountId($("call-program").value.trim()).toLowerCase()){await loadChainIdl();throw new Error("Review the loaded IDL and input fields before preparing the call.");}
-      let accounts,data_hex;
-      if(contractIdl){
-        const ix=contractIdl.instructions[$("idl-instruction").value];
-        if(!ix)throw new Error("IDL has no callable instruction");
-        accounts=ix.accounts.map((a,i)=>({id:accountId($("ix-account-"+i).value.trim()),writable:a.writable}));
-        data_hex=ix.tag.toString(16).padStart(2,"0")+ix.args.map((a,i)=>encodeArg(a.type,$("ix-arg-"+i).value.trim())).join("");
-      }else{
-        accounts=JSON.parse($("call-accounts").value);if(!Array.isArray(accounts))throw new Error("Accounts must be an array");
-        accounts=accounts.map(a=>{if(typeof a.writable!=="boolean")throw new Error("Account writable must be a boolean");return {id:accountId(a.id),writable:a.writable};});
-        data_hex=hex($("call-data").value.trim());
-      }
-      const body={program:accountId($("call-program").value.trim()),accounts,data_hex,...contractFromIndex("call-from-index")};
-      const position=$("call-deposit-account").value.trim(),amount=$("call-deposit-amount").value.trim();
-      if(position||amount){const account=Number(unsigned(position,255n));if(account>=accounts.length)throw new Error("Deposit position must refer to a listed account");body.deposit={account,amount:atoms(amount)};}
-      if($("call-gas-limit").value.trim())body.gas_limit=unsigned($("call-gas-limit").value.trim());
-      if($("call-gas-price").value.trim())body.gas_price=unsigned($("call-gas-price").value.trim());
-      if($("call-fee").value.trim())body.fee_atoms=atoms($("call-fee").value.trim());
+      const body=await buildCallPayload();
       await prepareOperation("/api/contract/call",body,$("call-btn"));
     }catch(e){discardOperation();errMsg("contracts-msg",e);}
   });
   $("deploy-form").addEventListener("submit",async ev=>{
     ev.preventDefault();text($("contracts-msg"),"");
-    try{const body={code_hex:hex($("deploy-code").value.trim()),...contractFromIndex("deploy-from-index")};if(!body.code_hex)throw new Error("WASM code required");if($("deploy-fee").value.trim())body.fee_atoms=atoms($("deploy-fee").value.trim());await prepareOperation("/api/contract/deploy",body,$("deploy-btn"));}catch(e){discardOperation();errMsg("contracts-msg",e);}
+    try{
+      const body={code_hex:hex($("deploy-code").value.trim()),strip_idl:$("deploy-strip-idl").checked,...contractFromIndex("deploy-from-index")};
+      if(!body.code_hex)throw new Error("WASM code required");
+      const saltVal=$("deploy-salt").value.trim();
+      if(saltVal)body.salt=accountId(saltVal);
+      if($("deploy-fee").value.trim())body.fee_atoms=atoms($("deploy-fee").value.trim());
+      await prepareOperation("/api/contract/deploy",body,$("deploy-btn"));
+    }catch(e){discardOperation();errMsg("contracts-msg",e);}
   });
   async function loadBridge(){
     text($("bridge-msg"),"");
@@ -969,7 +1074,7 @@ function parseIdl(json ) {
   let filter='all';
   function historyList(){const list=$('history-list');list.replaceChildren();let count=0;
     for(const row of $('hist-rows').rows){const id=row.cells[0].querySelector('.mono').title;const delta=row.cells[2].textContent;const outgoing=delta.startsWith('-');if(filter==='sent'&&!outgoing||filter==='received'&&outgoing)continue;count++;
-      const title=outgoing?'Sent':'Received';const height=row.cells[1].textContent;const button=action('',()=>{open('Transaction');body.append(make('span','network-pill',height==='pending'?'Pending':'Included · block '+height),make('div','detail-amount',(outgoing?'':'+')+delta),make('p','detail-caption','BOMX · '+title.toUpperCase()));body.append(receipt([['Transaction',id],['Network',$('s-net').textContent],['Block',height],['Balance change',delta+' BOMX']]));const cb=action('Copy transaction ID',()=>copy(id,cb));body.append(cb);const link=explorer('tx',id);if(link)body.append(link);},'list-item history-item');button.append(make('span','history-icon',outgoing?'↗':'↙'));const text=make('span','list-copy');text.append(make('strong','',title),make('small','mono muted',height==='pending'?'Pending':'Block '+height));button.append(text,make('span','mono '+(outgoing?'':'gain'),(outgoing?'':'+')+delta));list.append(button);
+      const title=row.dataset.system||(outgoing?'Sent':'Received');const height=row.cells[1].textContent;const button=action('',()=>{open('Transaction');body.append(make('span','network-pill',height==='pending'?'Pending':'Included · block '+height),make('div','detail-amount',(outgoing?'':'+')+delta),make('p','detail-caption','BOMX · '+(row.dataset.system||title.toUpperCase())));body.append(receipt([['Transaction',id],['Network',$('s-net').textContent],['Block',height],['Balance change',delta+' BOMX']]));const cb=action('Copy transaction ID',()=>copy(id,cb));body.append(cb);const link=explorer('tx',id);if(link)body.append(link);},'list-item history-item');button.append(make('span','history-icon',outgoing?'↗':'↙'));const text=make('span','list-copy');text.append(make('strong','',title),make('small','mono muted',height==='pending'?'Pending':'Block '+height));button.append(text,make('span','mono '+(outgoing?'':'gain'),(outgoing?'':'+')+delta));list.append(button);
     }$('filter-empty').hidden=count>0||$('hist-rows').rows.length===0;
   }
   new MutationObserver(historyList).observe($('hist-rows'),{childList:true});historyList();

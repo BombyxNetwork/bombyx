@@ -49,8 +49,8 @@ struct State {
 }
 
 pub struct Journal {
-    _lock: File,
-    path: PathBuf,
+    _lock: Option<File>,
+    path: Option<PathBuf>,
     state: State,
     restart: Option<String>,
     wait_final: bool,
@@ -131,12 +131,88 @@ impl Journal {
             ));
         }
         Ok(Self {
-            _lock,
-            path,
+            _lock: Some(_lock),
+            path: Some(path),
             state,
             restart,
             wait_final,
             repeat: false,
+        })
+    }
+
+    pub fn read_only(c: &Client) -> Result<Self> {
+        let chain_id = c.params.chain_id.0.to_string();
+        let empty = || State {
+            chain_id: chain_id.clone(),
+            genesis: String::new(),
+            instance: None,
+            steps: BTreeMap::new(),
+        };
+        if !c.s.has_project {
+            return Ok(Self {
+                _lock: None,
+                path: None,
+                state: empty(),
+                restart: None,
+                wait_final: false,
+                repeat: false,
+            });
+        }
+        let path = c.s.root.join(".reel").join(&c.s.network).join("state.json");
+        let state = match fs::read(&path) {
+            Ok(bytes) => {
+                let data: State = serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "{}: {e}. Restore the record before retrying.",
+                        path.display()
+                    )
+                })?;
+                let instance = node::instance_id(&c.s.rpc).ok().flatten();
+                if data.chain_id != chain_id
+                    || (instance.is_some() && data.instance != instance)
+                {
+                    empty()
+                } else {
+                    data
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        Ok(Self {
+            _lock: None,
+            path: Some(path),
+            state,
+            restart: None,
+            wait_final: false,
+            repeat: false,
+        })
+    }
+
+    pub fn status_json(&self, network: &str, rpc: &str) -> Value {
+        let steps: Vec<_> = self
+            .state
+            .steps
+            .iter()
+            .map(|(id, s)| {
+                let mut row = json!({
+                    "id": id,
+                    "status": s.status,
+                    "txid": s.txid,
+                    "fee_atoms": s.fee.to_string(),
+                });
+                if let Some(p) = &s.program {
+                    row["program"] = json!(p);
+                }
+                row
+            })
+            .collect();
+        json!({
+            "network": network,
+            "rpc": rpc,
+            "chain_id": self.state.chain_id,
+            "genesis": self.state.genesis,
+            "steps": steps,
         })
     }
 
@@ -186,11 +262,12 @@ impl Journal {
     }
 
     fn save(&self) -> Result<()> {
-        let dir = self.path.parent().ok_or("missing state directory")?;
+        let path = self.path.as_ref().ok_or("journal is read-only")?;
+        let dir = path.parent().ok_or("missing state directory")?;
         let mut f = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut f, &self.state).map_err(|e| e.to_string())?;
         f.as_file().sync_all().map_err(|e| e.to_string())?;
-        f.persist(&self.path).map_err(|e| e.to_string())?;
+        f.persist(path).map_err(|e| e.to_string())?;
         File::open(dir)
             .and_then(|d| d.sync_all())
             .map_err(|e| e.to_string())
@@ -276,6 +353,7 @@ impl Journal {
         let start = Instant::now();
         let timeout = Duration::from_secs(if self.wait_final { 1800 } else { 180 });
         let mut sent = false;
+        let mut missing_after_send: u32 = 0;
         let mut checked = None;
         loop {
             let v = c
@@ -286,9 +364,33 @@ impl Journal {
                 Some("unknown") if !sent => {
                     rpc::submit_tx(&c.rpc,tx).map_err(|e|format!("{e}. Rerun to reconcile the same transaction. Only use --restart {id} after checking its status."))?;
                     sent = true;
+                    missing_after_send = 0;
                     eprintln!("submitted {id} {txid}");
                 }
-                Some("mempool" | "unknown") => (),
+                Some("mempool") => {
+                    missing_after_send = 0;
+                }
+                Some("unknown") => {
+                    let check = c
+                        .rpc
+                        .call("txstatus", json!([txid.to_string(), hex::encode(tx.encode())]))
+                        .ok();
+                    if let Some(st) = check.as_ref().and_then(|x| x["status"].as_str()) {
+                        if st == "conflicted" {
+                            return Err(format!(
+                                "Transaction conflicted (an input was spent by another transaction). Check status before using --restart {id}."
+                            ));
+                        }
+                        if st == "missing" {
+                            missing_after_send += 1;
+                            if missing_after_send >= 3 {
+                                return Err(format!(
+                                    "Transaction dropped from mempool before confirmation. Rerun to resubmit or use --restart {id}."
+                                ));
+                            }
+                        }
+                    }
+                }
                 Some("confirmed") => {
                     let finalized = v["final"].as_bool().ok_or("txstatus: missing final")?;
                     let is_contract =

@@ -1245,3 +1245,173 @@ fn same_height_competing_blocks_are_proved_and_recorded_once() {
     assert!(matches!(r_second, Accepted::Share { .. }), "racing second plain share must not prove concurrently: {r_second:?}");
     assert_eq!(prove_calls.load(Ordering::SeqCst), 1, "prove() must run strictly once per (height, parent)");
 }
+
+#[test]
+fn async_plain_share_returns_immediately_holds_lock_and_records_block() {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use bombyx_pouw::plain::{Opening, PlainShare, PlainShareBackend, SHARE_PLAIN, leaf_indices, sibling_count, tile_indices, total_leaves};
+    use bombyx_pouw::{CERT_POUW_V2_PQ, PUBLIC_DATA_LEN, PouwHeader, statement_commitment};
+
+    fn send_http(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, resp_body.to_string())
+    }
+
+    let prove_calls = Arc::new(AtomicUsize::new(0));
+    let lock_blocked = Arc::new(AtomicBool::new(false));
+    let tmp = std::env::temp_dir().join(format!("bombyx-pool-hold-{}.lock", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    struct LockedSlowPlain {
+        calls: Arc<AtomicUsize>,
+        lock_path: std::path::PathBuf,
+        blocked: Arc<AtomicBool>,
+    }
+    impl PlainShareBackend for LockedSlowPlain {
+        fn evaluate(&self, _header: &PouwHeader, share: &PlainShare) -> Result<[u8; PUBLIC_DATA_LEN], &'static str> {
+            let mut pd = [0u8; PUBLIC_DATA_LEN];
+            pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+            pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+            pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+            pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+            pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+            pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+            Ok(pd)
+        }
+        fn meets(&self, _header: &PouwHeader, _public_data: &[u8; PUBLIC_DATA_LEN], _bound_nbits: u32) -> bool {
+            true
+        }
+        fn prove(&self, header: &PouwHeader, share: &PlainShare) -> Result<([u8; PUBLIC_DATA_LEN], Vec<u8>), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let probe = OpenOptions::new().create(true).append(true).open(&self.lock_path).unwrap();
+            if probe.try_lock().is_err() {
+                self.blocked.store(true, Ordering::SeqCst);
+            } else {
+                let _ = probe.unlock();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok((self.evaluate(header, share).unwrap(), vec![0u8; 32]))
+        }
+    }
+
+    struct AcceptCert5;
+    impl bombyx_consensus::WorkVerifier for AcceptCert5 {
+        fn verify_bound(&self, _: &Header, c: &Certificate, _: U256) -> std::result::Result<(), bombyx_consensus::WorkError> {
+            if c.version == CERT_POUW_V2_PQ { Ok(()) } else { Err(bombyx_consensus::WorkError::Malformed) }
+        }
+    }
+
+    let mut p = ConsensusParams { coinbase_maturity: MAT, ..testkit::params() };
+    p.ledger.final_depth = FINAL_DEPTH;
+    let c = Chain::open_in_memory(p, Box::new(AcceptCert5)).unwrap();
+    let voter = bombyx_net::Voter { keys: vec![VoteKeypair::from_seed(&[0x5a; 32])], guard: VoteGuard::open_in_memory(&c).unwrap() };
+    let _node = Arc::new(bombyx_net::start_with(c, bombyx_net::Config::default(), Some(voter)).unwrap());
+    let rpc = bombyxd::rpc::spawn_loopback(Arc::new(bombyxd::Service::new(_node.clone()))).unwrap();
+    let owner = address_of(&pool_key());
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-async-plain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2, vardiff: crate::vardiff::VardiffConfig::disabled(SHIFT) };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(AcceptCert5), MAT)
+        .unwrap()
+        .with_plain(Box::new(LockedSlowPlain {
+            calls: prove_calls.clone(),
+            lock_path: tmp.clone(),
+            blocked: lock_blocked.clone(),
+        }))
+        .with_hold_lock(tmp.clone());
+    let rx = pool.enable_async_plain();
+    let app = App::with_web_limits(pool, crate::api::Limits { rate: 100, burst: 100 }, crate::api::WebLimits { rate: 100, burst: 100 });
+    let app_p = app.clone();
+    let prover_thread = std::thread::spawn(move || {
+        for task in rx {
+            app_p.pool.prove_pending(task);
+        }
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wm_addr = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let r = crate::api::public_mining_router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l, r.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        a
+    });
+    let m1 = miner(51);
+    let m1_text = m1.to_text(app.pool.net);
+    let jp = app.pool.job(3000).unwrap();
+    let mk_plain = |m: u32| {
+        let a_leaves = leaf_indices(&tile_indices(0), 1024);
+        let na = a_leaves.len();
+        let sa = sibling_count(&a_leaves, total_leaves(m, 1024));
+        let b_leaves = leaf_indices(&tile_indices(0), 1024);
+        let nb = b_leaves.len();
+        let sb = sibling_count(&b_leaves, total_leaves(128, 1024));
+        let share = PlainShare {
+            m,
+            n: 128,
+            k: 1024,
+            rank: 64,
+            t_rows: 0,
+            t_cols: 0,
+            a: Opening { leaves: vec![[0u8; 1024]; na], siblings: vec![[0u8; 32]; sa] },
+            bt: Opening { leaves: vec![[0u8; 1024]; nb], siblings: vec![[0u8; 32]; sb] },
+        };
+        let mut pd = [0u8; PUBLIC_DATA_LEN];
+        pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+        pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+        pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+        pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+        pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+        pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+        let mut h = jp.header;
+        h.statement_commitment = statement_commitment(CERT_POUW_V2_PQ, &pd);
+        encode_share(&h, &Certificate { version: SHARE_PLAIN, proof: share.encode() })
+    };
+
+    let path = format!("/v1/web-share?address={m1_text}&worker=web-async");
+    let t0 = std::time::Instant::now();
+    let (st, body) = send_http(wm_addr, "POST", &path, &mk_plain(128));
+    let elapsed = t0.elapsed();
+    assert_eq!(st, 200);
+    assert!(elapsed < std::time::Duration::from_millis(100), "web-share blocked for {elapsed:?}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["result"], "share");
+    assert_eq!(reply["proving_block"], true);
+    assert!(reply["block_id"].as_str().is_some_and(|s| s.len() == 96));
+
+    let (st2, body2) = send_http(wm_addr, "POST", &path, &mk_plain(256));
+    assert_eq!(st2, 200);
+    let reply2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+    assert_eq!(reply2["result"], "share");
+    assert!(reply2.get("proving_block").is_none());
+
+    app.pool.stop_async_plain();
+    prover_thread.join().unwrap();
+    drop(rt);
+
+    assert_eq!(prove_calls.load(Ordering::SeqCst), 1);
+    assert!(lock_blocked.load(Ordering::SeqCst), "hold_lock should hold shared lock during prove()");
+    let probe = OpenOptions::new().create(true).append(true).open(&tmp).unwrap();
+    assert!(probe.try_lock().is_ok(), "hold_lock should release lock after prove()");
+    let _ = probe.unlock();
+    let _ = std::fs::remove_file(&tmp);
+
+    let blocks = app.pool.store.blocks().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].finder, m1);
+    assert_eq!(app.pool.store.miner(&m1).unwrap().shares, 2);
+}

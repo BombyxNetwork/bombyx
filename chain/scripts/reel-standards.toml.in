@@ -52,7 +52,7 @@ id = "create-vault"
 call = "multisig"
 instruction = "create"
 args = { tag = "text:ops", threshold = 2, n = 3, members = "hex:{{members}}" }
-deposit = "vault:min:140"
+deposit = "vault:min:180"
 
 [[step]]
 id = "deposit"

@@ -362,13 +362,15 @@ pub(crate) fn run(cmd: ContractCmd, params: &ConsensusParams, net: NetClass) -> 
 
 fn print_build(dir: &Path) -> Result<()> {
     let (commands, out) = project::build_commands(dir)?;
-    for mut command in commands {
+    let mut packages = Vec::with_capacity(commands.len());
+    for (package, mut command) in commands {
         let status = command.status().map_err(|e| format!("run cargo: {e}"))?;
         if !status.success() {
             return Err(project::BUILD_ERROR.into());
         }
+        packages.push(package);
     }
-    project::validate_build(&out, |module, error| {
+    project::validate_build_packages(&out, &packages, |module, error| {
         let path = module.path.display();
         let bytes = module.bytes;
         match error {
@@ -466,7 +468,10 @@ pub fn show(rpc: &Rpc, id: &Hash32) -> Result<Option<AccountView>> {
 fn print_receipt(r: &bombyx_wallet::rpc::Receipt, net: NetClass, called: Option<&Hash32>, idl: Option<&idl::Idl>) {
     println!("tx {} ok {} gas {} appended {} logs {}", r.tx, u8::from(r.ok), r.gas_used, r.appended.len(), r.logs.len());
     if let Some(e) = &r.error {
-        let name = idl.and_then(|i| i.errors.iter().find(|x| x.code == r.exit_code)).map_or(String::new(), |x| format!(" ({})", x.name));
+        let name = idl
+            .and_then(|i| i.error_name(r.exit_code))
+            .or_else(|| idl::builtin_error_name(r.exit_code))
+            .map_or(String::new(), |x| format!(" ({x})"));
         println!("  error {e} code {}{name}", r.exit_code);
     }
     for (_, o) in &r.appended {

@@ -102,6 +102,9 @@ enum Cmd {
         /// Easiest share_shift allowed by --vardiff (defaults to share_shift + 4)
         #[arg(long)]
         vardiff_max_shift: Option<u32>,
+        /// Hold a shared lock on this file while proving plain-share blocks so a local prover with --yield-to pauses
+        #[arg(long)]
+        hold_lock: Option<PathBuf>,
     },
     /// Show miner statistics
     Stats {
@@ -148,6 +151,18 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
     }
     eprintln!("[pool] network {} address {} maturity {}", pool.network, pool.cfg.address.to_text(pool.net), pool.maturity);
     let app = App::with_web_limits(pool, limits, web_limits);
+    let app_stop = app.clone();
+    let prover_worker = if app.pool.has_plain() {
+        let rx = app.pool.enable_async_plain();
+        let a3 = app.clone();
+        Some(std::thread::spawn(move || {
+            for task in rx {
+                a3.pool.prove_pending(task);
+            }
+        }))
+    } else {
+        None
+    };
     let a2 = app.clone();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
@@ -186,8 +201,12 @@ fn serve_cmd(pool: Pool, sv: Serve, identity: Option<Arc<Keypair>>, payer: Optio
         }
     }));
     drop(rt);
+    app_stop.pool.stop_async_plain();
     drop(stop);
     worker.join().map_err(|_| "pool worker panicked".to_string())?;
+    if let Some(pw) = prover_worker {
+        pw.join().map_err(|_| "pool prover worker panicked".to_string())?;
+    }
     served
 }
 
@@ -228,6 +247,7 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
             vardiff_target_secs,
             vardiff_min_shift,
             vardiff_max_shift,
+            hold_lock,
         } => {
             let rpc = rpc.require()?;
             let key = key.map(|k| load_key(&k).map(Arc::new)).transpose()?;
@@ -270,6 +290,9 @@ pub fn run(cli: Cli, maturity: u64, backends: impl FnOnce() -> Backends) -> Resu
             let mut pool = Pool::new(cfg, Store::open(&data)?, b.work, maturity)?;
             if let Some(plain) = b.plain {
                 pool = pool.with_plain(plain);
+            }
+            if let Some(lock_path) = hold_lock {
+                pool = pool.with_hold_lock(lock_path);
             }
             let limits = Limits { rate: share_rate, burst: share_burst };
             let web_limits = WebLimits { rate: web_share_rate, burst: web_share_burst };

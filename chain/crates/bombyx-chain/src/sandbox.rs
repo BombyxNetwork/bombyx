@@ -49,6 +49,23 @@ impl Sandbox {
         Self::default()
     }
 
+    /// Creates a sandbox preloaded with the genesis system programs (`brc1`, `multisig`, `escrow`, `airdrop`, `wbomx`).
+    pub fn with_system_programs() -> Self {
+        let mut sb = Self::new();
+        for (name, code) in bombyx_vm::system::PROGRAMS {
+            let id = bombyx_vm::system_program_id(name);
+            sb.deploy_at(id, code, None).expect("system program deploy");
+        }
+        sb
+    }
+
+    /// Advances the sandbox block environment (`height`, `mining_height`, and `time`).
+    pub fn advance(&mut self, blocks: u64, secs: u64) {
+        self.env.height = self.env.height.saturating_add(blocks);
+        self.env.mining_height = self.env.mining_height.saturating_add(blocks);
+        self.env.time = self.env.time.saturating_add(secs);
+    }
+
     pub fn deploy(&mut self, code: &[u8]) -> Result<Hash32, Failure> {
         self.deploy_by(code, None)
     }

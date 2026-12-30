@@ -2,6 +2,24 @@ use serde_json::{Map, Value};
 
 use crate::Result;
 
+/// Built-in contract SDK error codes (`1..=10`).
+pub const BUILTIN_ERRORS: [(i32, &str); 10] = [
+    (1, "BAD_INSTRUCTION"),
+    (2, "MISSING_SIGNER"),
+    (3, "WRONG_ACCOUNT"),
+    (4, "ALREADY_INITIALIZED"),
+    (5, "INSUFFICIENT"),
+    (6, "OVERFLOW"),
+    (7, "NOT_WRITABLE"),
+    (8, "BAD_TIMING"),
+    (9, "BAD_ARGUMENT"),
+    (10, "BUFFER_FULL"),
+];
+
+pub fn builtin_error_name(code: i32) -> Option<&'static str> {
+    BUILTIN_ERRORS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n)
+}
+
 pub const SECTION: &str = "bombyx.idl";
 pub const MAX_LEN: usize = 16 * 1024;
 pub const FORMAT_VERSION: u64 = 2;
@@ -424,7 +442,11 @@ impl Idl {
     }
 
     pub fn error_name(&self, code: i32) -> Option<&str> {
-        self.errors.iter().find(|e| e.code == code).map(|e| e.name.as_str())
+        self.errors
+            .iter()
+            .find(|e| e.code == code)
+            .map(|e| e.name.as_str())
+            .or_else(|| builtin_error_name(code))
     }
 }
 

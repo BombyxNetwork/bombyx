@@ -87,6 +87,7 @@ impl WalletServer {
             return r;
         }
         match op {
+            "simulate" => self.contract_simulate(body),
             "call/prepare" => self.contract_prepare(body, false),
             "deploy/prepare" => self.contract_prepare(body, true),
             "call/confirm" => self.contract_confirm(body, "call"),
@@ -137,8 +138,100 @@ impl WalletServer {
         ok(out)
     }
 
+    fn load_program_idl(&self, program: &bombyx_primitives::Hash32) -> Option<Idl> {
+        if let Ok(Some(a)) = crate::contract::account(&self.rpc, &program_meta_id(program))
+            && let Some(meta) = Meta::of(&a)
+            && !meta.idl.is_empty()
+            && let Ok(text) = std::str::from_utf8(&meta.idl)
+            && let Ok(parsed) = Idl::parse(text)
+        {
+            return Some(parsed);
+        }
+        if let Ok(Some(a)) = bombyx_wallet::rpc::account(&self.rpc, *program)
+            && a.executable
+            && let Ok(Some(sec)) = idl::section(&a.data)
+            && let Ok(text) = std::str::from_utf8(sec)
+            && let Ok(parsed) = Idl::parse(text)
+        {
+            return Some(parsed);
+        }
+        None
+    }
+
     fn simulate(&self, b: &CallBody, signers: &[Address]) -> std::result::Result<Value, Response> {
-        crate::contract::simulate(&self.rpc, b, signers).map_err(|e| err(400, format!("simulation rejected: {e}")))
+        let mut v = crate::contract::simulate(&self.rpc, b, signers)
+            .map_err(|e| err(400, format!("simulation rejected: {e}")))?;
+        if v.get("ok").and_then(Value::as_bool) == Some(false)
+            && let Some(code) = v.get("exit_code").and_then(Value::as_i64).and_then(|c| i32::try_from(c).ok())
+            && code != 0
+            && let Some(name) = self
+                .load_program_idl(&b.program)
+                .and_then(|i| i.error_name(code).map(str::to_string))
+                .or_else(|| idl::builtin_error_name(code).map(str::to_string))
+        {
+            v["error_name"] = json!(name);
+        }
+        Ok(v)
+    }
+
+    fn contract_simulate(&self, body: &Value) -> Response {
+        let mut call = match call_body(body) {
+            Ok(c) => c,
+            Err(e) => return err(400, e),
+        };
+        if call.gas_limit == 0 {
+            call.gas_limit = self.params.max_block_gas;
+        }
+        let g = match self.seed() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        let Some(seed) = g.as_ref() else { return err(423, "wallet is locked") };
+        let (net, next) = {
+            let ks = lock(&self.ks);
+            (ks.net, ks.next_index)
+        };
+        let s = match scan(&self.rpc, seed, net, next, DEFAULT_GAP) {
+            Ok(s) => s,
+            Err(e) => return err(502, e),
+        };
+        let from = match body.get("from_index") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().and_then(|i| u32::try_from(i).ok()) {
+                Some(i) if i < s.next_index => Some(i),
+                _ => return err(400, "from_index is not one of this wallet's addresses"),
+            },
+        };
+        let mut signers = Vec::new();
+        for (k, _, o) in &s.coins {
+            if from.is_none_or(|i| s.slots[*k].index == i)
+                && let Some(a) = o.lock.signer()
+                && !signers.contains(&a)
+            {
+                signers.push(a);
+            }
+        }
+        if signers.is_empty()
+            && let Some(i) = from
+        {
+            signers.push(slot(seed, net, i).address);
+        }
+        if let Some(arr) = body.get("cosigner_indices").and_then(Value::as_array) {
+            for v in arr {
+                let Some(i) = v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&i| i < s.next_index) else {
+                    return err(400, "cosigner_indices contains an invalid wallet address index");
+                };
+                let a = slot(seed, net, i).address;
+                if !signers.contains(&a) {
+                    signers.push(a);
+                }
+            }
+        }
+        drop(g);
+        match self.simulate(&call, &signers) {
+            Ok(v) => ok(v),
+            Err(r) => r,
+        }
     }
 
     fn contract_prepare(&self, body: &Value, deploy: bool) -> Response {
@@ -146,9 +239,27 @@ impl WalletServer {
             Ok(f) => f.map_or(FeePolicy::default(), FeePolicy::Fixed),
             Err(e) => return err(400, e),
         };
+        let salt = match body.get("salt") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => match parse_id(s) {
+                Ok(h) => Some(h),
+                Err(e) => return err(400, format!("salt: {e}")),
+            },
+            Some(_) => return err(400, "salt must be a 64-digit hexadecimal string"),
+        };
+        let strip_idl = body.get("strip_idl").and_then(Value::as_bool).unwrap_or(false);
         let (mut call, code) = if deploy {
             match body.get("code_hex").and_then(Value::as_str).map(hex::decode) {
-                Some(Ok(c)) => (None, c),
+                Some(Ok(mut c)) => {
+                    if strip_idl {
+                        match idl::strip(&c) {
+                            Ok(s) => c = s,
+                            Err(e) => return err(400, format!("strip_idl: {e}")),
+                        }
+                    }
+                    (None, c)
+                }
                 Some(Err(e)) => return err(400, format!("code_hex: {e}")),
                 None => return err(400, "code_hex required"),
             }
@@ -178,6 +289,22 @@ impl WalletServer {
                 _ => return err(400, "from_index is not one of this wallet's addresses"),
             },
         };
+        let cosigner_indices: Vec<u32> = match body.get("cosigner_indices") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(i) = v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&i| i < s.next_index) else {
+                        return err(400, "cosigner_indices contains an invalid wallet address index");
+                    };
+                    if Some(i) != from && !out.contains(&i) {
+                        out.push(i);
+                    }
+                }
+                out
+            }
+            Some(_) => return err(400, "cosigner_indices must be an array of address indices"),
+        };
         let change_index = from.unwrap_or(s.next_index);
         let change = slot(seed, net, change_index).address;
         let coins: Vec<Coin<'_>> = s
@@ -186,22 +313,38 @@ impl WalletServer {
             .filter(|(k, _, _)| from.is_none_or(|i| s.slots[*k].index == i))
             .map(|(k, op, o)| (*op, o.clone(), &s.slots[*k].key))
             .collect();
-        let Some(payer) = coins.first().and_then(|(_, o, _)| o.lock.signer()) else {
+        if coins.is_empty() {
             return err(400, if from.is_some() { "no spendable coins at from_index" } else { "no spendable coins" });
-        };
+        }
+        let mut cos_coins: Vec<Coin<'_>> = Vec::new();
+        for idx in &cosigner_indices {
+            let Some((k, op, o)) = s.coins.iter().find(|(k, _, _)| s.slots[*k].index == *idx) else {
+                return err(400, format!("no spendable coins at cosigner index {idx}"));
+            };
+            cos_coins.push((*op, o.clone(), &s.slots[*k].key));
+        }
+        let mut pre_signers: Vec<Address> = Vec::new();
+        for (_, o, _) in coins.iter().chain(cos_coins.iter()) {
+            if let Some(a) = o.lock.signer() && !pre_signers.contains(&a) {
+                pre_signers.push(a);
+            }
+        }
         if let Some(c) = call.as_mut()
             && c.gas_limit == 0
-            && let Err(e) = crate::contract::fit_gas(&self.rpc, c, &[payer], self.params.max_block_gas)
+            && let Err(e) = crate::contract::fit_gas(&self.rpc, c, &pre_signers, self.params.max_block_gas)
         {
             return err(400, format!("simulation rejected: {e}"));
         }
-        let reg = match bombyx_wallet::rpc::registered(&self.rpc, coins.iter().filter_map(|(_, o, _)| o.lock.signer())) {
+        let reg = match bombyx_wallet::rpc::registered(
+            &self.rpc,
+            coins.iter().chain(cos_coins.iter()).filter_map(|(_, o, _)| o.lock.signer()),
+        ) {
             Ok(r) => r,
             Err(e) => return err(502, e),
         };
         let built = match &call {
-            Some(c) => build_call(&self.params.chain_id, &coins, &[], &reg, change, c.clone(), fee),
-            None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), None, fee),
+            Some(c) => build_call(&self.params.chain_id, &coins, &cos_coins, &reg, change, c.clone(), fee),
+            None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), salt, fee),
         };
         let (tx, fee) = match built {
             Ok(v) => v,

@@ -1,8 +1,12 @@
 use std::collections::{HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Instant;
 
 use bombyx_consensus::{Certificate, HEADER_LEN, Header, MAX_CERTIFICATE_BYTES, WorkError, WorkVerifier};
-use bombyx_pouw::plain::{MAX_PLAIN_SHARE_BYTES, PlainShareBackend, SHARE_PLAIN, prove_plain_share, verify_plain_share};
+use bombyx_pouw::plain::{MAX_PLAIN_SHARE_BYTES, PlainShareBackend, PlainVerdict, SHARE_PLAIN, prove_plain_share, verify_plain_share};
 use bombyx_crypto::Address;
 use bombyx_primitives::{Amount, Hash48, Target, U256, block_work, round_to_compact};
 use bombyx_prover::{Outcome, Template, get_template, submit_work};
@@ -94,8 +98,34 @@ pub enum Reject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Accepted {
     Share { seq: u64 },
+    BlockPending { seq: u64, id: Hash48 },
     Block { seq: u64, id: Hash48, outcome: Outcome },
     BlockRejected { seq: u64, reason: String },
+}
+
+pub struct PendingBlock {
+    seq: u64,
+    miner: Address,
+    worker: WorkerName,
+    header: Header,
+    coinbase: Amount,
+    now: u64,
+    verdict: PlainVerdict,
+    slot: (u64, Hash48),
+}
+
+struct SharedLockGuard(std::fs::File);
+
+impl Drop for SharedLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_shared_lock(path: &Path) -> Result<SharedLockGuard> {
+    let f = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(SharedLockGuard(f))
 }
 
 pub struct Pool {
@@ -107,6 +137,8 @@ pub struct Pool {
     pub store: Store,
     verifier: Box<dyn WorkVerifier>,
     plain: Option<Box<dyn PlainShareBackend>>,
+    hold_lock: Option<PathBuf>,
+    prover_tx: Mutex<Option<SyncSender<PendingBlock>>>,
     jobs: Mutex<Jobs>,
     vardiff: Mutex<Vardiff>,
     tips: TipWatch,
@@ -173,12 +205,49 @@ impl Pool {
             won_slots: VecDeque::new(),
         };
         let vardiff = Mutex::new(Vardiff::new(cfg.vardiff));
-        Ok(Self { cfg, chain, network: i.network, net, maturity, store, verifier, plain: None, jobs: Mutex::new(jobs), vardiff, tips })
+        Ok(Self {
+            cfg,
+            chain,
+            network: i.network,
+            net,
+            maturity,
+            store,
+            verifier,
+            plain: None,
+            hold_lock: None,
+            prover_tx: Mutex::new(None),
+            jobs: Mutex::new(jobs),
+            vardiff,
+            tips,
+        })
     }
 
     pub fn with_plain(mut self, backend: Box<dyn PlainShareBackend>) -> Self {
         self.plain = Some(backend);
         self
+    }
+
+    pub fn with_hold_lock(mut self, path: PathBuf) -> Self {
+        self.hold_lock = Some(path);
+        self
+    }
+
+    pub fn has_plain(&self) -> bool {
+        self.plain.is_some()
+    }
+
+    pub fn enable_async_plain(&self) -> Receiver<PendingBlock> {
+        let (tx, rx) = mpsc::sync_channel(4);
+        if let Ok(mut g) = self.prover_tx.lock() {
+            *g = Some(tx);
+        }
+        rx
+    }
+
+    pub fn stop_async_plain(&self) {
+        if let Ok(mut g) = self.prover_tx.lock() {
+            *g = None;
+        }
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Jobs>> {
@@ -319,21 +388,47 @@ impl Pool {
             return Ok(Ok(Accepted::Share { seq }));
         }
         let slot = (header.height, header.parent);
-        let mut guard = {
+        let guard = {
             let mut j = self.lock()?;
             if j.won_slots.contains(&slot) || !j.proving_slots.insert(slot) {
                 return Ok(Ok(Accepted::Share { seq }));
             }
             BlockSlotGuard { jobs: &self.jobs, slot, won: false }
         };
-        let cert = match (&plain, self.plain.as_deref()) {
-            (Some(v), Some(backend)) => match prove_plain_share(backend, &header, v) {
+        if let Some(verdict) = plain {
+            if let Ok(tx_guard) = self.prover_tx.lock()
+                && let Some(tx) = tx_guard.as_ref()
+            {
+                let id = header.id();
+                let task = PendingBlock { seq, miner, worker, header, coinbase: job.coinbase, now, verdict, slot };
+                if tx.try_send(task).is_ok() {
+                    std::mem::forget(guard);
+                    return Ok(Ok(Accepted::BlockPending { seq, id }));
+                }
+                return Ok(Ok(Accepted::Share { seq }));
+            }
+            let Some(backend) = self.plain.as_deref() else {
+                return Ok(Ok(Accepted::Share { seq }));
+            };
+            let _lock = self.hold_lock.as_deref().and_then(|p| acquire_shared_lock(p).ok());
+            let cert = match prove_plain_share(backend, &header, &verdict) {
                 Ok(c) => c,
                 Err(e) => return Ok(Ok(Accepted::BlockRejected { seq, reason: format!("pool prover: {e}") })),
-            },
-            _ => cert,
-        };
-        match submit_work(&self.cfg.rpc, &header, &cert) {
+            };
+            return self.finish_block(guard, seq, &share, (&header, &cert), job.coinbase);
+        }
+        self.finish_block(guard, seq, &share, (&header, &cert), job.coinbase)
+    }
+
+    fn finish_block(
+        &self,
+        mut guard: BlockSlotGuard<'_>,
+        seq: u64,
+        share: &Share,
+        (header, cert): (&Header, &Certificate),
+        coinbase: Amount,
+    ) -> Result<std::result::Result<Accepted, Reject>> {
+        match submit_work(&self.cfg.rpc, header, cert) {
             Ok((bid, outcome)) => {
                 guard.won = true;
                 if outcome == Outcome::Accepted {
@@ -341,10 +436,65 @@ impl Pool {
                 }
                 drop(guard);
                 let window = block_work(header.target).checked_mul(U256::from(self.cfg.window_factor)).unwrap_or(U256::MAX);
-                self.store.record_block(&bid, header.height, job.coinbase, seq, now, miner, window, self.cfg.fee_bps)?;
+                self.store.record_block(&bid, header.height, coinbase, seq, share.time, share.miner, window, self.cfg.fee_bps)?;
                 Ok(Ok(Accepted::Block { seq, id: bid, outcome }))
             }
             Err(reason) => Ok(Ok(Accepted::BlockRejected { seq, reason })),
+        }
+    }
+
+    pub fn prove_pending(&self, task: PendingBlock) {
+        let mut guard = BlockSlotGuard { jobs: &self.jobs, slot: task.slot, won: false };
+        let stale = self.lock().map(|j| task.header.height < j.best || j.won_slots.contains(&task.slot)).unwrap_or(false)
+            || self.tips.mining_height().is_some_and(|m| m >= task.header.height);
+        if stale {
+            eprintln!("[pool] skip stale block candidate height {} from {} ({})", task.header.height, task.miner.0, task.worker.as_str());
+            return;
+        }
+        let Some(backend) = self.plain.as_deref() else {
+            return;
+        };
+        let _lock = match self.hold_lock.as_deref() {
+            Some(p) => match acquire_shared_lock(p) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    eprintln!("[pool] hold-lock error: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let t0 = Instant::now();
+        let cert = match prove_plain_share(backend, &task.header, &task.verdict) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[pool] async prover failed height {} from {} ({}): {e}", task.header.height, task.miner.0, task.worker.as_str());
+                return;
+            }
+        };
+        let secs = t0.elapsed().as_secs_f64();
+        let won_already = self.lock().map(|j| j.won_slots.contains(&task.slot)).unwrap_or(false);
+        if won_already {
+            return;
+        }
+        match submit_work(&self.cfg.rpc, &task.header, &cert) {
+            Ok((bid, outcome)) => {
+                guard.won = true;
+                if outcome == Outcome::Accepted
+                    && let Ok(mut j) = self.lock()
+                {
+                    j.refetch = true;
+                }
+                drop(guard);
+                let window = block_work(task.header.target).checked_mul(U256::from(self.cfg.window_factor)).unwrap_or(U256::MAX);
+                if let Err(e) = self.store.record_block(&bid, task.header.height, task.coinbase, task.seq, task.now, task.miner, window, self.cfg.fee_bps) {
+                    eprintln!("[pool] record_block failed for {bid}: {e}");
+                }
+                eprintln!("[pool] block {bid} from {} ({}) -> {outcome:?} (proved in {secs:.2}s)", task.miner.0, task.worker.as_str());
+            }
+            Err(reason) => {
+                eprintln!("[pool] node rejected block height {} from {} ({}) after {secs:.2}s: {reason}", task.header.height, task.miner.0, task.worker.as_str());
+            }
         }
     }
 
