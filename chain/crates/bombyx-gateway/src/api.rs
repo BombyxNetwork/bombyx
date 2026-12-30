@@ -19,6 +19,7 @@ use crate::presence::Presence;
 use crate::pricing::Pricer;
 use crate::rules;
 use crate::store::{MAX_PAGE, OrderRecord, Party, Store};
+use crate::stream::{DEFAULT_WAIT_MS, MAX_WAIT_MS, StreamHub};
 
 pub use bombyx_wallet::http::{HDR_AUTH, HDR_NONCE, HDR_TIME, now};
 
@@ -61,12 +62,19 @@ pub struct App {
     pub store: Store,
     pub chain: Box<dyn ChainSource>,
     pub presence: Presence,
+    pub streams: StreamHub,
     replay: ReplayGuard,
 }
 
 impl App {
     pub fn new(store: Store, chain: Box<dyn ChainSource>) -> Arc<Self> {
-        Arc::new(Self { store, chain, presence: Presence::default(), replay: ReplayGuard::new(MAX_REPLAY_ENTRIES) })
+        Arc::new(Self {
+            store,
+            chain,
+            presence: Presence::default(),
+            streams: StreamHub::default(),
+            replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
+        })
     }
 }
 
@@ -97,6 +105,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/orders/{oid}/batches", post(upload_batch))
         .route("/v1/orders/{oid}/receipt", post(upload_receipt))
         .route("/v1/orders/{oid}/batches/{seq}/input", get(get_input))
+        .route("/v1/orders/{oid}/batches/{seq}/chunks", get(get_chunks).post(post_chunk))
         .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
         .route("/v1/orders/{oid}/batches/{seq}/auth", get(get_batch_auth))
         .route("/v1/orders/{oid}/batches/{seq}/avail", get(get_avail))
@@ -241,61 +250,139 @@ fn auth_text(body: &[u8]) -> Result<AuthFile, ApiError> {
 }
 
 async fn info(State(app): State<Arc<App>>) -> Response {
-    let gw = &app.store.gw;
-    let l = &gw.limits;
-    let all = gw.all_models();
-    json_resp(json!({
-        "gateway": gw.address.0.to_string(),
-        "chain_id": gw.chain.0.to_string(),
-        "allow_provider_manifests": gw.allow_provider_manifests,
-        "manifests": all.iter().map(|(m, _)| m.meter.hash().to_string()).collect::<Vec<_>>(),
-        "models": all.iter().map(|(m, owner)| match &m.meter {
-            Pricer::Chat(c) => {
-                let f = &c.manifest;
-                let mut v = json!({
-                    "manifest": c.hash.to_string(),
-                    "kind": "chat",
-                    "tier": if owner.is_some() { "community" } else { "official" },
-                    "name": f.name,
-                    "price_in_per_1k": f.price_in_per_1k,
-                    "price_out_per_1k": f.price_out_per_1k,
-                    "max_input_tokens": f.max_input_tokens,
-                    "max_output_tokens": f.max_output_tokens,
-                    "max_lines": f.max_lines,
-                    "tokenizer_sha256": f.tokenizer_sha256,
-                });
-                if let Some(o) = owner {
-                    v["owner"] = json!(o.0.to_string());
+    let res = tokio::task::spawn_blocking(move || -> Value {
+        let gw = &app.store.gw;
+        let l = &gw.limits;
+        let t = now();
+        let live: Vec<_> = app
+            .presence
+            .live(t)
+            .into_iter()
+            .map(|(a, b)| {
+                let med = app.store.provider_metrics(&a).ok().and_then(|pm| pm.median_latency_secs());
+                (b, med)
+            })
+            .collect();
+        let all = gw.all_models();
+        json!({
+            "gateway": gw.address.0.to_string(),
+            "chain_id": gw.chain.0.to_string(),
+            "allow_provider_manifests": gw.allow_provider_manifests,
+            "manifests": all.iter().map(|(m, _)| m.meter.hash().to_string()).collect::<Vec<_>>(),
+            "models": all.iter().map(|(m, owner)| {
+                let mh = m.meter.hash();
+                let mut online = 0usize;
+                let mut forbid_plain = false;
+                let mut min_med: Option<u64> = None;
+                for (b, med) in &live {
+                    if b.serves(&mh) {
+                        online += 1;
+                        if b.supports_forbid_plain {
+                            forbid_plain = true;
+                        }
+                        if let Some(secs) = med {
+                            min_med = Some(min_med.map_or(*secs, |cur| cur.min(*secs)));
+                        }
+                    }
                 }
+                let mut v = match &m.meter {
+                    Pricer::Chat(c) => {
+                        let f = &c.manifest;
+                        let mut v = json!({
+                            "manifest": c.hash.to_string(),
+                            "kind": "chat",
+                            "tier": if owner.is_some() { "community" } else { "official" },
+                            "name": f.name,
+                            "price_in_per_1k": f.price_in_per_1k,
+                            "price_out_per_1k": f.price_out_per_1k,
+                            "max_input_tokens": f.max_input_tokens,
+                            "max_output_tokens": f.max_output_tokens,
+                            "max_lines": f.max_lines,
+                            "tokenizer_sha256": f.tokenizer_sha256,
+                        });
+                        if let Some(o) = owner {
+                            v["owner"] = json!(o.0.to_string());
+                        }
+                        v
+                    }
+                    Pricer::Tool(t) => {
+                        let f = &t.manifest;
+                        json!({
+                            "manifest": t.hash.to_string(),
+                            "kind": "tool",
+                            "tier": "official",
+                            "name": f.name,
+                            "tool": f.tool,
+                            "price_per_call": f.price_per_call,
+                            "escalate_below": f.escalate_below,
+                            "fallback_manifest": f.fallback_manifest_hash,
+                            "fallback_max_output_tokens": f.fallback_max_output_tokens,
+                            "max_input_bytes": f.max_input_bytes,
+                            "max_lines": f.max_lines,
+                            "model_weights_hash": f.model_weights_hash,
+                        })
+                    }
+                    Pricer::Embedding(e) => {
+                        let f = &e.manifest;
+                        let mut v = json!({
+                            "manifest": e.hash.to_string(),
+                            "kind": "embedding",
+                            "tier": if owner.is_some() { "community" } else { "official" },
+                            "name": f.name,
+                            "dimensions": f.dimensions,
+                            "pooling": f.pooling,
+                            "normalize": f.normalize,
+                            "encoding_format": f.encoding_format,
+                            "price_in_per_1k": f.price_in_per_1k,
+                            "max_input_tokens": f.max_input_tokens,
+                            "max_lines": f.max_lines,
+                            "tokenizer_sha256": f.tokenizer_sha256,
+                        });
+                        if let Some(o) = owner {
+                            v["owner"] = json!(o.0.to_string());
+                        }
+                        v
+                    }
+                    Pricer::Rerank(r) => {
+                        let f = &r.manifest;
+                        let mut v = json!({
+                            "manifest": r.hash.to_string(),
+                            "kind": "rerank",
+                            "tier": if owner.is_some() { "community" } else { "official" },
+                            "name": f.name,
+                            "scoring": f.scoring,
+                            "max_documents": f.max_documents,
+                            "price_in_per_1k": f.price_in_per_1k,
+                            "max_input_tokens": f.max_input_tokens,
+                            "max_lines": f.max_lines,
+                            "tokenizer_sha256": f.tokenizer_sha256,
+                        });
+                        if let Some(o) = owner {
+                            v["owner"] = json!(o.0.to_string());
+                        }
+                        v
+                    }
+                };
+                v["online_providers"] = json!(online);
+                v["supports_forbid_plain"] = json!(forbid_plain);
+                v["min_median_latency_secs"] = json!(min_med);
                 v
-            }
-            Pricer::Tool(t) => {
-                let f = &t.manifest;
-                json!({
-                    "manifest": t.hash.to_string(),
-                    "kind": "tool",
-                    "tier": "official",
-                    "name": f.name,
-                    "tool": f.tool,
-                    "price_per_call": f.price_per_call,
-                    "escalate_below": f.escalate_below,
-                    "fallback_manifest": f.fallback_manifest_hash,
-                    "fallback_max_output_tokens": f.fallback_max_output_tokens,
-                    "max_input_bytes": f.max_input_bytes,
-                    "max_lines": f.max_lines,
-                    "model_weights_hash": f.model_weights_hash,
-                })
-            }
-        }).collect::<Vec<_>>(),
-        "limits": {
-            "max_input_bytes": l.max_input_bytes,
-            "max_result_bytes": l.max_result_bytes,
-            "max_lines": l.max_lines,
-            "max_line_bytes": l.max_line_bytes,
-        },
-        "max_clock_skew_secs": MAX_CLOCK_SKEW_SECS,
-        "time": now(),
-    }))
+            }).collect::<Vec<_>>(),
+            "limits": {
+                "max_input_bytes": l.max_input_bytes,
+                "max_result_bytes": l.max_result_bytes,
+                "max_lines": l.max_lines,
+                "max_line_bytes": l.max_line_bytes,
+            },
+            "max_clock_skew_secs": MAX_CLOCK_SKEW_SECS,
+            "time": t,
+        })
+    })
+    .await;
+    match res {
+        Ok(v) => json_resp(v),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "err internal\n").into_response(),
+    }
 }
 
 fn model_file(app: &App, m: &str, pick: fn(&crate::rules::Model) -> Option<&[u8]>) -> Response {
@@ -342,6 +429,9 @@ async fn upload_batch(
             let name = app.store.gw.model(&manifest).map_err(bad)?.meter.name().to_string();
             return Err(bad(format!("the order's provider does not serve model {name}")));
         }
+        if forbid_plain && app.presence.supports_forbid_plain(&e.terms.provider, now) == Some(false) {
+            return Err(bad("the order's provider does not support plain_shares=forbid"));
+        }
         let b = app.store.submit_batch(&e, tip, &auth, &manifest, input, forbid_plain, now).map_err(bad)?;
         Ok(json_resp(json!({ "seq": b.seq, "cumulative": b.cumulative.atoms(), "input_commitment": b.input_commitment.to_string() })))
     })
@@ -359,14 +449,46 @@ async fn provider_batches(State(app): State<Arc<App>>, m: Method, u: Uri, h: Hea
 async fn providers(State(app): State<Arc<App>>) -> Response {
     let res = tokio::task::spawn_blocking(move || -> ApiResult {
         let t = now();
+        let tip = app.chain.tip().ok();
         let mut out = Vec::new();
         for (a, b) in app.presence.live(t) {
-            let queued = app.store.todo_for_provider(&a).map_err(bad)?.len();
+            let todo = app.store.todo_for_provider(&a).map_err(bad)?;
+            let queued = todo.len();
+            let in_flight: u64 = match tip {
+                Some(h) => {
+                    let mut n = 0u64;
+                    for (o, seq) in &todo {
+                        if app.store.batch(o, *seq).map_err(bad)?.and_then(|br| br.batch().ok()).is_some_and(|ba| ba.deliver_by > h) {
+                            n += 1;
+                        }
+                    }
+                    n
+                }
+                None => queued as u64,
+            };
+            let pm = app.store.provider_metrics(&a).map_err(bad)?;
             let manifests: Vec<String> = match &b.models {
                 Some(m) => m.iter().map(ToString::to_string).collect(),
                 None => app.store.gw.models.iter().map(|m| m.meter.hash().to_string()).collect(),
             };
-            out.push(json!({ "provider": a.0.to_string(), "workers": b.workers, "idle": b.idle, "queued": queued, "last_seen": b.last_seen, "manifests": manifests }));
+            out.push(json!({
+                "provider": a.0.to_string(),
+                "workers": b.workers,
+                "idle": b.idle,
+                "queued": queued,
+                "last_seen": b.last_seen,
+                "supports_forbid_plain": b.supports_forbid_plain,
+                "manifests": manifests,
+                "metrics": {
+                    "batches_accepted": pm.accepted,
+                    "batches_delivered": pm.delivered,
+                    "batches_receipted": pm.receipted,
+                    "batches_disputed": pm.disputed,
+                    "success_rate_bps": pm.success_rate_bps(in_flight),
+                    "median_latency_secs": pm.median_latency_secs(),
+                    "p95_latency_secs": pm.p95_latency_secs(),
+                },
+            }));
         }
         Ok(json_resp(Value::Array(out)))
     })
@@ -386,9 +508,14 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
         if workers == 0 || workers > crate::presence::MAX_WORKERS || idle > workers {
             return Err(bad(format!("need 1 <= workers <= {} and idle <= workers", crate::presence::MAX_WORKERS)));
         }
+        let supports_forbid_plain = match v.get("supports_forbid_plain") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("supports_forbid_plain must be a boolean")),
+        };
         let models = declared_models(app, v.get("manifests"))?;
         let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty() || !app.store.inbox(&who, now).map_err(bad)?.is_empty();
-        app.presence.beat(who, workers, idle, models, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
+        app.presence.beat(who, workers, idle, models, supports_forbid_plain, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
         Ok(json_resp(json!({ "ttl_secs": crate::presence::HEARTBEAT_TTL_SECS })))
     })
     .await
@@ -691,6 +818,81 @@ fn ensure_batch(app: &App, order: &Hash48, seq: u64) -> Result<crate::store::Bat
     app.store.batch(order, seq).map_err(bad)?.ok_or_else(|| not_found(format!("no batch {seq}")))
 }
 
+async fn post_chunk(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(app, m, u, h, body, move |app, who, body, _| {
+        let order = oid(&o)?;
+        require(&known_order(app, &order)?, &who, &[Role::Provider])?;
+        let b = ensure_batch(app, &order, seq)?;
+        if b.result.is_some() {
+            return Err(ApiError(StatusCode::CONFLICT, format!("batch {seq} result already submitted")));
+        }
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("invalid json: {e}")))?;
+        let delta = v.get("delta").and_then(Value::as_str).unwrap_or("").to_string();
+        let custom_id = match v.get("custom_id") {
+            None | Some(Value::Null) => None,
+            Some(x) => Some(x.as_str().ok_or_else(|| bad("custom_id must be a string"))?.to_string()),
+        };
+        let done = match v.get("done") {
+            None | Some(Value::Null) => false,
+            Some(x) => x.as_bool().ok_or_else(|| bad("done must be a boolean"))?,
+        };
+        let idx = app.streams.push(order, seq, delta, custom_id, done).map_err(|e| {
+            if e.contains("already") { ApiError(StatusCode::CONFLICT, e) } else { bad(e) }
+        })?;
+        Ok(json_resp(json!({ "ok": true, "idx": idx })))
+    })
+    .await
+}
+
+async fn get_chunks(
+    State(app): State<Arc<App>>,
+    Path((o, seq)): Path<(String, u64)>,
+    Query(q): QueryMap,
+    m: Method,
+    u: Uri,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req = Req { method: m, path: u.path_and_query().map_or_else(|| u.path().into(), |p| p.as_str().into()), headers: h, body };
+    let after = match q.get("after") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => return bad("after must be a non-negative integer").into_response(),
+        },
+        None => 0,
+    };
+    let wait_ms = match q.get("wait_ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v.min(MAX_WAIT_MS),
+            Err(_) => return bad("wait_ms must be a non-negative integer").into_response(),
+        },
+        None => DEFAULT_WAIT_MS,
+    };
+    let app2 = app.clone();
+    let check = tokio::task::spawn_blocking(move || -> Result<(Hash48, bool), ApiError> {
+        let who = authenticate(&app2, &req, now())?;
+        let order = oid(&o)?;
+        require(&known_order(&app2, &order)?, &who, &[Role::Customer])?;
+        let b = ensure_batch(&app2, &order, seq)?;
+        Ok((order, b.result.is_some()))
+    })
+    .await;
+    let (order, db_ready) = match check {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let reply = app.streams.poll_wait(order, seq, after, wait_ms, db_ready).await;
+    json_resp(reply.to_json())
+}
+
 async fn put_result(
     State(app): State<Arc<App>>,
     Path((o, seq)): Path<(String, u64)>,
@@ -704,6 +906,7 @@ async fn put_result(
         require(&known_order(app, &order)?, &who, &[Role::Provider])?;
         ensure_batch(app, &order, seq)?;
         let r = app.store.submit_result(&order, seq, body, chain_tip(app)?, now).map_err(bad)?;
+        app.streams.mark_result_ready(order, seq);
         Ok(json_resp(json!({ "result_commitment": r.commitment.to_string(), "avail_after": r.release_at })))
     })
     .await
@@ -1083,7 +1286,7 @@ mod tests {
         std::fs::write(&res, result()).unwrap();
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(t.addr, &key, &pd) };
         let cmd = format!("echo \"$BOMBYX_WORKER $BOMBYX_SEQ\" >> '{}'; cat '{}'", log.display(), res.display());
-        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        let opts = || crate::provider::WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, supports_forbid_plain: true, workers: 3, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts()).unwrap();
         crate::provider::work(&conn, opts()).unwrap();
         let lines = std::fs::read_to_string(&log).unwrap();
@@ -1289,7 +1492,7 @@ mod tests {
         let forged = crate::toolexec::run_tool(
             match &pricer {
                 crate::pricing::Pricer::Tool(x) => x,
-                crate::pricing::Pricer::Chat(_) => unreachable!(),
+                _ => unreachable!(),
             },
             &input,
             &mut |_: &[u8]| Ok(format!("{}\n", ok_line("a", GOOD)).into_bytes()),
@@ -1314,6 +1517,7 @@ mod tests {
             cmd,
             models: Vec::new(),
             register_manifests: false,
+            supports_forbid_plain: true,
             workers: 1,
             once: true,
             interval_ms: 10,
@@ -1593,7 +1797,7 @@ mod tests {
         let (via, _) = relay(t.addr, trip.clone());
         let conn = crate::cli::Conn { network: "devnet".into(), ..crate::cli::conn(via, &key, &pd) };
         let cmd = format!("touch '{}'; cat '{}'", trip.display(), res.display());
-        let opts = crate::provider::WorkOpts { cmd, models: Vec::new(), register_manifests: false, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
+        let opts = crate::provider::WorkOpts { cmd, models: Vec::new(), register_manifests: false, supports_forbid_plain: true, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: None, watch: None };
         crate::provider::work(&conn, opts).unwrap();
         assert!(!trip.exists());
         assert_eq!(t.client(1).call("GET", &t.p("/batches/1/result"), b"").unwrap().ok().unwrap(), result());
@@ -1751,5 +1955,98 @@ mod tests {
         assert!(store2.gw.model(&sp_hash).is_ok());
         assert_eq!(store2.gw.model_count(), 1 + crate::rules::MAX_MANIFESTS_PER_PROVIDER);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_stream_chunks_auth_long_poll_and_result_wakeup() {
+        let t = setup("stream-chunks", Limits::default());
+        let (cust, prov, arb) = (t.client(1), t.client(2), t.client(5));
+        cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().json().unwrap();
+
+        let chunks_path = t.p("/batches/1/chunks");
+        // Only provider may push; customer and arbitrator are forbidden.
+        assert_eq!(cust.call("POST", &chunks_path, br#"{"delta":"hi"}"#).unwrap().status, 403);
+        assert_eq!(arb.call("POST", &chunks_path, br#"{"delta":"hi"}"#).unwrap().status, 403);
+        // Only customer may read; provider and arbitrator are forbidden.
+        assert_eq!(prov.call("GET", &format!("{chunks_path}?after=0&wait_ms=0"), b"").unwrap().status, 403);
+        assert_eq!(arb.call("GET", &format!("{chunks_path}?after=0&wait_ms=0"), b"").unwrap().status, 403);
+
+        // Provider pushes two incremental chunks.
+        let r0 = prov.call("POST", &chunks_path, br#"{"delta":"Hel","custom_id":"chat-1"}"#).unwrap().json().unwrap();
+        assert_eq!(r0["idx"], 0);
+        let r1 = prov.call("POST", &chunks_path, br#"{"delta":"lo!","custom_id":"chat-1"}"#).unwrap().json().unwrap();
+        assert_eq!(r1["idx"], 1);
+
+        // Customer reads immediately from after=0.
+        let p0 = cust.call("GET", &format!("{chunks_path}?after=0&wait_ms=0"), b"").unwrap().json().unwrap();
+        assert_eq!(p0["next"], 2);
+        assert_eq!(p0["done"], false);
+        assert_eq!(p0["result_ready"], false);
+        assert_eq!(p0["chunks"].as_array().unwrap().len(), 2);
+        assert_eq!(p0["chunks"][0]["delta"], "Hel");
+        assert_eq!(p0["chunks"][1]["delta"], "lo!");
+
+        // Customer long-polls after=2 while provider finalizes via PUT /result -> wakes immediately.
+        let cust_bg = t.client(1);
+        let poll_path = format!("{chunks_path}?after=2&wait_ms=5000");
+        let h = std::thread::spawn(move || cust_bg.call("GET", &poll_path, b"").unwrap().json().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        prov.call("PUT", &t.p("/batches/1/result"), &result()).unwrap().json().unwrap();
+        let p1 = h.join().unwrap();
+        assert_eq!(p1["done"], true);
+        assert_eq!(p1["result_ready"], true);
+
+        // Pushing after PUT /result is rejected with 409 Conflict.
+        assert_eq!(prov.call("POST", &chunks_path, br#"{"delta":"late"}"#).unwrap().status, 409);
+    }
+
+    #[test]
+    fn provider_metrics_and_forbid_plain_capability() {
+        let t = setup("metrics-cap", Limits::default());
+        let (cust, prov) = (t.client(1), t.client(2));
+
+        let info0 = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert_eq!(info0["models"][0]["online_providers"], 0);
+        assert_eq!(info0["models"][0]["supports_forbid_plain"], false);
+        assert!(info0["models"][0]["min_median_latency_secs"].is_null());
+
+        assert_eq!(prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":1,"idle":1,"supports_forbid_plain":"yes"}"#).unwrap().status, 400);
+        prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2,"idle":2,"supports_forbid_plain":false}"#).unwrap().json().unwrap();
+        let info1 = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert_eq!(info1["models"][0]["online_providers"], 1);
+        assert_eq!(info1["models"][0]["supports_forbid_plain"], false);
+
+        let mut body: Value = serde_json::from_slice(&t.batch_body(1, Q, Q)).unwrap();
+        body["plain_shares"] = json!("forbid");
+        let rejected = cust.call("POST", &t.p("/batches"), body.to_string().as_bytes()).unwrap();
+        assert_eq!(rejected.status, 400);
+        assert!(String::from_utf8_lossy(&rejected.body).contains("does not support plain_shares=forbid"));
+
+        prov.call("POST", "/v1/provider/heartbeat", br#"{"workers":2,"idle":2,"supports_forbid_plain":true}"#).unwrap().json().unwrap();
+        let info2 = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert_eq!(info2["models"][0]["supports_forbid_plain"], true);
+
+        cust.call("POST", &t.p("/batches"), body.to_string().as_bytes()).unwrap().json().unwrap();
+        let p_inflight = http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
+        assert_eq!(p_inflight[0]["supports_forbid_plain"], true);
+        assert_eq!(p_inflight[0]["metrics"]["batches_accepted"], 1);
+        assert_eq!(p_inflight[0]["metrics"]["batches_delivered"], 0);
+        assert!(p_inflight[0]["metrics"]["success_rate_bps"].is_null());
+
+        prov.call("PUT", &t.p("/batches/1/result"), &result()).unwrap().json().unwrap();
+        let rf = sign(&t.chain, &kp(1), t.e.order_id, AuthRequest::Receipt { seq: 1, cumulative: amt(M) }).unwrap();
+        cust.call("POST", &t.p("/receipt"), rf.encode().as_bytes()).unwrap().json().unwrap();
+
+        let p_done = http(t.addr, "GET", "/v1/providers", &[], b"").unwrap().json().unwrap();
+        assert_eq!(p_done[0]["metrics"]["batches_accepted"], 1);
+        assert_eq!(p_done[0]["metrics"]["batches_delivered"], 1);
+        assert_eq!(p_done[0]["metrics"]["batches_receipted"], 1);
+        assert_eq!(p_done[0]["metrics"]["batches_disputed"], 0);
+        assert_eq!(p_done[0]["metrics"]["success_rate_bps"], 10_000);
+        assert!(p_done[0]["metrics"]["median_latency_secs"].as_u64().is_some());
+        assert!(p_done[0]["metrics"]["p95_latency_secs"].as_u64().is_some());
+
+        let info3 = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
+        assert!(info3["models"][0]["min_median_latency_secs"].as_u64().is_some());
     }
 }

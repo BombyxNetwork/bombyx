@@ -7,4 +7,5 @@ pub mod provider;
 pub mod rules;
 pub mod status;
 pub mod store;
+pub mod stream;
 pub mod toolexec;

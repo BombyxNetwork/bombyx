@@ -21,6 +21,95 @@ const PROVIDER_TODO: TableDefinition<&[u8], &[u8]> = TableDefinition::new("provi
 const PROPOSALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("proposals");
 const PROPOSAL_INBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("proposal_inbox");
 const MANIFESTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("manifests");
+const PROVIDER_METRICS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("provider_metrics");
+
+pub const MAX_LATENCY_SAMPLES: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderMetrics {
+    pub accepted: u64,
+    pub delivered: u64,
+    pub receipted: u64,
+    pub disputed: u64,
+    pub latencies: Vec<u64>,
+}
+
+impl ProviderMetrics {
+    pub fn push_latency(&mut self, secs: u64) {
+        self.latencies.push(secs);
+        if self.latencies.len() > MAX_LATENCY_SAMPLES {
+            let extra = self.latencies.len() - MAX_LATENCY_SAMPLES;
+            self.latencies.drain(..extra);
+        }
+    }
+
+    pub fn median_latency_secs(&self) -> Option<u64> {
+        if self.latencies.is_empty() {
+            return None;
+        }
+        let mut s = self.latencies.clone();
+        s.sort_unstable();
+        let n = s.len();
+        if n % 2 == 1 {
+            Some(s[n / 2])
+        } else {
+            let (a, b) = (s[n / 2 - 1], s[n / 2]);
+            Some((a / 2) + (b / 2) + ((a % 2 + b % 2) / 2))
+        }
+    }
+
+    pub fn p95_latency_secs(&self) -> Option<u64> {
+        if self.latencies.is_empty() {
+            return None;
+        }
+        let mut s = self.latencies.clone();
+        s.sort_unstable();
+        let n = s.len();
+        let idx = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
+        Some(s[idx])
+    }
+
+    pub fn success_rate_bps(&self, in_flight: u64) -> Option<u32> {
+        let resolved = self.accepted.saturating_sub(in_flight);
+        if resolved == 0 {
+            return None;
+        }
+        let succeeded = self.delivered.saturating_sub(self.disputed).min(resolved);
+        let bps = (u128::from(succeeded) * 10_000) / u128::from(resolved);
+        Some(u32::try_from(bps).unwrap_or(10_000))
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        let n = u16::try_from(self.latencies.len().min(MAX_LATENCY_SAMPLES)).unwrap_or(0);
+        w.u8(RECORD_V1).u64(self.accepted).u64(self.delivered).u64(self.receipted).u64(self.disputed).u16(n);
+        for &v in self.latencies.iter().rev().take(usize::from(n)).rev() {
+            w.u64(v);
+        }
+        w.into_bytes()
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(b);
+        if rd(r.u8())? != RECORD_V1 {
+            return Err("corrupt gateway record: metrics version".into());
+        }
+        let accepted = rd(r.u64())?;
+        let delivered = rd(r.u64())?;
+        let receipted = rd(r.u64())?;
+        let disputed = rd(r.u64())?;
+        let n = usize::from(rd(r.u16())?);
+        if n > MAX_LATENCY_SAMPLES {
+            return Err("corrupt gateway record: too many latency samples".into());
+        }
+        let mut latencies = Vec::with_capacity(n);
+        for _ in 0..n {
+            latencies.push(rd(r.u64())?);
+        }
+        rd(r.finish())?;
+        Ok(Self { accepted, delivered, receipted, disputed, latencies })
+    }
+}
 
 const MAX_MANIFEST_BYTES: usize = 64 << 10;
 
@@ -330,11 +419,15 @@ impl Store {
         let db = Database::create(dir.join("gateway.redb")).map_err(se)?;
         let txn = db.begin_write().map_err(se)?;
         let fresh_index = !txn.list_tables().map_err(se)?.any(|t| t.name() == PARTY_ORDERS.name());
-        for t in [ORDERS, BATCHES, EVENTS, PARTY_ORDERS, PROVIDER_TODO, PROPOSALS, PROPOSAL_INBOX, MANIFESTS] {
+        let fresh_metrics = !txn.list_tables().map_err(se)?.any(|t| t.name() == PROVIDER_METRICS.name());
+        for t in [ORDERS, BATCHES, EVENTS, PARTY_ORDERS, PROVIDER_TODO, PROPOSALS, PROPOSAL_INBOX, MANIFESTS, PROVIDER_METRICS] {
             txn.open_table(t).map_err(se)?;
         }
         if fresh_index {
             Self::backfill_index(&txn)?;
+        }
+        if fresh_metrics {
+            Self::backfill_metrics(&txn)?;
         }
         txn.commit().map_err(se)?;
         let store = Self { gw, db, blobs };
@@ -388,6 +481,55 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    fn backfill_metrics(txn: &WriteTransaction) -> Result<()> {
+        let mut order_provider = std::collections::HashMap::new();
+        for item in txn.open_table(ORDERS).map_err(se)?.iter().map_err(se)? {
+            let (k, v) = item.map_err(se)?;
+            order_provider.insert(hash_at(k.value(), 0)?, OrderRecord::decode(v.value())?.provider);
+        }
+        let mut by_provider: std::collections::BTreeMap<Address, ProviderMetrics> = std::collections::BTreeMap::new();
+        let mut batches = Vec::new();
+        for item in txn.open_table(BATCHES).map_err(se)?.iter().map_err(se)? {
+            let (k, v) = item.map_err(se)?;
+            batches.push((hash_at(k.value(), 0)?, seq_of(k.value())?, BatchRecord::decode(v.value())?));
+        }
+        for (order, seq, br) in batches {
+            let Some(&prov) = order_provider.get(&order) else { continue };
+            let m = by_provider.entry(prov).or_default();
+            m.accepted = m.accepted.saturating_add(1);
+            if br.result.is_some() {
+                m.delivered = m.delivered.saturating_add(1);
+                let evs = Self::events_w(txn, &order, seq)?;
+                if let (Some(a), Some(d)) = (
+                    evs.iter().find(|e| e.kind == EventKind::BatchAccepted),
+                    evs.iter().find(|e| e.kind == EventKind::ResultAvailable),
+                ) {
+                    m.push_latency(d.time.saturating_sub(a.time));
+                }
+            }
+            if br.receipt.is_some() {
+                m.receipted = m.receipted.saturating_add(1);
+            }
+            if br.ruling.is_some() {
+                m.disputed = m.disputed.saturating_add(1);
+            }
+        }
+        for (prov, m) in by_provider {
+            Self::put(txn, PROVIDER_METRICS, prov.0.as_bytes(), &m.encode())?;
+        }
+        Ok(())
+    }
+
+    fn metrics_w(txn: &WriteTransaction, provider: &Address) -> Result<ProviderMetrics> {
+        Ok(Self::get(txn, PROVIDER_METRICS, provider.0.as_bytes())?.map(|b| ProviderMetrics::decode(&b)).transpose()?.unwrap_or_default())
+    }
+
+    fn update_metrics_w(txn: &WriteTransaction, provider: &Address, f: impl FnOnce(&mut ProviderMetrics)) -> Result<()> {
+        let mut m = Self::metrics_w(txn, provider)?;
+        f(&mut m);
+        Self::put(txn, PROVIDER_METRICS, provider.0.as_bytes(), &m.encode())
     }
 
     fn index_order(txn: &WriteTransaction, order: &Hash48, rec: &OrderRecord) -> Result<()> {
@@ -513,6 +655,7 @@ impl Store {
             let br = BatchRecord { auth: canon, manifest: *manifest, input: input_blob, result: None, receipt: None, ruling: None, forbid_plain };
             Self::put(txn, BATCHES, &batch_key(&order, b.seq), &br.encode())?;
             Self::event_w(txn, &order, b.seq, EventKind::BatchAccepted, now, false)?;
+            Self::update_metrics_w(txn, &rec.provider, |m| m.accepted = m.accepted.saturating_add(1))?;
             Ok(b)
         })
     }
@@ -537,7 +680,14 @@ impl Store {
             if Self::get(txn, PROVIDER_TODO, &tk)?.as_deref() == Some(&seq.to_be_bytes()[..]) {
                 txn.open_table(PROVIDER_TODO).map_err(se)?.remove(tk.as_slice()).map_err(se)?;
             }
+            let accepted_at = Self::events_w(txn, order, seq)?.iter().find(|e| e.kind == EventKind::BatchAccepted).map(|e| e.time);
             Self::event_w(txn, order, seq, EventKind::ResultAvailable, now, false)?;
+            Self::update_metrics_w(txn, &rec.provider, |m| {
+                m.delivered = m.delivered.saturating_add(1);
+                if let Some(t0) = accepted_at {
+                    m.push_latency(now.saturating_sub(t0));
+                }
+            })?;
             Ok(r)
         })
     }
@@ -566,6 +716,7 @@ impl Store {
             Self::put(txn, BATCHES, &batch_key(&order, seq), &br.encode())?;
             Self::put(txn, ORDERS, order.as_bytes(), &rec.encode())?;
             Self::event_w(txn, &order, seq, EventKind::ReceiptAccepted, now, false)?;
+            Self::update_metrics_w(txn, &rec.provider, |m| m.receipted = m.receipted.saturating_add(1))?;
             Ok(r)
         })
     }
@@ -581,7 +732,11 @@ impl Store {
             }
             br.ruling = Some(canon);
             Self::put(txn, BATCHES, &batch_key(order, seq), &br.encode())?;
-            Self::event_w(txn, order, seq, EventKind::RulingAccepted, now, false)
+            Self::event_w(txn, order, seq, EventKind::RulingAccepted, now, false)?;
+            if let Some(rec) = Self::order_w(txn, order)? {
+                Self::update_metrics_w(txn, &rec.provider, |m| m.disputed = m.disputed.saturating_add(1))?;
+            }
+            Ok(())
         })
     }
 
@@ -793,6 +948,12 @@ impl Store {
             out.push(decode_event(item.map_err(se)?.1.value())?);
         }
         Ok(out)
+    }
+
+    pub fn provider_metrics(&self, provider: &Address) -> Result<ProviderMetrics> {
+        let txn = self.db.begin_read().map_err(se)?;
+        let t = txn.open_table(PROVIDER_METRICS).map_err(se)?;
+        Ok(t.get(provider.0.as_bytes().as_slice()).map_err(se)?.map(|v| ProviderMetrics::decode(v.value())).transpose()?.unwrap_or_default())
     }
 
     pub fn todo_for_provider(&self, provider: &Address) -> Result<Vec<(Hash48, u64)>> {
@@ -1176,5 +1337,43 @@ mod tests {
         assert_eq!((v1.result.unwrap().release_at, v1.receipt.as_deref(), v1.ruling), (0, Some("c"), None));
         assert_eq!(after_prefix(&[1, 0xff]), vec![2]);
         assert_eq!(seq_of(&batch_key(&Hash48::ZERO, 0x0102)).unwrap(), 0x0102);
+    }
+
+    #[test]
+    fn provider_metrics_persist_and_backfill() {
+        let t = setup();
+        let dir = TmpDir::new("metrics");
+        let o = t.e.order_id;
+        let (inp_v, res_v) = (input(), result());
+        let (inp, res) = (inp_v.as_slice(), res_v.as_slice());
+        {
+            let s = Store::open(&dir.0, gateway()).unwrap();
+            s.submit_batch(&t.e, 10, &t.batch(1, Q, Q, inp), &t.m, inp, false, 1000).unwrap();
+            s.submit_result(&o, 1, res, 10, 1004).unwrap();
+            s.submit_receipt(&t.e, &t.receipt(1, M), 1005).unwrap();
+            s.submit_batch(&t.e, 10, &t.batch(2, M + Q, Q, inp), &t.m, inp, false, 2000).unwrap();
+            s.submit_result(&o, 2, res, 10, 2010).unwrap();
+            let pm = s.provider_metrics(&t.prov).unwrap();
+            assert_eq!((pm.accepted, pm.delivered, pm.receipted, pm.disputed), (2, 2, 1, 0));
+            assert_eq!(pm.latencies, vec![4, 10]);
+            assert_eq!(pm.median_latency_secs(), Some(7));
+            assert_eq!(pm.p95_latency_secs(), Some(10));
+            assert_eq!(pm.success_rate_bps(0), Some(10_000));
+            let txn = s.db.begin_write().unwrap();
+            assert!(txn.delete_table(PROVIDER_METRICS).unwrap());
+            txn.commit().unwrap();
+        }
+        let s = Store::open(&dir.0, gateway()).unwrap();
+        let pm = s.provider_metrics(&t.prov).unwrap();
+        assert_eq!((pm.accepted, pm.delivered, pm.receipted, pm.disputed), (2, 2, 1, 0));
+        assert_eq!(pm.median_latency_secs(), Some(7));
+
+        let mut ring = ProviderMetrics::default();
+        for i in 1..=100u64 {
+            ring.push_latency(i);
+        }
+        assert_eq!(ring.latencies.len(), MAX_LATENCY_SAMPLES);
+        assert_eq!(ring.latencies[0], 37);
+        assert_eq!(ProviderMetrics::decode(&ring.encode()).unwrap(), ring);
     }
 }

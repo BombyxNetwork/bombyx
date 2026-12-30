@@ -7,7 +7,10 @@ use bombyx_wallet::Result;
 use bombyx_wallet::auth::{AuthFile, AuthRequest, sign};
 use bombyx_wallet::service::{input_commitment, result_commitment};
 
-use crate::pricing::{Meter, Pricer, ToolMeter, Usage};
+use crate::pricing::{
+    EmbeddingManifest, EmbeddingMeter, Meter, Pricer, RerankManifest, RerankMeter, ToolMeter,
+    Usage, is_embedding_manifest, is_rerank_manifest,
+};
 
 pub const PLAIN_ALLOW: &str = "allow";
 pub const PLAIN_FORBID: &str = "forbid";
@@ -50,7 +53,13 @@ pub struct Model {
 
 impl Model {
     pub fn new(manifest: Vec<u8>, tokenizer: Vec<u8>) -> Result<Self> {
-        let meter = Pricer::Chat(Box::new(Meter::new(&manifest, &tokenizer)?));
+        let meter = if is_embedding_manifest(&manifest) {
+            Pricer::Embedding(Box::new(EmbeddingMeter::new(&manifest, &tokenizer)?))
+        } else if is_rerank_manifest(&manifest) {
+            Pricer::Rerank(Box::new(RerankMeter::new(&manifest, &tokenizer)?))
+        } else {
+            Pricer::Chat(Box::new(Meter::new(&manifest, &tokenizer)?))
+        };
         Ok(Self { manifest, file: tokenizer, meter })
     }
 
@@ -62,7 +71,16 @@ impl Model {
     }
 
     pub fn tokenizer(&self) -> Option<&[u8]> {
-        matches!(self.meter, Pricer::Chat(_)).then_some(self.file.as_slice())
+        matches!(self.meter, Pricer::Chat(_) | Pricer::Embedding(_) | Pricer::Rerank(_)).then_some(self.file.as_slice())
+    }
+
+    pub fn tokenizer_sha256(&self) -> Option<&str> {
+        match &self.meter {
+            Pricer::Chat(c) => Some(c.manifest.tokenizer_sha256.as_str()),
+            Pricer::Embedding(e) => Some(e.manifest.tokenizer_sha256.as_str()),
+            Pricer::Rerank(r) => Some(r.manifest.tokenizer_sha256.as_str()),
+            Pricer::Tool(_) => None,
+        }
     }
 
     pub fn weights(&self) -> Option<&[u8]> {
@@ -141,17 +159,13 @@ impl Gateway {
 
     pub fn tokenizer_by_sha256(&self, sha256: &str) -> Option<Vec<u8>> {
         for m in &self.models {
-            if let Pricer::Chat(c) = &m.meter
-                && c.manifest.tokenizer_sha256 == sha256
-            {
+            if m.tokenizer_sha256() == Some(sha256) {
                 return Some(m.file.clone());
             }
         }
         let c = self.community.read().unwrap_or_else(|e| e.into_inner());
         for e in c.values() {
-            if let Pricer::Chat(cm) = &e.model.meter
-                && cm.manifest.tokenizer_sha256 == sha256
-            {
+            if e.model.tokenizer_sha256() == Some(sha256) {
                 return Some(e.model.file.clone());
             }
         }
@@ -165,30 +179,83 @@ impl Gateway {
         if crate::pricing::is_tool_manifest(manifest_bytes) {
             return Err("tool manifests cannot be registered by providers".into());
         }
-        let parsed = crate::pricing::Manifest::parse(manifest_bytes)?;
         let hash = bombyx_wallet::service::manifest_hash(manifest_bytes);
         if self.models.iter().any(|m| m.meter.hash() == hash) {
             return Err("manifest is already an official model on this gateway".into());
         }
-        for om in &self.models {
-            if let Pricer::Chat(c) = &om.meter
-                && c.manifest.name == parsed.name
-            {
-                let o = &c.manifest;
-                let same = o.model_weights_hash == parsed.model_weights_hash
-                    && o.tokenizer_sha256 == parsed.tokenizer_sha256
-                    && o.quantization == parsed.quantization
-                    && o.kernel_profile == parsed.kernel_profile
-                    && o.decoding == parsed.decoding
-                    && o.eval_suite_hash == parsed.eval_suite_hash;
-                if !same {
-                    return Err(format!(
-                        "official model {:?} cannot be registered with different weights, tokenizer, quantization, kernel_profile, decoding, or eval_suite_hash",
-                        parsed.name
-                    ));
+        let tok_sha = if is_embedding_manifest(manifest_bytes) {
+            let parsed = EmbeddingManifest::parse(manifest_bytes)?;
+            for om in &self.models {
+                if om.meter.name() == parsed.name {
+                    let Pricer::Embedding(e) = &om.meter else {
+                        return Err(format!("official model {:?} cannot be re-registered with a different kind", parsed.name));
+                    };
+                    let o = &e.manifest;
+                    let same = o.model_weights_hash == parsed.model_weights_hash
+                        && o.tokenizer_sha256 == parsed.tokenizer_sha256
+                        && o.quantization == parsed.quantization
+                        && o.kernel_profile == parsed.kernel_profile
+                        && o.eval_suite_hash == parsed.eval_suite_hash
+                        && o.dimensions == parsed.dimensions
+                        && o.pooling == parsed.pooling
+                        && o.normalize == parsed.normalize
+                        && o.encoding_format == parsed.encoding_format;
+                    if !same {
+                        return Err(format!(
+                            "official embedding model {:?} cannot be registered with different weights, tokenizer, quantization, kernel_profile, eval_suite_hash, or output parameters",
+                            parsed.name
+                        ));
+                    }
                 }
             }
-        }
+            parsed.tokenizer_sha256
+        } else if is_rerank_manifest(manifest_bytes) {
+            let parsed = RerankManifest::parse(manifest_bytes)?;
+            for om in &self.models {
+                if om.meter.name() == parsed.name {
+                    let Pricer::Rerank(r) = &om.meter else {
+                        return Err(format!("official model {:?} cannot be re-registered with a different kind", parsed.name));
+                    };
+                    let o = &r.manifest;
+                    let same = o.model_weights_hash == parsed.model_weights_hash
+                        && o.tokenizer_sha256 == parsed.tokenizer_sha256
+                        && o.quantization == parsed.quantization
+                        && o.kernel_profile == parsed.kernel_profile
+                        && o.eval_suite_hash == parsed.eval_suite_hash
+                        && o.scoring == parsed.scoring;
+                    if !same {
+                        return Err(format!(
+                            "official rerank model {:?} cannot be registered with different weights, tokenizer, quantization, kernel_profile, eval_suite_hash, or scoring",
+                            parsed.name
+                        ));
+                    }
+                }
+            }
+            parsed.tokenizer_sha256
+        } else {
+            let parsed = crate::pricing::Manifest::parse(manifest_bytes)?;
+            for om in &self.models {
+                if om.meter.name() == parsed.name {
+                    let Pricer::Chat(c) = &om.meter else {
+                        return Err(format!("official model {:?} cannot be re-registered with a different kind", parsed.name));
+                    };
+                    let o = &c.manifest;
+                    let same = o.model_weights_hash == parsed.model_weights_hash
+                        && o.tokenizer_sha256 == parsed.tokenizer_sha256
+                        && o.quantization == parsed.quantization
+                        && o.kernel_profile == parsed.kernel_profile
+                        && o.decoding == parsed.decoding
+                        && o.eval_suite_hash == parsed.eval_suite_hash;
+                    if !same {
+                        return Err(format!(
+                            "official model {:?} cannot be registered with different weights, tokenizer, quantization, kernel_profile, decoding, or eval_suite_hash",
+                            parsed.name
+                        ));
+                    }
+                }
+            }
+            parsed.tokenizer_sha256
+        };
         {
             let c = self.community.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = c.get(&hash) {
@@ -213,7 +280,7 @@ impl Gateway {
                 b.to_vec()
             }
             None => self
-                .tokenizer_by_sha256(&parsed.tokenizer_sha256)
+                .tokenizer_by_sha256(&tok_sha)
                 .ok_or_else(|| "tokenizer is required when tokenizer_sha256 is not already known to this gateway".to_string())?,
         };
         let model = std::sync::Arc::new(Model::new(manifest_bytes.to_vec(), tok.clone())?);

@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -10,8 +11,8 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::bridge::{Bridge, Decision, Seen};
-use crate::keys;
-use crate::store::{BatchRec, FileRec};
+use crate::keys::{self, KeyEntry};
+use crate::store::{BatchRec, FileRec, Phase};
 
 pub const MAX_UPLOAD: usize = 128 << 20;
 const WINDOW_SECS: u64 = 86_400;
@@ -26,6 +27,8 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn bad(e: String) -> Response {
     let status = if e.starts_with("no such") {
         StatusCode::NOT_FOUND
+    } else if e.starts_with("scope denied:") {
+        StatusCode::FORBIDDEN
     } else if e.starts_with("idempotency key reused") || e.starts_with("review changed") || e.starts_with("a batch is still using") {
         StatusCode::CONFLICT
     } else {
@@ -196,7 +199,7 @@ fn list(data: Vec<Value>, has_more: bool) -> Value {
     json!({ "object": "list", "first_id": id(data.first()), "last_id": id(data.last()), "has_more": has_more, "data": data })
 }
 
-async fn auth(State(b): State<Arc<Bridge>>, req: Request, next: Next) -> Response {
+async fn auth(State(b): State<Arc<Bridge>>, mut req: Request, next: Next) -> Response {
     let token = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -204,14 +207,18 @@ async fn auth(State(b): State<Arc<Bridge>>, req: Request, next: Next) -> Respons
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string);
     let dir = b.cfg.data.clone();
+    let now = bombyx_wallet::http::now();
     let allowed = match token {
-        Some(t) => tokio::task::spawn_blocking(move || keys::load(&dir).map(|ks| keys::check(&ks, &t))).await,
-        None => Ok(Ok(false)),
+        Some(t) => tokio::task::spawn_blocking(move || keys::load(&dir).map(|ks| keys::authenticate(&ks, &t, now))).await,
+        None => Ok(Ok(None)),
     };
     match allowed {
-        Ok(Ok(true)) => next.run(req).await,
+        Ok(Ok(Some(entry))) => {
+            req.extensions_mut().insert(entry);
+            next.run(req).await
+        }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        _ => error(StatusCode::UNAUTHORIZED, "missing or invalid API key (create one with `bombyx-client keys create`)"),
+        _ => error(StatusCode::UNAUTHORIZED, "missing, invalid, or expired API key (create one with `bombyx-client keys create`)"),
     }
 }
 
@@ -219,6 +226,9 @@ pub fn router(b: Arc<Bridge>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
         .route("/v1/files", post(upload).get(files))
         .route("/v1/files/{id}", get(file))
         .route("/v1/files/{id}/content", get(content))
@@ -263,7 +273,7 @@ async fn model(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResul
     let found = tokio::task::spawn_blocking({
         let b = b.clone();
         let id = id.clone();
-        move || -> bombyx_wallet::Result<Option<(Value, bool)>> {
+        move || -> bombyx_wallet::Result<Option<(Value, bool, Option<Value>)>> {
             let fresh = crate::bridge::GatewayInfo::fetch(&b.cfg.conn).unwrap_or_else(|_| b.gw.clone());
             let candidates: Vec<(bombyx_primitives::Hash48, Value)> = fresh
                 .raw["models"]
@@ -276,27 +286,45 @@ async fn model(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResul
             if candidates.is_empty() {
                 return Ok(None);
             }
-            let served = b.provider_manifests()?;
+            let pinfo = b.provider_info()?;
+            let served: Option<Vec<bombyx_primitives::Hash48>> = match &pinfo {
+                None => None,
+                Some(p) => {
+                    let mut out = Vec::new();
+                    if let Some(arr) = p["manifests"].as_array() {
+                        for x in arr {
+                            if let Some(s) = x.as_str() {
+                                out.push(bombyx_wallet::parse_hash(s)?);
+                            }
+                        }
+                    }
+                    Some(out)
+                }
+            };
             if let Some(list) = &served
                 && let Some((_, v)) = candidates.iter().find(|(h, _)| list.is_empty() || list.contains(h))
             {
-                return Ok(Some((v.clone(), true)));
+                return Ok(Some((v.clone(), true, pinfo)));
             }
             let chosen = candidates
                 .iter()
                 .find(|(_, v)| v["tier"].as_str() == Some("official"))
                 .unwrap_or(&candidates[0]);
-            Ok(Some((chosen.1.clone(), false)))
+            Ok(Some((chosen.1.clone(), false, pinfo)))
         }
     })
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
     .map_err(|e| error(StatusCode::BAD_GATEWAY, &e))?;
-    let Some((m, available)) = found else {
+    let Some((m, available, pinfo)) = found else {
         return Err(error(StatusCode::NOT_FOUND, &format!("no such model {id}")));
     };
     let mut v = model_json(&b, &m);
     v["bombyx"]["available"] = json!(available);
+    if let Some(p) = pinfo {
+        v["bombyx"]["provider_supports_forbid_plain"] = p["supports_forbid_plain"].clone();
+        v["bombyx"]["provider_metrics"] = p["metrics"].clone();
+    }
     Ok(ok(v))
 }
 
@@ -389,7 +417,7 @@ async fn quote(State(b): State<Arc<Bridge>>, body: Bytes) -> ApiResult {
     })))
 }
 
-async fn create(State(b): State<Arc<Bridge>>, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn create(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let key = match headers.get("idempotency-key") {
         Some(h) => Some(h.to_str().map_err(|_| bad("Idempotency-Key must be 1..=255 visible ASCII characters".into()))?.to_owned()),
         None => None,
@@ -398,12 +426,254 @@ async fn create(State(b): State<Arc<Bridge>>, headers: HeaderMap, body: Bytes) -
     let (id, endpoint) = (str_field(&v, "input_file_id")?, str_field(&v, "endpoint")?);
     let window = str_field(&v, "completion_window")?;
     let meta = v.get("metadata").cloned().unwrap_or(Value::Null);
-    let (rec, replayed) = blocking(&b, move |b| b.create_batch(&id, &endpoint, &window, meta, key.as_deref())).await?;
+    let (rec, replayed) = blocking(&b, move |b| b.create_batch_for_key(&id, &endpoint, &window, meta, key.as_deref(), Some(&api_key))).await?;
     let mut r = ok(batch_json(&rec));
     if replayed {
         r.headers_mut().insert("idempotent-replayed", header::HeaderValue::from_static("true"));
     }
     Ok(r)
+}
+
+fn sse_event(v: &Value) -> Bytes {
+    Bytes::from(format!("data: {v}\n\n"))
+}
+
+async fn send_sse(tx: &tokio::sync::mpsc::Sender<std::result::Result<Bytes, std::io::Error>>, b: Bytes) -> bool {
+    tx.send(Ok(b)).await.is_ok()
+}
+
+fn batch_failure_message(b: &BatchRec) -> String {
+    if let Some(e) = b.errors.first() {
+        return format!("{}: {}", e.code, e.message);
+    }
+    b.last_error.clone().unwrap_or_else(|| format!("batch ended with status {}", b.status))
+}
+
+async fn wait_sync_batch(b: Arc<Bridge>, batch_id: String, timeout_secs: u64, chat_shape: bool) -> ApiResult {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_order: Option<String> = None;
+    loop {
+        let bid = batch_id.clone();
+        let rec = blocking(&b, move |b| {
+            b.tick();
+            b.store.batch(&bid)?.ok_or_else(|| format!("no such batch {bid}"))
+        })
+        .await?;
+        if let Some(o) = rec.phase.order() {
+            last_order = Some(o.to_string());
+        }
+        match rec.status.as_str() {
+            "completed" => {
+                let hint = last_order.clone();
+                let result = blocking(&b, move |b| {
+                    if chat_shape { b.extract_chat_result(&rec, hint.as_deref()) } else { b.extract_online_result(&rec, hint.as_deref()) }
+                })
+                .await?;
+                return Ok(ok(result));
+            }
+            "failed" | "cancelled" => {
+                return Err(error(StatusCode::BAD_GATEWAY, &batch_failure_message(&rec)));
+            }
+            _ => {
+                if matches!(rec.phase, Phase::Review { .. }) && b.cfg.manual_accept {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        &format!("batch {} is awaiting manual review (`POST /v1/batches/{}/accept`)", rec.id, rec.id),
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        &format!("request timed out waiting for batch {} (phase {:?})", rec.id, rec.phase),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+    }
+}
+
+async fn embeddings(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, body: Bytes) -> ApiResult {
+    let v = body_json(&body)?;
+    let job = blocking(&b, move |b| b.prepare_embedding(&v, Some(&api_key))).await?;
+    wait_sync_batch(b, job.batch_id, job.timeout_secs, false).await
+}
+
+async fn rerank(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, body: Bytes) -> ApiResult {
+    let v = body_json(&body)?;
+    let job = blocking(&b, move |b| b.prepare_rerank(&v, Some(&api_key))).await?;
+    wait_sync_batch(b, job.batch_id, job.timeout_secs, false).await
+}
+
+async fn chat_completions(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, body: Bytes) -> ApiResult {
+    let v = body_json(&body)?;
+    let chat = blocking(&b, move |b| b.prepare_chat_completion(&v, Some(&api_key))).await?;
+    let cmpl_id = format!("chatcmpl-{}", chat.batch_id);
+
+    if !chat.stream {
+        return wait_sync_batch(b, chat.batch_id, chat.timeout_secs, true).await;
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(64);
+    let bridge = b.clone();
+    tokio::spawn(async move {
+        let role_chunk = json!({
+            "id": cmpl_id,
+            "object": "chat.completion.chunk",
+            "created": chat.created_at,
+            "model": chat.model,
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": null }],
+        });
+        if !send_sse(&tx, sse_event(&role_chunk)).await {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(chat.timeout_secs);
+        let mut next_idx = 0u64;
+        let mut streamed = String::new();
+        let mut last_order: Option<String> = None;
+        loop {
+            let bid = chat.batch_id.clone();
+            let b_tick = bridge.clone();
+            let rec = match tokio::task::spawn_blocking(move || {
+                b_tick.tick();
+                b_tick.store.batch(&bid)
+            })
+            .await
+            {
+                Ok(Ok(Some(r))) => r,
+                Ok(Ok(None)) => {
+                    let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": "batch disappeared", "type": "server_error" } }))).await;
+                    let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    return;
+                }
+                Ok(Err(e)) => {
+                    let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": e, "type": "server_error" } }))).await;
+                    let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": e.to_string(), "type": "server_error" } }))).await;
+                    let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    return;
+                }
+            };
+            if let Some(o) = rec.phase.order() {
+                last_order = Some(o.to_string());
+            }
+
+            match rec.status.as_str() {
+                "completed" => {
+                    let b_ext = bridge.clone();
+                    let hint = last_order.clone();
+                    match tokio::task::spawn_blocking(move || b_ext.extract_chat_result(&rec, hint.as_deref())).await {
+                        Ok(Ok(full)) => {
+                            let full_text = full["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                            let finish_reason = full["choices"][0]["finish_reason"].as_str().unwrap_or("stop");
+                            let suffix = full_text.strip_prefix(&streamed).unwrap_or(if streamed.is_empty() { full_text } else { "" });
+                            if !suffix.is_empty() {
+                                let c = json!({
+                                    "id": cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": chat.created_at,
+                                    "model": chat.model,
+                                    "choices": [{ "index": 0, "delta": { "content": suffix }, "finish_reason": null }],
+                                });
+                                if !send_sse(&tx, sse_event(&c)).await {
+                                    return;
+                                }
+                            }
+                            let final_chunk = json!({
+                                "id": cmpl_id,
+                                "object": "chat.completion.chunk",
+                                "created": chat.created_at,
+                                "model": chat.model,
+                                "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
+                                "usage": full["usage"],
+                                "bombyx": full["bombyx"],
+                            });
+                            let _ = send_sse(&tx, sse_event(&final_chunk)).await;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": e, "type": "server_error" } }))).await;
+                        }
+                        Err(e) => {
+                            let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": e.to_string(), "type": "server_error" } }))).await;
+                        }
+                    }
+                    let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    return;
+                }
+                "failed" | "cancelled" => {
+                    let msg = batch_failure_message(&rec);
+                    let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": msg, "type": "server_error" } }))).await;
+                    let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    return;
+                }
+                _ => {}
+            }
+
+            if matches!(rec.phase, Phase::Review { .. }) && bridge.cfg.manual_accept {
+                let msg = format!("batch {} is awaiting manual review", rec.id);
+                let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": msg, "type": "invalid_request_error" } }))).await;
+                let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                return;
+            }
+            if Instant::now() >= deadline {
+                let msg = format!("chat completion timed out waiting for batch {}", rec.id);
+                let _ = send_sse(&tx, sse_event(&json!({ "error": { "message": msg, "type": "timeout" } }))).await;
+                let _ = send_sse(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
+                return;
+            }
+
+            if let Phase::Submitted { ref order, seq, .. } = rec.phase
+                && let Ok(oid) = bombyx_wallet::parse_hash(order)
+            {
+                let b_poll = bridge.clone();
+                let wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(1000) as u64;
+                if let Ok(Ok(poll)) = tokio::task::spawn_blocking(move || b_poll.poll_stream_chunks(&oid, seq, next_idx, wait_ms)).await {
+                    if let Some(arr) = poll["chunks"].as_array() {
+                        for item in arr {
+                            if let Some(d) = item["delta"].as_str()
+                                && !d.is_empty()
+                            {
+                                streamed.push_str(d);
+                                let c = json!({
+                                    "id": cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": chat.created_at,
+                                    "model": chat.model,
+                                    "choices": [{ "index": 0, "delta": { "content": d }, "finish_reason": null }],
+                                });
+                                if !send_sse(&tx, sse_event(&c)).await {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(n) = poll["next"].as_u64() {
+                        next_idx = next_idx.max(n);
+                    }
+                    if poll["result_ready"].as_bool() == Some(true) {
+                        continue;
+                    }
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 async fn batches(State(b): State<Arc<Bridge>>, Query(q): Query<std::collections::HashMap<String, String>>) -> ApiResult {

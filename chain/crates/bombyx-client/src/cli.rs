@@ -101,12 +101,21 @@ pub struct ServeArgs {
 
 #[derive(Subcommand)]
 pub enum KeysCmd {
-    /// Create an API key (printed only once)
+    /// Create an API key (printed only once); optional scope flags create a bounded session key
     Create {
         #[arg(long)]
         data: PathBuf,
         #[arg(long)]
         label: String,
+        /// Optional lifetime in seconds (expired session keys are rejected with 401)
+        #[arg(long)]
+        expires_in: Option<u64>,
+        /// Optional cumulative spend limit in BOMX across requests made with this key
+        #[arg(long)]
+        max_spend: Option<String>,
+        /// Restrict this key to specific model names (repeatable)
+        #[arg(long = "model")]
+        models: Vec<String>,
     },
     List {
         #[arg(long)]
@@ -219,10 +228,29 @@ fn serve(a: &ServeArgs) -> Result<()> {
 
 fn keys_cmd(cmd: &KeysCmd, data: &Path) -> Result<()> {
     match cmd {
-        KeysCmd::Create { label, .. } => println!("{}", keys::create(data, label, bombyx_wallet::http::now())?),
+        KeysCmd::Create { label, expires_in, max_spend, models, .. } => {
+            let now = bombyx_wallet::http::now();
+            let scope = keys::KeyScope {
+                expires_at: expires_in.map(|s| now.saturating_add(s)),
+                max_spend: max_spend.as_deref().map(|s| parse_bomx(s).map(|a| a.atoms())).transpose()?,
+                models: models.clone(),
+            };
+            println!("{}", keys::create_scoped(data, label, now, scope)?);
+        }
         KeysCmd::List { .. } => {
             for k in keys::load(data)? {
-                println!("{} created {} sha256 {}…", k.label, k.created, &hex::encode(k.hash)[..12]);
+                let mut extras = Vec::new();
+                if let Some(exp) = k.scope.expires_at {
+                    extras.push(format!("expires={exp}"));
+                }
+                if let Some(cap) = k.scope.max_spend {
+                    extras.push(format!("max_spend_atoms={cap}"));
+                }
+                if !k.scope.models.is_empty() {
+                    extras.push(format!("models={}", k.scope.models.join(",")));
+                }
+                let suffix = if extras.is_empty() { String::new() } else { format!(" [{}]", extras.join(" ")) };
+                println!("{} created {} sha256 {}…{suffix}", k.label, k.created, &hex::encode(k.hash)[..12]);
             }
         }
         KeysCmd::Revoke { label, .. } => {

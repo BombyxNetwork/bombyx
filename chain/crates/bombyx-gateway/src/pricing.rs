@@ -412,14 +412,21 @@ fn success_content(r: &Map<String, Value>) -> std::result::Result<Option<&str>, 
 }
 
 pub mod dev;
+pub mod retrieval;
 pub mod tool;
 
+pub use retrieval::{
+    EMBEDDING_ENDPOINT, EMBEDDING_KIND, EmbeddingManifest, EmbeddingMeter, RERANK_ENDPOINT,
+    RERANK_KIND, RerankManifest, RerankMeter, is_embedding_manifest, is_rerank_manifest,
+};
 pub use tool::{ToolManifest, ToolMeter, is_tool_manifest};
 
 #[derive(Debug)]
 pub enum Pricer {
     Chat(Box<Meter>),
     Tool(Box<ToolMeter>),
+    Embedding(Box<EmbeddingMeter>),
+    Rerank(Box<RerankMeter>),
 }
 
 impl Pricer {
@@ -427,6 +434,8 @@ impl Pricer {
         match self {
             Self::Chat(m) => m.hash,
             Self::Tool(t) => t.hash,
+            Self::Embedding(e) => e.hash,
+            Self::Rerank(r) => r.hash,
         }
     }
 
@@ -434,6 +443,17 @@ impl Pricer {
         match self {
             Self::Chat(m) => &m.manifest.name,
             Self::Tool(t) => &t.manifest.name,
+            Self::Embedding(e) => &e.manifest.name,
+            Self::Rerank(r) => &r.manifest.name,
+        }
+    }
+
+    pub fn endpoint(&self) -> String {
+        match self {
+            Self::Chat(_) => "/v1/chat/completions".into(),
+            Self::Tool(t) => t.manifest.url(),
+            Self::Embedding(_) => EMBEDDING_ENDPOINT.into(),
+            Self::Rerank(_) => RERANK_ENDPOINT.into(),
         }
     }
 
@@ -441,6 +461,8 @@ impl Pricer {
         match self {
             Self::Chat(m) => m.manifest.max_lines,
             Self::Tool(t) => t.manifest.max_lines,
+            Self::Embedding(e) => e.manifest.max_lines,
+            Self::Rerank(r) => r.manifest.max_lines,
         }
     }
 
@@ -448,6 +470,8 @@ impl Pricer {
         match self {
             Self::Chat(m) => m.quote(input),
             Self::Tool(t) => t.quote(input),
+            Self::Embedding(e) => e.quote(input),
+            Self::Rerank(r) => r.quote(input),
         }
     }
 
@@ -455,6 +479,8 @@ impl Pricer {
         match self {
             Self::Chat(m) => m.metered(input, result),
             Self::Tool(t) => t.metered(input, result),
+            Self::Embedding(e) => e.metered(input, result),
+            Self::Rerank(r) => r.metered(input, result),
         }
     }
 }

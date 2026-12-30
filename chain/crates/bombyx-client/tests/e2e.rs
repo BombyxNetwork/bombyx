@@ -119,7 +119,7 @@ impl World {
     fn provider_work(&self, cmd: String) {
         let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
         let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
-        let opts = move || WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: Some((rpc.clone(), policy.clone())), watch: Some((rpc.clone(), dev_fund)) };
+        let opts = move || WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, supports_forbid_plain: true, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: Some((rpc.clone(), policy.clone())), watch: Some((rpc.clone(), dev_fund)) };
         std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -935,4 +935,219 @@ fn tool_batch_through_the_bridge_settles_on_chain() {
     let c0 = coins(&w, cust);
     wait_until("finalized", 120, || state(&w.rpc, &oid).unwrap().escrow.is_none());
     wait_until("refund spendable", 30, || coins(&w, cust) == c0 + budget - metered);
+}
+
+#[test]
+fn chat_completions_json_sse_streaming_and_scoped_session_keys() {
+    let mut w = world("chat-stream");
+    let answer = w.dir.join("chat-answer.jsonl");
+    std::fs::write(&answer, format!("{}\n", dev::ok_line("chat-1", "a b c"))).unwrap();
+    // Provider command emits two live incremental chunks to BOMBYX_STREAM_FILE before producing canonical stdout.
+    let cmd = format!(
+        r#"cat >/dev/null; if [ -n "${{BOMBYX_STREAM_FILE:-}}" ]; then printf '{{"custom_id":"chat-1","delta":"a "}}\n' >> "$BOMBYX_STREAM_FILE"; sleep 0.1; printf '{{"custom_id":"chat-1","delta":"b c"}}\n' >> "$BOMBYX_STREAM_FILE"; sleep 0.1; fi; cat '{}'"#,
+        answer.display()
+    );
+    w.provider_work(cmd);
+    let (b, addr, key) = w.bridge_with(false, 120, 20);
+    let api = Api { addr, key };
+
+    // 1. Non-streaming OpenAI chat completion (opens initial order).
+    let (code, v) = api.json(
+        "POST",
+        "/v1/chat/completions",
+        json!({
+            "model": "toy-1",
+            "messages": [{ "role": "user", "content": "a b" }],
+            "max_tokens": 4,
+            "stream": false
+        }),
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "a b c");
+    assert_eq!(v["bombyx"]["seq"], 1);
+    let first_order = v["bombyx"]["order"].as_str().unwrap().to_string();
+
+    // 2. Streaming OpenAI chat completion (reuses open order, receives live SSE chunks).
+    let req_body = serde_json::to_vec(&json!({
+        "model": "toy-1",
+        "messages": [{ "role": "user", "content": "a b" }],
+        "max_tokens": 4,
+        "stream": true
+    }))
+    .unwrap();
+    let (code, sse_bytes) = api.raw("POST", "/v1/chat/completions", "application/json", &req_body);
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&sse_bytes));
+    let sse_text = String::from_utf8(sse_bytes).unwrap();
+    let mut events = Vec::new();
+    let mut saw_done = false;
+    for line in sse_text.lines() {
+        if let Some(payload) = line.strip_prefix("data: ") {
+            if payload == "[DONE]" {
+                saw_done = true;
+            } else {
+                events.push(serde_json::from_str::<Value>(payload).unwrap());
+            }
+        }
+    }
+    assert!(saw_done, "missing [DONE] in SSE: {sse_text}");
+    let combined: String = events
+        .iter()
+        .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(combined, "a b c", "events: {events:?}");
+    let last = events.last().unwrap();
+    assert_eq!(last["choices"][0]["finish_reason"], "stop");
+    assert_eq!(last["bombyx"]["order"], first_order, "should reuse open order");
+    assert_eq!(last["bombyx"]["seq"], 2);
+
+    // 3. Scoped session keys: wrong model -> 403, spend cap -> 403, expired -> 401.
+    let now = bombyx_wallet::http::now();
+    let wrong_model_key = bombyx_client::keys::create_scoped(
+        &b.cfg.data,
+        "sess-model",
+        now,
+        bombyx_client::keys::KeyScope { expires_at: Some(now + 300), max_spend: None, models: vec!["other-model".into()] },
+    )
+    .unwrap();
+    let (c1, v1) = Api { addr, key: wrong_model_key }.json(
+        "POST",
+        "/v1/chat/completions",
+        json!({ "model": "toy-1", "messages": [{ "role": "user", "content": "a" }], "max_tokens": 4 }),
+    );
+    assert_eq!(c1, 403, "{v1}");
+
+    let low_spend_key = bombyx_client::keys::create_scoped(
+        &b.cfg.data,
+        "sess-cap",
+        now,
+        bombyx_client::keys::KeyScope { expires_at: Some(now + 300), max_spend: Some(1), models: vec!["toy-1".into()] },
+    )
+    .unwrap();
+    let (c2, v2) = Api { addr, key: low_spend_key }.json(
+        "POST",
+        "/v1/chat/completions",
+        json!({ "model": "toy-1", "messages": [{ "role": "user", "content": "a" }], "max_tokens": 4 }),
+    );
+    assert_eq!(c2, 403, "{v2}");
+
+    let expired_key = bombyx_client::keys::create_scoped(
+        &b.cfg.data,
+        "sess-exp",
+        now - 10,
+        bombyx_client::keys::KeyScope { expires_at: Some(now - 1), max_spend: None, models: Vec::new() },
+    )
+    .unwrap();
+    let (c3, v3) = Api { addr, key: expired_key }.json("GET", "/v1/models", Value::Null);
+    assert_eq!(c3, 401, "{v3}");
+}
+
+#[test]
+fn embeddings_and_rerank_batch_and_online_settle_on_chain() {
+    use sha2::{Digest, Sha256};
+    let tok_sha = hex::encode(Sha256::digest(dev::TOY_TOKENIZER.as_bytes()));
+    let em = bombyx_gateway::pricing::EmbeddingManifest {
+        dimensions: 2,
+        encoding_format: "float".into(),
+        eval_suite_hash: format!("sha256:{}", "11".repeat(32)),
+        kernel_profile: "pouw-int7-v1".into(),
+        max_input_tokens: 512,
+        max_lines: 16,
+        model_weights_hash: format!("sha256:{}", "22".repeat(32)),
+        name: "bmx-embed-1".into(),
+        normalize: true,
+        pooling: "mean".into(),
+        price_in_per_1k: 5_000,
+        quantization: "int7-per-row".into(),
+        runtime: "bombyx-worker-1".into(),
+        tokenizer_sha256: tok_sha.clone(),
+    };
+    let rm = bombyx_gateway::pricing::RerankManifest {
+        eval_suite_hash: format!("sha256:{}", "33".repeat(32)),
+        kernel_profile: "pouw-int7-v1".into(),
+        max_documents: 16,
+        max_input_tokens: 512,
+        max_lines: 16,
+        model_weights_hash: format!("sha256:{}", "44".repeat(32)),
+        name: "bmx-rerank-1".into(),
+        price_in_per_1k: 2_000,
+        quantization: "int7-per-row".into(),
+        runtime: "bombyx-worker-1".into(),
+        scoring: "sigmoid".into(),
+        tokenizer_sha256: tok_sha,
+    };
+    let m_embed = rules::Model::new(em.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    let m_rerank = rules::Model::new(rm.encode().into_bytes(), dev::TOY_TOKENIZER.as_bytes().to_vec()).unwrap();
+    let mut w = world_with("retrieval", vec![m_embed, m_rerank]);
+
+    let py_script = w.dir.join("retrieval-provider.py");
+    std::fs::write(
+        &py_script,
+        r#"import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    row = json.loads(raw)
+    cid = row["custom_id"]
+    url = row["url"]
+    body = row["body"]
+    if url == "/v1/embeddings":
+        inp = body["input"]
+        texts = [inp] if isinstance(inp, str) else inp
+        data = [{"object": "embedding", "index": i, "embedding": [0.6, 0.8]} for i in range(len(texts))]
+        out = {"object": "list", "model": body["model"], "data": data, "usage": {"prompt_tokens": len(texts), "total_tokens": len(texts)}}
+    else:
+        docs = body["documents"]
+        top_n = body.get("top_n", len(docs))
+        ranked = sorted([(1.0 / (i + 1.5), i) for i in range(len(docs))], key=lambda x: (-x[0], x[1]))[:top_n]
+        out = {"object": "list", "model": body["model"], "results": [{"index": i, "relevance_score": round(s, 6)} for s, i in ranked], "usage": {"total_tokens": len(docs) * 5}}
+    print(json.dumps({"id": f"batch_req_{cid}", "custom_id": cid, "response": {"status_code": 200, "body": out}, "error": None}))
+"#,
+    )
+    .unwrap();
+    w.provider_work(format!("python3 '{}'", py_script.display()));
+    let (_b, addr, key) = w.bridge_with(false, 120, 20);
+    let api = Api { addr, key };
+
+    let models = api.ok("GET", "/v1/models", Value::Null);
+    let ids: Vec<&str> = models["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(ids.contains(&"bmx-embed-1") && ids.contains(&"bmx-rerank-1"), "{models}");
+
+    let (code, emb) = api.json("POST", "/v1/embeddings", json!({ "model": "bmx-embed-1", "input": ["a b", "a"] }));
+    assert_eq!(code, 200, "{emb}");
+    assert_eq!(emb["data"].as_array().unwrap().len(), 2);
+    assert_eq!(emb["bombyx"]["metered_atoms"], "15");
+    let order = emb["bombyx"]["order"].as_str().unwrap().to_string();
+
+    let (code, rr) = api.json(
+        "POST",
+        "/v1/rerank",
+        json!({ "model": "bmx-rerank-1", "query": "a", "documents": ["b", "a b", "a"], "top_n": 2 }),
+    );
+    assert_eq!(code, 200, "{rr}");
+    assert_eq!(rr["results"].as_array().unwrap().len(), 2);
+    assert_eq!(rr["bombyx"]["order"], order);
+    assert_eq!(rr["bombyx"]["metered_atoms"], "44");
+
+    let batch_jsonl = format!(
+        "{}\n{}\n",
+        json!({"custom_id":"b1","method":"POST","url":"/v1/embeddings","body":{"model":"bmx-embed-1","input":"a b"}}),
+        json!({"custom_id":"b2","method":"POST","url":"/v1/embeddings","body":{"model":"bmx-embed-1","input":"a"}}),
+    );
+    let fid = api.upload(&batch_jsonl);
+    let (code, bad) = api.json("POST", "/v1/batches", json!({ "input_file_id": fid, "endpoint": "/v1/chat/completions", "completion_window": "24h" }));
+    assert_eq!(code, 400, "{bad}");
+    let (code, br) = api.json("POST", "/v1/batches", json!({ "input_file_id": fid, "endpoint": "/v1/embeddings", "completion_window": "24h" }));
+    assert_eq!(code, 200, "{br}");
+    let done = api.wait(br["id"].as_str().unwrap(), "completed", |v| v["status"] == "completed");
+    assert_eq!(done["request_counts"], json!({ "total": 2, "completed": 2, "failed": 0 }));
+    assert_eq!(done["bombyx"]["metered"], "15");
+
+    let mdetail = api.ok("GET", "/v1/models/bmx-embed-1", Value::Null);
+    assert_eq!(mdetail["bombyx"]["available"], true);
+    assert_eq!(mdetail["bombyx"]["provider_supports_forbid_plain"], true);
+    assert_eq!(mdetail["bombyx"]["provider_metrics"]["batches_delivered"], 3);
+    assert_eq!(mdetail["bombyx"]["provider_metrics"]["success_rate_bps"], 10_000);
+    assert!(mdetail["bombyx"]["provider_metrics"]["median_latency_secs"].as_u64().is_some());
 }

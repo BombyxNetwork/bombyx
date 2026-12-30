@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::Address;
@@ -18,6 +19,7 @@ use bombyx_wallet::{Result, parse_address_hex, parse_bomx, parse_hash};
 use serde_json::{Value, json};
 
 use crate::input::{self, check_upload};
+use crate::keys::{self, KeyEntry};
 use crate::store::{BatchError, BatchRec, Chunk, DisputeWatch, FileRec, OrderRec, Phase, Store};
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,8 @@ pub struct Config {
 
 pub const CHAT_ENDPOINT: &str = "/v1/chat/completions";
 pub const TOOL_ENDPOINT: &str = "/v1/bombyx/tools/";
+pub const EMBEDDING_ENDPOINT: &str = bombyx_gateway::pricing::EMBEDDING_ENDPOINT;
+pub const RERANK_ENDPOINT: &str = bombyx_gateway::pricing::RERANK_ENDPOINT;
 
 #[derive(Clone, Debug)]
 pub struct GatewayInfo {
@@ -88,6 +92,7 @@ pub struct Bridge {
     pub cfg: Config,
     pub store: Store,
     pub gw: GatewayInfo,
+    tick_lock: Mutex<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,7 +156,7 @@ impl Bridge {
     pub fn new(cfg: Config) -> Result<Self> {
         let store = Store::open(&cfg.data)?;
         let gw = GatewayInfo::fetch(&cfg.conn)?;
-        Ok(Self { cfg, store, gw })
+        Ok(Self { cfg, store, gw, tick_lock: Mutex::new(()) })
     }
 
     fn me(&self) -> Result<Address> {
@@ -203,10 +208,14 @@ impl Bridge {
         cli::meter(&self.cfg.conn, manifest)
     }
 
-    pub fn provider_manifests(&self) -> Result<Option<Vec<Hash48>>> {
+    pub fn provider_info(&self) -> Result<Option<Value>> {
         let v = http(self.cfg.conn.gateway, "GET", "/v1/providers", &[], b"")?.json()?;
         let me = self.cfg.policy.provider.0.to_string();
-        let Some(p) = v.as_array().and_then(|a| a.iter().find(|p| p["provider"].as_str() == Some(me.as_str()))) else {
+        Ok(v.as_array().and_then(|a| a.iter().find(|p| p["provider"].as_str() == Some(me.as_str()))).cloned())
+    }
+
+    pub fn provider_manifests(&self) -> Result<Option<Vec<Hash48>>> {
+        let Some(p) = self.provider_info()? else {
             return Ok(None);
         };
         let Some(arr) = p["manifests"].as_array() else {
@@ -275,6 +284,18 @@ impl Bridge {
     }
 
     pub fn create_batch(&self, input_file_id: &str, endpoint: &str, window: &str, metadata: Value, key: Option<&str>) -> Result<(BatchRec, bool)> {
+        self.create_batch_for_key(input_file_id, endpoint, window, metadata, key, None)
+    }
+
+    pub fn create_batch_for_key(
+        &self,
+        input_file_id: &str,
+        endpoint: &str,
+        window: &str,
+        metadata: Value,
+        key: Option<&str>,
+        api_key: Option<&KeyEntry>,
+    ) -> Result<(BatchRec, bool)> {
         let metadata = if metadata.is_null() { json!({}) } else { metadata };
         if let Some(k) = key {
             if k.is_empty() || k.len() > 255 || !k.bytes().all(|c| c.is_ascii_graphic()) {
@@ -284,8 +305,8 @@ impl Bridge {
                 return replay(prior, input_file_id, endpoint, window, &metadata);
             }
         }
-        if endpoint != CHAT_ENDPOINT && !endpoint.starts_with(TOOL_ENDPOINT) {
-            return Err(format!("endpoint must be {CHAT_ENDPOINT} or {TOOL_ENDPOINT}<tool>"));
+        if endpoint != CHAT_ENDPOINT && endpoint != EMBEDDING_ENDPOINT && endpoint != RERANK_ENDPOINT && !endpoint.starts_with(TOOL_ENDPOINT) {
+            return Err(format!("endpoint must be {CHAT_ENDPOINT}, {EMBEDDING_ENDPOINT}, {RERANK_ENDPOINT} or {TOOL_ENDPOINT}<tool>"));
         }
         if window != "24h" {
             return Err("completion_window must be 24h".into());
@@ -301,17 +322,28 @@ impl Bridge {
             }
             cap = want;
         }
-        rules::parse_plain_shares(metadata.get("plain_shares")).map_err(|e| format!("metadata.{e}"))?;
+        let forbid_plain = rules::parse_plain_shares(metadata.get("plain_shares")).map_err(|e| format!("metadata.{e}"))?;
+        if forbid_plain && self.provider_info()?.and_then(|p| p["supports_forbid_plain"].as_bool()) == Some(false) {
+            return Err("the provider does not support plain_shares=forbid".into());
+        }
         let p = self.plan(input_file_id)?;
-        let want = match bombyx_gateway::pricing::is_tool_manifest(&p.manifest_bytes) {
-            true => bombyx_gateway::pricing::ToolManifest::parse(&p.manifest_bytes)?.url(),
-            false => CHAT_ENDPOINT.to_string(),
+        let want = if bombyx_gateway::pricing::is_tool_manifest(&p.manifest_bytes) {
+            bombyx_gateway::pricing::ToolManifest::parse(&p.manifest_bytes)?.url()
+        } else if bombyx_gateway::pricing::is_embedding_manifest(&p.manifest_bytes) {
+            EMBEDDING_ENDPOINT.to_string()
+        } else if bombyx_gateway::pricing::is_rerank_manifest(&p.manifest_bytes) {
+            RERANK_ENDPOINT.to_string()
+        } else {
+            CHAT_ENDPOINT.to_string()
         };
         if endpoint != want {
             return Err(format!("model {} takes endpoint {want}", p.model));
         }
         if p.total > cap {
             return Err(format!("quote {} exceeds the price limit {cap}", p.total));
+        }
+        if let Some(ak) = api_key {
+            keys::reserve_spend(&self.cfg.data, ak, &p.model, p.total.atoms())?;
         }
         let b = BatchRec {
             id: new_id("batch_")?,
@@ -402,6 +434,7 @@ impl Bridge {
     }
 
     pub fn tick(&self) {
+        let _guard = self.tick_lock.lock().unwrap_or_else(|e| e.into_inner());
         let batches = match self.store.batches() {
             Ok(b) => b,
             Err(e) => return eprintln!("[client] {e}"),
@@ -949,6 +982,227 @@ impl Bridge {
         }
         Ok(best)
     }
+
+    pub fn prepare_chat_completion(&self, req: &Value, api_key: Option<&KeyEntry>) -> Result<ChatBatch> {
+        let obj = req.as_object().ok_or("request body must be a JSON object")?;
+        let model = obj.get("model").and_then(Value::as_str).ok_or("model must be a string")?.to_string();
+        let messages = obj.get("messages").and_then(Value::as_array).ok_or("messages must be a non-empty array")?;
+        if messages.is_empty() {
+            return Err("messages must be a non-empty array".into());
+        }
+        let stream = match obj.get("stream") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or("stream must be a boolean")?,
+        };
+        let mut body = serde_json::Map::new();
+        for key in ["model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "stop", "response_format"] {
+            if let Some(v) = obj.get(key)
+                && !v.is_null()
+            {
+                body.insert(key.to_string(), v.clone());
+            }
+        }
+        let mut meta = serde_json::Map::new();
+        let mut timeout_secs = 180u64;
+        if let Some(bx) = obj.get("bombyx")
+            && !bx.is_null()
+        {
+            let bx_obj = bx.as_object().ok_or("bombyx must be an object")?;
+            if let Some(ps) = bx_obj.get("plain_shares") {
+                meta.insert("plain_shares".into(), ps.clone());
+            }
+            if let Some(mp) = bx_obj.get("max_price") {
+                meta.insert("max_price".into(), mp.clone());
+            }
+            if let Some(ts) = bx_obj.get("timeout_secs") {
+                timeout_secs = ts.as_u64().ok_or("bombyx.timeout_secs must be an integer")?.clamp(5, 600);
+            }
+        }
+        let line = json!({
+            "custom_id": "chat-1",
+            "method": "POST",
+            "url": CHAT_ENDPOINT,
+            "body": Value::Object(body),
+        });
+        let raw = format!("{line}\n");
+        let file = self.upload("chat.jsonl", "batch", raw.as_bytes())?;
+        let (batch, _) = self.create_batch_for_key(&file.id, CHAT_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;
+        Ok(ChatBatch { batch_id: batch.id, model, created_at: batch.created_at, timeout_secs, stream })
+    }
+
+    pub fn prepare_embedding(&self, req: &Value, api_key: Option<&KeyEntry>) -> Result<ChatBatch> {
+        let obj = req.as_object().ok_or("request body must be a JSON object")?;
+        let model = obj.get("model").and_then(Value::as_str).ok_or("model must be a string")?.to_string();
+        if obj.get("input").is_none() {
+            return Err("input is required".into());
+        }
+        let mut body = serde_json::Map::new();
+        for key in ["model", "input", "encoding_format"] {
+            if let Some(v) = obj.get(key)
+                && !v.is_null()
+            {
+                body.insert(key.to_string(), v.clone());
+            }
+        }
+        let (meta, timeout_secs) = parse_bombyx_meta(obj.get("bombyx"))?;
+        let line = json!({
+            "custom_id": "embed-1",
+            "method": "POST",
+            "url": EMBEDDING_ENDPOINT,
+            "body": Value::Object(body),
+        });
+        let raw = format!("{line}\n");
+        let file = self.upload("embeddings.jsonl", "batch", raw.as_bytes())?;
+        let (batch, _) = self.create_batch_for_key(&file.id, EMBEDDING_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;
+        Ok(ChatBatch { batch_id: batch.id, model, created_at: batch.created_at, timeout_secs, stream: false })
+    }
+
+    pub fn prepare_rerank(&self, req: &Value, api_key: Option<&KeyEntry>) -> Result<ChatBatch> {
+        let obj = req.as_object().ok_or("request body must be a JSON object")?;
+        let model = obj.get("model").and_then(Value::as_str).ok_or("model must be a string")?.to_string();
+        if !obj.get("query").is_some_and(Value::is_string) {
+            return Err("query must be a string".into());
+        }
+        if !obj.get("documents").is_some_and(Value::is_array) {
+            return Err("documents must be an array".into());
+        }
+        let mut body = serde_json::Map::new();
+        for key in ["model", "query", "documents", "top_n"] {
+            if let Some(v) = obj.get(key)
+                && !v.is_null()
+            {
+                body.insert(key.to_string(), v.clone());
+            }
+        }
+        let (meta, timeout_secs) = parse_bombyx_meta(obj.get("bombyx"))?;
+        let line = json!({
+            "custom_id": "rerank-1",
+            "method": "POST",
+            "url": RERANK_ENDPOINT,
+            "body": Value::Object(body),
+        });
+        let raw = format!("{line}\n");
+        let file = self.upload("rerank.jsonl", "batch", raw.as_bytes())?;
+        let (batch, _) = self.create_batch_for_key(&file.id, RERANK_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;
+        Ok(ChatBatch { batch_id: batch.id, model, created_at: batch.created_at, timeout_secs, stream: false })
+    }
+
+    pub fn extract_online_result(&self, b: &BatchRec, order_hint: Option<&str>) -> Result<Value> {
+        if let Some(err_id) = &b.error_file_id
+            && let Some(raw) = self.store.blob(err_id)?
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Some(first) = text.lines().find(|l| !l.trim().is_empty())
+            && let Ok(row) = serde_json::from_str::<Value>(first)
+            && let Some(msg) = row["error"]["message"].as_str()
+        {
+            return Err(format!("provider error: {msg}"));
+        }
+        let out_id = b.output_file_id.as_deref().ok_or("batch completed without output file")?;
+        let raw = self.store.blob(out_id)?.ok_or("output file content missing")?;
+        let text = std::str::from_utf8(&raw).map_err(|_| "output file is not UTF-8")?;
+        let first = text.lines().find(|l| !l.trim().is_empty()).ok_or("output file is empty")?;
+        let row: Value = serde_json::from_str(first).map_err(|e| format!("bad output json: {e}"))?;
+        if let Some(err) = row.get("error").filter(|e| !e.is_null()) {
+            let msg = err.get("message").and_then(Value::as_str).unwrap_or("provider returned an error");
+            return Err(format!("provider error: {msg}"));
+        }
+        let mut resp_body = row["response"]["body"].clone();
+        let obj = resp_body.as_object_mut().ok_or("bad output response.body")?;
+        if !obj.contains_key("model") {
+            obj.insert("model".into(), json!(b.model));
+        }
+        let seq = b.chunks.first().and_then(|c| c.seq);
+        let metered: u64 = b.chunks.iter().filter_map(|c| c.metered).sum();
+        let order = b.phase.order().or(order_hint).map(str::to_string);
+        obj.insert(
+            "bombyx".into(),
+            json!({
+                "batch_id": b.id,
+                "order": order,
+                "seq": seq,
+                "metered_atoms": metered.to_string(),
+            }),
+        );
+        Ok(resp_body)
+    }
+
+    pub fn poll_stream_chunks(&self, order: &Hash48, seq: u64, after: u64, wait_ms: u64) -> Result<Value> {
+        let c = cli::connect(&self.cfg.conn)?;
+        c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/chunks?after={after}&wait_ms={wait_ms}"), b"")?.json()
+    }
+
+    pub fn extract_chat_result(&self, b: &BatchRec, order_hint: Option<&str>) -> Result<Value> {
+        if let Some(err_id) = &b.error_file_id
+            && let Some(raw) = self.store.blob(err_id)?
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Some(first) = text.lines().find(|l| !l.trim().is_empty())
+            && let Ok(row) = serde_json::from_str::<Value>(first)
+            && let Some(msg) = row["error"]["message"].as_str()
+        {
+            return Err(format!("provider error: {msg}"));
+        }
+        let out_id = b.output_file_id.as_deref().ok_or("batch completed without output file")?;
+        let raw = self.store.blob(out_id)?.ok_or("output file content missing")?;
+        let text = std::str::from_utf8(&raw).map_err(|_| "output file is not UTF-8")?;
+        let first = text.lines().find(|l| !l.trim().is_empty()).ok_or("output file is empty")?;
+        let row: Value = serde_json::from_str(first).map_err(|e| format!("bad output json: {e}"))?;
+        if let Some(err) = row.get("error").filter(|e| !e.is_null()) {
+            let msg = err.get("message").and_then(Value::as_str).unwrap_or("provider returned an error");
+            return Err(format!("provider error: {msg}"));
+        }
+        let mut resp_body = row["response"]["body"].clone();
+        let obj = resp_body.as_object_mut().ok_or("bad output response.body")?;
+        obj.insert("id".into(), json!(format!("chatcmpl-{}", b.id)));
+        obj.insert("object".into(), json!("chat.completion"));
+        if !obj.contains_key("created") {
+            obj.insert("created".into(), json!(b.created_at));
+        }
+        if !obj.contains_key("model") {
+            obj.insert("model".into(), json!(b.model));
+        }
+        let seq = b.chunks.first().and_then(|c| c.seq);
+        let metered: u64 = b.chunks.iter().filter_map(|c| c.metered).sum();
+        let order = b.phase.order().or(order_hint).map(str::to_string);
+        obj.insert(
+            "bombyx".into(),
+            json!({
+                "batch_id": b.id,
+                "order": order,
+                "seq": seq,
+                "metered_atoms": metered.to_string(),
+            }),
+        );
+        Ok(resp_body)
+    }
+}
+
+fn parse_bombyx_meta(bx: Option<&Value>) -> Result<(serde_json::Map<String, Value>, u64)> {
+    let mut meta = serde_json::Map::new();
+    let mut timeout_secs = 180u64;
+    if let Some(v) = bx
+        && !v.is_null()
+    {
+        let bx_obj = v.as_object().ok_or("bombyx must be an object")?;
+        if let Some(ps) = bx_obj.get("plain_shares") {
+            meta.insert("plain_shares".into(), ps.clone());
+        }
+        if let Some(mp) = bx_obj.get("max_price") {
+            meta.insert("max_price".into(), mp.clone());
+        }
+        if let Some(ts) = bx_obj.get("timeout_secs") {
+            timeout_secs = ts.as_u64().ok_or("bombyx.timeout_secs must be an integer")?.clamp(5, 600);
+        }
+    }
+    Ok((meta, timeout_secs))
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatBatch {
+    pub batch_id: String,
+    pub model: String,
+    pub created_at: u64,
+    pub timeout_secs: u64,
+    pub stream: bool,
 }
 
 pub fn closed_history(v: &Value, order: &str, me: &Address, network: &str) -> Result<serde_json::Map<String, Value>> {

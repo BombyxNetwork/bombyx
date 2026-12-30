@@ -16,7 +16,7 @@ use bombyx_wallet::{Result, parse_hash};
 use serde_json::json;
 
 use crate::client::Client;
-use crate::cli::{Conn, Task, connect, fetch_task, file, latest_receipt, meter, model_manifest, order_view, poll, run_model, submit_result};
+use crate::cli::{Conn, Task, connect, fetch_task, file, latest_receipt, meter, model_manifest, order_view, poll, run_model_streaming, submit_result};
 use crate::pricing::Pricer;
 
 #[derive(Clone, Debug)]
@@ -144,6 +144,10 @@ impl Served {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let name = if crate::pricing::is_tool_manifest(&bytes) {
             crate::pricing::ToolManifest::parse(&bytes).map(|m| m.name)
+        } else if crate::pricing::is_embedding_manifest(&bytes) {
+            crate::pricing::EmbeddingManifest::parse(&bytes).map(|m| m.name)
+        } else if crate::pricing::is_rerank_manifest(&bytes) {
+            crate::pricing::RerankManifest::parse(&bytes).map(|m| m.name)
         } else {
             crate::pricing::Manifest::parse(&bytes).map(|m| m.name)
         }
@@ -158,6 +162,7 @@ pub struct WorkOpts {
     pub cmd: String,
     pub models: Vec<Served>,
     pub register_manifests: bool,
+    pub supports_forbid_plain: bool,
     pub workers: u32,
     pub once: bool,
     pub interval_ms: u64,
@@ -260,8 +265,8 @@ pub fn watch(conn: &Conn, rpc: &Rpc, dev_fund: Address) -> Result<Vec<Hash48>> {
     Ok(sent)
 }
 
-fn heartbeat(conn: &Conn, workers: u32, idle: u32, models: &[Served]) -> Result<()> {
-    let mut body = json!({ "workers": workers, "idle": idle });
+fn heartbeat(conn: &Conn, workers: u32, idle: u32, models: &[Served], supports_forbid_plain: bool) -> Result<()> {
+    let mut body = json!({ "workers": workers, "idle": idle, "supports_forbid_plain": supports_forbid_plain });
     if !models.is_empty() {
         body["manifests"] = json!(models.iter().map(|m| m.manifest.to_string()).collect::<Vec<_>>());
     }
@@ -330,10 +335,10 @@ fn serve_task(conn: &Conn, cmd: &str, models: &[Served], o: &Hash48, s: u64, i: 
             return Err(format!("tool {} needs fallback model {fh}, which this provider does not serve", tm.manifest.name));
         }
         crate::toolexec::run_tool(&tm, &t.input, &mut |sub| {
-            run_model(cmd, o, s, i, &Task { manifest: fh, input: sub.to_vec(), forbid_plain: t.forbid_plain }, fs)
+            run_model_streaming(Some(conn), cmd, o, s, i, &Task { manifest: fh, input: sub.to_vec(), forbid_plain: t.forbid_plain }, fs)
         })?
     } else {
-        run_model(cmd, o, s, i, &t, served)?
+        run_model_streaming(Some(conn), cmd, o, s, i, &t, served)?
     };
     upload(conn, o, s, &r)
 }
@@ -415,7 +420,7 @@ pub fn work(conn: &Conn, o: WorkOpts) -> Result<()> {
             next_watch = Instant::now() + WATCH_EVERY;
         }
         if Instant::now() >= next_beat {
-            if let Err(e) = heartbeat(&conn, o.workers, sh.idle.load(Ordering::SeqCst), &models) {
+            if let Err(e) = heartbeat(&conn, o.workers, sh.idle.load(Ordering::SeqCst), &models, o.supports_forbid_plain) {
                 eprintln!("[provider] heartbeat: {e}");
             }
             next_beat = Instant::now() + Duration::from_secs(o.heartbeat_secs.max(1));
@@ -461,7 +466,7 @@ mod tests {
         let cmd = r#"printf '%s %s %s ' "$BOMBYX_PLAIN_SHARES" "$BOMBYX_SEQ" "$BOMBYX_WORKER"; cat"#;
         for (forbid, want) in [(false, "allow 3 1 in"), (true, "forbid 3 1 in")] {
             let t = crate::cli::Task { manifest: Hash48([9; 48]), input: b"in".to_vec(), forbid_plain: forbid };
-            assert_eq!(run_model(cmd, &o, 3, 1, &t, None).unwrap(), want.as_bytes());
+            assert_eq!(crate::cli::run_model(cmd, &o, 3, 1, &t, None).unwrap(), want.as_bytes());
         }
     }
 
@@ -470,9 +475,9 @@ mod tests {
         let (o, m) = (Hash48([7; 48]), Hash48([9; 48]));
         let cmd = r#"printf '%s|%s|%s' "$BOMBYX_MANIFEST" "${BOMBYX_MODEL-unset}" "${BOMBYX_MODEL_DIR-unset}""#;
         let t = crate::cli::Task { manifest: m, input: Vec::new(), forbid_plain: false };
-        assert_eq!(run_model(cmd, &o, 1, 0, &t, None).unwrap(), format!("{m}|unset|unset").as_bytes());
+        assert_eq!(crate::cli::run_model(cmd, &o, 1, 0, &t, None).unwrap(), format!("{m}|unset|unset").as_bytes());
         let s = Served { manifest: m, name: "qwen3.5-4b".into(), dir: PathBuf::from("/models/qwen3.5-4b"), path: PathBuf::from("/models/qwen3.5-4b/manifest.json") };
-        assert_eq!(run_model(cmd, &o, 1, 0, &t, Some(&s)).unwrap(), format!("{m}|qwen3.5-4b|/models/qwen3.5-4b").as_bytes());
+        assert_eq!(crate::cli::run_model(cmd, &o, 1, 0, &t, Some(&s)).unwrap(), format!("{m}|qwen3.5-4b|/models/qwen3.5-4b").as_bytes());
     }
     use bombyx_crypto::Keypair;
     use bombyx_wallet::address_of;

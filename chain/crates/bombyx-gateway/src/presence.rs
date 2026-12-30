@@ -13,6 +13,7 @@ pub struct Beat {
     pub workers: u32,
     pub idle: u32,
     pub models: Option<Vec<Hash48>>,
+    pub supports_forbid_plain: bool,
     pub last_seen: u64,
     pub known: bool,
 }
@@ -31,7 +32,8 @@ fn live(b: &Beat, now: u64) -> bool {
 }
 
 impl Presence {
-    pub fn beat(&self, who: Address, workers: u32, idle: u32, models: Option<Vec<Hash48>>, known: bool, now: u64) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn beat(&self, who: Address, workers: u32, idle: u32, models: Option<Vec<Hash48>>, supports_forbid_plain: bool, known: bool, now: u64) -> Result<(), String> {
         if workers == 0 || workers > MAX_WORKERS || idle > workers {
             return Err(format!("need 1 <= workers <= {MAX_WORKERS} and idle <= workers"));
         }
@@ -48,7 +50,7 @@ impl Presence {
                 }
             }
         }
-        m.insert(who, Beat { workers, idle, models, last_seen: now, known });
+        m.insert(who, Beat { workers, idle, models, supports_forbid_plain, last_seen: now, known });
         Ok(())
     }
 
@@ -60,6 +62,11 @@ impl Presence {
     pub fn serves(&self, who: &Address, manifest: &Hash48, now: u64) -> Option<bool> {
         let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.get(who).filter(|b| live(b, now)).map(|b| b.serves(manifest))
+    }
+
+    pub fn supports_forbid_plain(&self, who: &Address, now: u64) -> Option<bool> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(who).filter(|b| live(b, now)).map(|b| b.supports_forbid_plain)
     }
 }
 
@@ -78,14 +85,20 @@ mod tests {
     #[test]
     fn expiry_and_bounds() {
         let p = Presence::default();
-        assert!(p.beat(a(1), 0, 0, None, false, 100).is_err());
-        assert!(p.beat(a(1), 2, 3, None, false, 100).is_err());
-        assert!(p.beat(a(1), MAX_WORKERS + 1, 0, None, false, 100).is_err());
-        p.beat(a(1), 4, 1, None, false, 100).unwrap();
-        assert_eq!(p.live(100 + HEARTBEAT_TTL_SECS - 1), vec![(a(1), Beat { workers: 4, idle: 1, models: None, last_seen: 100, known: false })]);
+        assert!(p.beat(a(1), 0, 0, None, true, false, 100).is_err());
+        assert!(p.beat(a(1), 2, 3, None, true, false, 100).is_err());
+        assert!(p.beat(a(1), MAX_WORKERS + 1, 0, None, true, false, 100).is_err());
+        p.beat(a(1), 4, 1, None, false, false, 100).unwrap();
+        assert_eq!(p.supports_forbid_plain(&a(1), 100), Some(false));
+        assert_eq!(
+            p.live(100 + HEARTBEAT_TTL_SECS - 1),
+            vec![(a(1), Beat { workers: 4, idle: 1, models: None, supports_forbid_plain: false, last_seen: 100, known: false })]
+        );
         assert!(p.live(100 + HEARTBEAT_TTL_SECS).is_empty());
-        p.beat(a(1), 4, 4, None, false, 150).unwrap();
+        assert_eq!(p.supports_forbid_plain(&a(1), 100 + HEARTBEAT_TTL_SECS), None);
+        p.beat(a(1), 4, 4, None, true, false, 150).unwrap();
         assert_eq!(p.live(200)[0].1.idle, 4);
+        assert_eq!(p.supports_forbid_plain(&a(1), 200), Some(true));
     }
 
     #[test]
@@ -93,9 +106,9 @@ mod tests {
         let p = Presence::default();
         let (m2, m4) = (Hash48([2; 48]), Hash48([4; 48]));
         assert_eq!(p.serves(&a(1), &m2, 100), None);
-        p.beat(a(1), 1, 1, Some(vec![m2]), false, 100).unwrap();
+        p.beat(a(1), 1, 1, Some(vec![m2]), true, false, 100).unwrap();
         assert_eq!((p.serves(&a(1), &m2, 100), p.serves(&a(1), &m4, 100)), (Some(true), Some(false)));
-        p.beat(a(2), 1, 1, None, false, 100).unwrap();
+        p.beat(a(2), 1, 1, None, true, false, 100).unwrap();
         assert_eq!(p.serves(&a(2), &m4, 100), Some(true));
         assert_eq!(p.serves(&a(1), &m2, 100 + HEARTBEAT_TTL_SECS), None);
     }
@@ -103,23 +116,23 @@ mod tests {
     #[test]
     fn full_registry_evicts_expired_then_refuses() {
         let p = Presence::default();
-        p.beat(a(0), 1, 1, None, true, 0).unwrap();
-        p.beat(a(1), 1, 1, None, false, 0).unwrap();
+        p.beat(a(0), 1, 1, None, true, true, 0).unwrap();
+        p.beat(a(1), 1, 1, None, true, false, 0).unwrap();
         for i in 2..u32::try_from(MAX_PROVIDERS).unwrap() {
-            p.beat(a(i), 1, 1, None, false, 1).unwrap();
+            p.beat(a(i), 1, 1, None, true, false, 1).unwrap();
         }
-        assert!(p.beat(a(u32::MAX), 1, 1, None, false, 10).is_err());
-        p.beat(a(0), 1, 0, None, true, 10).unwrap();
-        p.beat(a(u32::MAX - 1), 1, 1, None, true, 10).unwrap();
+        assert!(p.beat(a(u32::MAX), 1, 1, None, true, false, 10).is_err());
+        p.beat(a(0), 1, 0, None, true, true, 10).unwrap();
+        p.beat(a(u32::MAX - 1), 1, 1, None, true, true, 10).unwrap();
         let now = p.live(10);
         assert_eq!(now.len(), MAX_PROVIDERS);
         assert!(now.iter().all(|(x, _)| *x != a(1)));
         let q = Presence::default();
         for i in 0..u32::try_from(MAX_PROVIDERS).unwrap() {
-            q.beat(a(i), 1, 1, None, true, 0).unwrap();
+            q.beat(a(i), 1, 1, None, true, true, 0).unwrap();
         }
-        assert!(q.beat(a(u32::MAX), 1, 1, None, true, 10).is_err());
-        p.beat(a(u32::MAX), 1, 1, None, false, HEARTBEAT_TTL_SECS + 5).unwrap();
+        assert!(q.beat(a(u32::MAX), 1, 1, None, true, true, 10).is_err());
+        p.beat(a(u32::MAX), 1, 1, None, true, false, HEARTBEAT_TTL_SECS + 5).unwrap();
         assert_eq!(p.live(HEARTBEAT_TTL_SECS + 5).len(), 3);
     }
 }

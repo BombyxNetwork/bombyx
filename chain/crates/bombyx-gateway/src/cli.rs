@@ -364,6 +364,8 @@ pub enum ProviderCmd {
         heartbeat_secs: u64,
         #[arg(long)]
         register_manifests: bool,
+        #[arg(long)]
+        no_forbid_plain: bool,
         #[command(flatten)]
         accept: AcceptArgs,
     },
@@ -482,7 +484,7 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("manifest {hash}\nname {name}\ncreated {created}");
             Ok(())
         }
-        Cmd::Provider(ProviderCmd::Work { conn, cmd, manifests, workers, once, interval_ms, heartbeat_secs, register_manifests, accept }) => {
+        Cmd::Provider(ProviderCmd::Work { conn, cmd, manifests, workers, once, interval_ms, heartbeat_secs, register_manifests, no_forbid_plain, accept }) => {
             let models = manifests.iter().map(|p| crate::provider::Served::load(p)).collect::<Result<Vec<_>>>()?;
             let watch = match accept.rpc.connect()? {
                 Some(rpc) => {
@@ -495,7 +497,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 }
             };
             let accept = accept.policy(&conn.network)?;
-            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, models, register_manifests, workers, once, interval_ms, heartbeat_secs, accept, watch })
+            crate::provider::work(&conn, crate::provider::WorkOpts { cmd, models, register_manifests, supports_forbid_plain: !no_forbid_plain, workers, once, interval_ms, heartbeat_secs, accept, watch })
         }
         Cmd::Provider(ProviderCmd::StatusServe { conn, listen }) => crate::status::serve(conn, listen),
         Cmd::Arbitrator(ArbitratorCmd::Disputes { conn }) => {
@@ -797,6 +799,22 @@ pub fn chat_meter(conn: &Conn, manifest: &[u8]) -> Result<Meter> {
 }
 
 pub fn meter(conn: &Conn, manifest: &[u8]) -> Result<Pricer> {
+    if crate::pricing::is_embedding_manifest(manifest) {
+        let em = crate::pricing::EmbeddingManifest::parse(manifest)?;
+        let path = format!("/v1/models/{}/tokenizer", manifest_hash(manifest));
+        let t = cached(conn, &format!("tokenizer-{}.json", em.tokenizer_sha256), &path, &|t| {
+            crate::pricing::EmbeddingMeter::new(manifest, t).map(|_| ())
+        })?;
+        return Ok(Pricer::Embedding(Box::new(crate::pricing::EmbeddingMeter::new(manifest, &t)?)));
+    }
+    if crate::pricing::is_rerank_manifest(manifest) {
+        let rm = crate::pricing::RerankManifest::parse(manifest)?;
+        let path = format!("/v1/models/{}/tokenizer", manifest_hash(manifest));
+        let t = cached(conn, &format!("tokenizer-{}.json", rm.tokenizer_sha256), &path, &|t| {
+            crate::pricing::RerankMeter::new(manifest, t).map(|_| ())
+        })?;
+        return Ok(Pricer::Rerank(Box::new(crate::pricing::RerankMeter::new(manifest, &t)?)));
+    }
     if !crate::pricing::is_tool_manifest(manifest) {
         return chat_meter(conn, manifest).map(|m| Pricer::Chat(Box::new(m)));
     }
@@ -1020,8 +1038,35 @@ pub fn fetch_avail(conn: &Conn, order: &Hash48, seq: u64) -> Result<PathBuf> {
     Ok(p)
 }
 
+#[cfg(test)]
 pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: &Task, served: Option<&crate::provider::Served>) -> Result<Vec<u8>> {
-    use std::io::Write;
+    run_model_streaming(None, cmd, order, seq, worker, task, served)
+}
+
+fn push_stream_delta(client: &Client, order: &Hash48, seq: u64, custom_id: Option<&str>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    let body = match custom_id {
+        Some(cid) => json!({ "delta": delta, "custom_id": cid }),
+        None => json!({ "delta": delta }),
+    };
+    let _ = client.call("POST", &opath(order, &format!("/batches/{seq}/chunks")), body.to_string().as_bytes());
+}
+
+pub(crate) fn run_model_streaming(
+    conn: Option<&Conn>,
+    cmd: &str,
+    order: &Hash48,
+    seq: u64,
+    worker: u32,
+    task: &Task,
+    served: Option<&crate::provider::Served>,
+) -> Result<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let mut c = Command::new("sh");
     c.arg("-c")
         .arg(cmd)
@@ -1033,6 +1078,71 @@ pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: 
     if let Some(m) = served {
         c.env("BOMBYX_MODEL", &m.name).env("BOMBYX_MODEL_DIR", &m.dir);
     }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut stream_file: Option<PathBuf> = None;
+    let mut forwarder: Option<std::thread::JoinHandle<()>> = None;
+    if let Some(conn) = conn {
+        let _ = std::fs::create_dir_all(&conn.dir);
+        let p = conn.dir.join(format!(".stream-{order}-{seq}-{worker}.jsonl"));
+        if std::fs::File::create(&p).is_ok() {
+            c.env("BOMBYX_STREAM_FILE", &p);
+            stream_file = Some(p.clone());
+            let stop_bg = stop.clone();
+            let conn_bg = conn.clone();
+            let ord_bg = *order;
+            forwarder = Some(std::thread::spawn(move || {
+                let Ok(client) = connect(&conn_bg) else { return };
+                let mut offset = 0u64;
+                let mut partial = String::new();
+                loop {
+                    if let Ok(mut f) = std::fs::File::open(&p)
+                        && f.seek(SeekFrom::Start(offset)).is_ok()
+                    {
+                        let mut reader = BufReader::new(f);
+                        let mut pending_cid: Option<String> = None;
+                        let mut pending_delta = String::new();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    offset += n as u64;
+                                    partial.push_str(&line);
+                                    if !partial.ends_with('\n') {
+                                        continue;
+                                    }
+                                    let raw = std::mem::take(&mut partial);
+                                    if let Ok(v) = serde_json::from_str::<Value>(raw.trim())
+                                        && let Some(d) = v.get("delta").and_then(Value::as_str)
+                                        && !d.is_empty()
+                                    {
+                                        let cid = v.get("custom_id").and_then(Value::as_str).map(str::to_string);
+                                        if !pending_delta.is_empty() && (pending_cid != cid || pending_delta.len() + d.len() > 4096) {
+                                            push_stream_delta(&client, &ord_bg, seq, pending_cid.as_deref(), &pending_delta);
+                                            pending_delta.clear();
+                                        }
+                                        pending_cid = cid;
+                                        pending_delta.push_str(d);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if !pending_delta.is_empty() {
+                            push_stream_delta(&client, &ord_bg, seq, pending_cid.as_deref(), &pending_delta);
+                        }
+                    }
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }));
+        }
+    }
+
     let mut ch = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1043,6 +1153,13 @@ pub(crate) fn run_model(cmd: &str, order: &Hash48, seq: u64, worker: u32, task: 
     let writer = std::thread::spawn(move || stdin.write_all(&data));
     let out = ch.wait_with_output().map_err(|e| e.to_string())?;
     let _ = writer.join();
+    stop.store(true, Ordering::Relaxed);
+    if let Some(h) = forwarder {
+        let _ = h.join();
+    }
+    if let Some(p) = stream_file {
+        let _ = std::fs::remove_file(p);
+    }
     if !out.status.success() {
         return Err(format!("{cmd:?} exited with {}", out.status));
     }
