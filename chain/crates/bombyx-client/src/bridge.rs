@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bombyx_consensus::ConsensusParams;
 use bombyx_crypto::Address;
@@ -92,7 +93,7 @@ pub struct Bridge {
     pub cfg: Config,
     pub store: Store,
     pub gw: GatewayInfo,
-    tick_lock: Mutex<()>,
+    tick_lock: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +157,7 @@ impl Bridge {
     pub fn new(cfg: Config) -> Result<Self> {
         let store = Store::open(&cfg.data)?;
         let gw = GatewayInfo::fetch(&cfg.conn)?;
-        Ok(Self { cfg, store, gw, tick_lock: Mutex::new(()) })
+        Ok(Self { cfg, store, gw, tick_lock: Mutex::new(None) })
     }
 
     fn me(&self) -> Result<Address> {
@@ -434,10 +435,27 @@ impl Bridge {
     }
 
     pub fn tick(&self) {
-        let _guard = self.tick_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_inner(None);
+    }
+
+    pub fn tick_paced(&self, min_interval: Duration) -> bool {
+        self.tick_inner(Some(min_interval))
+    }
+
+    fn tick_inner(&self, min_interval: Option<Duration>) -> bool {
+        let mut last = self.tick_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(gap), Some(prev)) = (min_interval, *last)
+            && prev.elapsed() < gap
+        {
+            return false;
+        }
+        *last = Some(Instant::now());
         let batches = match self.store.batches() {
             Ok(b) => b,
-            Err(e) => return eprintln!("[client] {e}"),
+            Err(e) => {
+                eprintln!("[client] {e}");
+                return true;
+            }
         };
         for b in batches.iter().filter(|b| !b.terminal()) {
             if let Err(e) = self.step(b) {
@@ -454,6 +472,7 @@ impl Bridge {
         if let Err(e) = self.watch_closes() {
             eprintln!("[client] closes: {e}");
         }
+        true
     }
 
     fn set_phase(&self, id: &str, phase: Phase, f: impl FnOnce(&mut BatchRec)) -> Result<BatchRec> {

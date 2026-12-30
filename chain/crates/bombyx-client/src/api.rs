@@ -449,13 +449,22 @@ fn batch_failure_message(b: &BatchRec) -> String {
     b.last_error.clone().unwrap_or_else(|| format!("batch ended with status {}", b.status))
 }
 
+const SYNC_TICK_INTERVAL: Duration = Duration::from_millis(750);
+
 async fn wait_sync_batch(b: Arc<Bridge>, batch_id: String, timeout_secs: u64, chat_shape: bool) -> ApiResult {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_order: Option<String> = None;
+    let mut force_tick = true;
     loop {
         let bid = batch_id.clone();
+        let immediate = force_tick;
+        force_tick = false;
         let rec = blocking(&b, move |b| {
-            b.tick();
+            if immediate {
+                b.tick();
+            } else {
+                b.tick_paced(SYNC_TICK_INTERVAL);
+            }
             b.store.batch(&bid)?.ok_or_else(|| format!("no such batch {bid}"))
         })
         .await?;
@@ -487,7 +496,19 @@ async fn wait_sync_batch(b: Arc<Bridge>, batch_id: String, timeout_secs: u64, ch
                         &format!("request timed out waiting for batch {} (phase {:?})", rec.id, rec.phase),
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Phase::Submitted { ref order, seq, .. } = rec.phase
+                    && let Ok(oid) = bombyx_wallet::parse_hash(order)
+                {
+                    let b_poll = b.clone();
+                    let wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(1500) as u64;
+                    if let Ok(Ok(poll)) = tokio::task::spawn_blocking(move || b_poll.poll_stream_chunks(&oid, seq, 0, wait_ms)).await
+                        && poll["result_ready"].as_bool() == Some(true)
+                    {
+                        force_tick = true;
+                        continue;
+                    }
+                }
+                tokio::time::sleep(SYNC_TICK_INTERVAL).await;
             }
         }
     }
@@ -531,11 +552,18 @@ async fn chat_completions(State(b): State<Arc<Bridge>>, Extension(api_key): Exte
         let mut next_idx = 0u64;
         let mut streamed = String::new();
         let mut last_order: Option<String> = None;
+        let mut force_tick = true;
         loop {
             let bid = chat.batch_id.clone();
             let b_tick = bridge.clone();
+            let immediate = force_tick;
+            force_tick = false;
             let rec = match tokio::task::spawn_blocking(move || {
-                b_tick.tick();
+                if immediate {
+                    b_tick.tick();
+                } else {
+                    b_tick.tick_paced(SYNC_TICK_INTERVAL);
+                }
                 b_tick.store.batch(&bid)
             })
             .await
@@ -654,12 +682,13 @@ async fn chat_completions(State(b): State<Arc<Bridge>>, Extension(api_key): Exte
                         next_idx = next_idx.max(n);
                     }
                     if poll["result_ready"].as_bool() == Some(true) {
+                        force_tick = true;
                         continue;
                     }
+                    continue;
                 }
-            } else {
-                tokio::time::sleep(Duration::from_millis(80)).await;
             }
+            tokio::time::sleep(SYNC_TICK_INTERVAL).await;
         }
     });
 
