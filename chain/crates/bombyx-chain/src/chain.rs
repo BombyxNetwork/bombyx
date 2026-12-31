@@ -513,10 +513,10 @@ struct Seat {
 
 #[derive(Default)]
 struct SideCaps {
-    mined_per_parent: std::collections::HashMap<Hash48, u16>,
-    mined_per_height: std::collections::HashMap<u64, u16>,
+    mined_per_parent_key: std::collections::HashMap<(Hash48, Hash48), u16>,
+    mined_per_height_key: std::collections::HashMap<(u64, Hash48), u16>,
     slot_seat_blocks: std::collections::HashMap<(u64, Hash48), u8>,
-    side_tblocks: usize,
+    side_tblocks_by_key: std::collections::HashMap<Hash48, Vec<(u64, Hash48)>>,
 }
 
 pub struct Chain {
@@ -1340,8 +1340,8 @@ impl Chain {
         // or flooding siblings / collapsing difficulty via future timestamps on lagged parents,
         // before running expensive PoW/ZK verification or writing to disk.
         const MAX_PRE_FINAL_MINED_LAG: u64 = 64;
-        const MAX_MINED_PER_PARENT: u16 = 8;
-        const MAX_MINED_PER_HEIGHT: u16 = 16;
+        const MAX_MINED_PER_PARENT_KEY: u16 = 4;
+        const MAX_MINED_PER_HEIGHT_KEY: u16 = 8;
         let final_entry = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?;
         let tip_entry = tindex_of(&txn, &tip_w(&txn)?)?;
         if final_entry.mining_height > 0 {
@@ -1367,8 +1367,8 @@ impl Chain {
                 }
             }
             if let Ok(g) = self.side_caps.lock()
-                && (g.mined_per_parent.get(&h.parent).copied().unwrap_or(0) >= MAX_MINED_PER_PARENT
-                    || g.mined_per_height.get(&h.height).copied().unwrap_or(0) >= MAX_MINED_PER_HEIGHT)
+                && (g.mined_per_parent_key.get(&(h.parent, h.vote_key)).copied().unwrap_or(0) >= MAX_MINED_PER_PARENT_KEY
+                    || g.mined_per_height_key.get(&(h.height, h.vote_key)).copied().unwrap_or(0) >= MAX_MINED_PER_HEIGHT_KEY)
             {
                 return Err(ChainError::NotAfterFinal);
             }
@@ -1404,14 +1404,14 @@ impl Chain {
         put(&txn, VOTEPK, h.vote_key.as_bytes(), entry.vote_pk.as_bytes())?;
         txn.commit().map_err(st)?;
         if is_side_mined && let Ok(mut g) = self.side_caps.lock() {
-            if g.mined_per_parent.len() > 2_048 {
-                g.mined_per_parent.clear();
+            if g.mined_per_parent_key.len() > 2_048 {
+                g.mined_per_parent_key.clear();
             }
-            if g.mined_per_height.len() > 2_048 {
-                g.mined_per_height.clear();
+            if g.mined_per_height_key.len() > 2_048 {
+                g.mined_per_height_key.clear();
             }
-            *g.mined_per_parent.entry(h.parent).or_insert(0) += 1;
-            *g.mined_per_height.entry(h.height).or_insert(0) += 1;
+            *g.mined_per_parent_key.entry((h.parent, h.vote_key)).or_insert(0) += 1;
+            *g.mined_per_height_key.entry((h.height, h.vote_key)).or_insert(0) += 1;
         }
         Ok(MinedOutcome::Accepted)
     }
@@ -1447,20 +1447,28 @@ impl Chain {
         let entry = TIndexEntry { seq: next_seq(&txn)?, ..entry };
         store_tblock(&txn, &id, &encoded, &entry)?;
         let tip_id = tip_w(&txn)?;
-        const MAX_SIDE_TBLOCKS: usize = 256;
-        const MAX_SIDE_CHILDREN_PER_PARENT: usize = 8;
+        const MAX_SIDE_TBLOCKS_PER_KEY: usize = 64;
+        const MAX_SIDE_CHILDREN_PER_PARENT_KEY: usize = 4;
         if self.rank(&txn, &id)? <= self.rank(&txn, &tip_id)? {
-            if children(&txn, &h.parent)?.len() > MAX_SIDE_CHILDREN_PER_PARENT {
-                return Err(ChainError::NotAfterFinal);
-            }
-            if let Ok(g) = self.side_caps.lock()
-                && g.side_tblocks >= MAX_SIDE_TBLOCKS
-            {
-                return Err(ChainError::NotAfterFinal);
+            let final_lh = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?.ledger_height;
+            if let Ok(mut g) = self.side_caps.lock() {
+                let entries = g.side_tblocks_by_key.entry(h.leader_key).or_default();
+                entries.retain(|(lh, _)| *lh > final_lh);
+                if entries.len() >= MAX_SIDE_TBLOCKS_PER_KEY
+                    || entries.iter().filter(|(_, p)| *p == h.parent).count() >= MAX_SIDE_CHILDREN_PER_PARENT_KEY
+                {
+                    return Err(ChainError::NotAfterFinal);
+                }
             }
             txn.commit().map_err(st)?;
             if let Ok(mut g) = self.side_caps.lock() {
-                g.side_tblocks = g.side_tblocks.saturating_add(1);
+                if g.side_tblocks_by_key.len() > 2_048 {
+                    g.side_tblocks_by_key.retain(|_, v| {
+                        v.retain(|(lh, _)| *lh > final_lh);
+                        !v.is_empty()
+                    });
+                }
+                g.side_tblocks_by_key.entry(h.leader_key).or_default().push((entry.ledger_height, h.parent));
                 if g.slot_seat_blocks.len() > 4_096 {
                     g.slot_seat_blocks.clear();
                 }
@@ -1481,7 +1489,6 @@ impl Chain {
                         g.slot_seat_blocks.clear();
                     }
                     *g.slot_seat_blocks.entry((entry.slot, entry.seat)).or_insert(0) += 1;
-                    g.side_tblocks = g.side_tblocks.saturating_sub(1);
                 }
                 Ok(AcceptOutcome::NewTip { disconnected })
             }
@@ -1666,6 +1673,13 @@ impl Chain {
         set_meta(txn, META_FINAL, id.as_bytes())?;
         let final_mh = tindex_of(txn, &id)?.mining_height;
         self.prune(txn, final_mh)?;
+        if let Ok(mut g) = self.side_caps.lock() {
+            g.side_tblocks_by_key.retain(|_, v| {
+                v.retain(|(lh, _)| *lh > new_lh);
+                !v.is_empty()
+            });
+            g.mined_per_height_key.retain(|(mh, _), _| *mh > final_mh);
+        }
         let lp = self.params.ledger;
         let keep = final_mh.saturating_sub(lp.final_depth) / lp.epoch_len;
         txn.open_table(FINALPROOFS).map_err(st)?.retain_in(..keep, |_, _| false).map_err(st)?;

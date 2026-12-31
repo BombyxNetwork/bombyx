@@ -1270,3 +1270,72 @@ fn vesting_splits_monthly_after_cliff() {
     assert_eq!(vesting(amt(2), a, 0, 3), None);
     assert_eq!(vesting(amt(2), a, 0, 0), None);
 }
+
+#[test]
+fn attacker_side_block_flood_does_not_block_honest_reorg() {
+    use crate::testkit::sign;
+    let p = committee_params();
+    let c = chain_with(p.clone());
+    let attacker = bombyx_crypto::VoteKeypair::from_seed(&[0xD1; 32]);
+    let honest = bombyx_crypto::VoteKeypair::from_seed(&[0xD2; 32]);
+
+    // Build initial chain of 6 mined blocks where attacker holds height 4 (1 of 4 committee seats at epoch 3: heights 3..=6).
+    for h in 1..=6u64 {
+        let pos = tip_pos(&c);
+        let k = if h == 4 { &attacker } else { &honest };
+        let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, k);
+        let s = slot_after(&pos, std::slice::from_ref(&m));
+        let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), k);
+        c.accept_tblock(&b, NOW).unwrap();
+    }
+    let fork_pos = tip_pos(&c);
+    // Advance active tip by 2 honest mined blocks (height += 2).
+    for _ in 0..2 {
+        let pos = tip_pos(&c);
+        let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, &honest);
+        let s = slot_after(&pos, std::slice::from_ref(&m));
+        let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), &honest);
+        c.accept_tblock(&b, NOW).unwrap();
+    }
+    let before_tip = c.tip().unwrap();
+
+    // Attacker floods empty side blocks on its committee primary slots until its per-key cap rejects further side blocks.
+    let attacker_key = attacker.public_key().key_id();
+    let mut attacker_cur = fork_pos;
+    let mut capped = false;
+    for _ in 0..70 {
+        let mut next_slot = attacker_cur.slot + 1;
+        while !c.leader_keys(&attacker_cur.id, next_slot, &[]).unwrap().contains(&attacker_key) {
+            next_slot += 1;
+        }
+        let sb = sign(raw_t(&c, &attacker_cur, next_slot, vec![], vec![]), &attacker);
+        match c.accept_tblock(&sb, NOW) {
+            Ok(AcceptOutcome::SideChain) => {
+                attacker_cur = advance(&attacker_cur, &sb);
+            }
+            Err(ChainError::NotAfterFinal) => {
+                capped = true;
+                break;
+            }
+            other => panic!("unexpected attacker side block outcome: {other:?}"),
+        }
+    }
+    assert!(capped, "attacker must hit its per-key side block cap");
+
+    // Honest leader builds a competing 3-mined-block branch from the exact same fork point;
+    // the first two blocks are lower-ranked (SideChain), and the third must trigger a clean reorg.
+    let mut hpos = fork_pos;
+    for step in 0..3 {
+        let m = mine_m_at(&c, &hpos.id, &hpos.last_m, &addr(&kp(3)), 10 + step, &honest);
+        let s = slot_after(&hpos, std::slice::from_ref(&m)) + p.ledger.backup_after_slots;
+        let hb = sign(raw_t(&c, &hpos, s, vec![m], vec![]), &honest);
+        let out = c.accept_tblock(&hb, NOW).expect("honest competing branch must never be blocked by attacker's side cap");
+        hpos = advance(&hpos, &hb);
+        if step == 2 {
+            assert!(matches!(out, AcceptOutcome::NewTip { disconnected } if disconnected == 2), "got {out:?}");
+        }
+    }
+    let after_tip = c.tip().unwrap();
+    assert_eq!(after_tip.0, hpos.id);
+    assert!(after_tip.1.mining_height > before_tip.1.mining_height);
+}
