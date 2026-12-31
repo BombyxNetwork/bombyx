@@ -182,10 +182,15 @@ impl Mempool {
         let (fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
         let bf = bombyx_chain::byte_fee(tx, fee);
-        if let Some(byte_fee) = bf
-            && byte_fee < min
+        if let Some(byte_fee) = bf {
+            if byte_fee < min {
+                return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
+            }
+        } else if matches!(tx, Transaction::Order { .. })
+            && (!tx.signed_inputs().is_empty() || size > 32_768)
+            && fee.atoms() < min
         {
-            return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
+            return Err(MempoolError::FeeTooLow { fee: fee.atoms(), min, size });
         }
         // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
         // so refundable gas_limit inflation cannot displace transfers or starve contract slots.

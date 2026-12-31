@@ -18,6 +18,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const PING_EVERY: Duration = Duration::from_secs(60);
 pub const OUT_QUEUE: usize = 4096;
 pub const MAX_QUEUED_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_INBOUND_PEER_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INBOUND_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -136,9 +138,10 @@ pub(crate) async fn run_peer(
         .send(Event::Connected { peer, addr, inbound, version, link: Link { out: tx, queued: queued.clone(), _close: close } })
         .await
         .map_err(|_| NetError::Closed)?;
+    let peer_in = Arc::new(AtomicUsize::new(0));
     let Session { send, recv, .. } = sess;
     let res = tokio::select! {
-        r = reader(rd, recv, peer, &events, weak, &queued) => r,
+        r = reader(rd, recv, peer, &events, weak, &queued, &sh.inbound_bytes, &peer_in) => r,
         r = writer(wr, send, rx, &queued) => r,
         _ = closed => Ok(()),
     };
@@ -146,6 +149,7 @@ pub(crate) async fn run_peer(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reader(
     mut rd: OwnedReadHalf,
     mut cs: CipherState,
@@ -153,9 +157,12 @@ async fn reader(
     events: &mpsc::Sender<Event>,
     weak: mpsc::WeakSender<Vec<u8>>,
     queued: &AtomicUsize,
+    global_in: &AtomicUsize,
+    peer_in: &Arc<AtomicUsize>,
 ) -> Result<(), NetError> {
     loop {
         let buf = timeout(IDLE_TIMEOUT, read_frame(&mut rd, &mut cs, MAX_FRAME)).await.map_err(|_| NetError::Timeout)??;
+        let n = buf.len();
         match Message::decode(&buf)? {
             Message::Ping(n) => {
                 if let Some(s) = weak.upgrade() {
@@ -164,7 +171,20 @@ async fn reader(
             }
             Message::Pong(_) => {}
             Message::Version(_) | Message::Verack => return Err(NetError::Handshake("repeated handshake message")),
-            msg => events.send(Event::Msg { peer, msg }).await.map_err(|_| NetError::Closed)?,
+            msg => {
+                if peer_in.load(Ordering::Relaxed).saturating_add(n) > MAX_INBOUND_PEER_BYTES
+                    || global_in.load(Ordering::Relaxed).saturating_add(n) > MAX_INBOUND_GLOBAL_BYTES
+                {
+                    return Err(NetError::Handshake("inbound queue byte limit exceeded"));
+                }
+                peer_in.fetch_add(n, Ordering::Relaxed);
+                global_in.fetch_add(n, Ordering::Relaxed);
+                if events.send(Event::Msg { peer, msg, bytes: n, peer_in: peer_in.clone() }).await.is_err() {
+                    peer_in.fetch_sub(n, Ordering::Relaxed);
+                    global_in.fetch_sub(n, Ordering::Relaxed);
+                    return Err(NetError::Closed);
+                }
+            }
         }
     }
 }

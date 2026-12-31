@@ -142,6 +142,7 @@ pub(crate) struct Shared {
     pub best_height: AtomicU64,
     pub next_peer: AtomicU64,
     pub inbound: AtomicUsize,
+    pub inbound_bytes: AtomicUsize,
     pub metrics: NetMetrics,
     bans: Mutex<HashMap<IpAddr, Instant>>,
     notify: broadcast::Sender<NodeEvent>,
@@ -217,6 +218,8 @@ pub(crate) enum Event {
     Msg {
         peer: u64,
         msg: Message,
+        bytes: usize,
+        peer_in: Arc<AtomicUsize>,
     },
     Gone {
         peer: u64,
@@ -381,11 +384,14 @@ struct Peer {
     justified_slot: (u64, u32),
     data_tokens: u64,
     data_refill: Instant,
+    stall_strikes: u8,
 }
 
 const DATA_TOKENS_MAX: u64 = 4096;
 const DATA_TOKENS_PER_SEC: u64 = 1024;
 const INV_STALL_FALLBACK: Duration = Duration::from_secs(5);
+const MAX_STALL_STRIKES: u8 = 8;
+const MAX_INV_FALLBACKS: usize = 4;
 const MAX_INBOUND_PER_IP: usize = 4;
 
 impl Peer {
@@ -426,6 +432,7 @@ struct Core {
     peers: HashMap<u64, Peer>,
     rejects: HashSet<Hash48>,
     req: HashMap<InvItem, u64>,
+    inv_fallbacks: HashMap<InvItem, Vec<u64>>,
     sh: Arc<Shared>,
     verbose: Option<String>,
     book: AddrBook,
@@ -485,7 +492,9 @@ impl Core {
                         self.drop_peer(peer, why.as_deref().unwrap_or("closed"));
                     }
                 }
-                Event::Msg { peer, msg } => {
+                Event::Msg { peer, msg, bytes, peer_in } => {
+                    peer_in.fetch_sub(bytes, Ordering::Relaxed);
+                    self.sh.inbound_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     if self.peers.contains_key(&peer) {
                         self.on_message(peer, msg);
                     }
@@ -561,6 +570,7 @@ impl Core {
                 justified_slot: (0, 0),
                 data_tokens: DATA_TOKENS_MAX,
                 data_refill: at,
+                stall_strikes: 0,
             },
         );
         if inbound && self.evict_inbound() == Some(peer) {
@@ -672,16 +682,55 @@ impl Core {
         self.gossip.pending.drop_peer(id);
         self.gossip.parked.retain(|(_, pid), _| *pid != id);
         if let Some(p) = self.peers.remove(&id) {
-            for it in p.inflight.keys() {
+            let orphaned: Vec<InvItem> = p.inflight.keys().copied().collect();
+            for it in &orphaned {
                 self.req.remove(it);
             }
             self.log(|| format!("peer {id} {} disconnected: {why}", p.addr));
+            for it in orphaned {
+                self.retry_fallback(it, id);
+            }
             if p.inflight.keys().any(|i| i.kind == InvKind::Block) {
                 let others: Vec<u64> = self.peers.keys().copied().collect();
                 for o in others {
                     self.get_blocks(o);
                 }
             }
+        }
+    }
+
+    fn strike_peer(&mut self, id: u64, why: &str) {
+        let drop_now = if let Some(p) = self.peers.get_mut(&id) {
+            p.stall_strikes = p.stall_strikes.saturating_add(1);
+            p.stall_strikes >= MAX_STALL_STRIKES
+        } else {
+            false
+        };
+        if drop_now {
+            self.drop_peer(id, why);
+        }
+    }
+
+    fn retry_fallback(&mut self, it: InvItem, avoid: u64) {
+        if it.kind == InvKind::Block || self.req.contains_key(&it) {
+            return;
+        }
+        let Some(mut fallbacks) = self.inv_fallbacks.remove(&it) else { return };
+        fallbacks.retain(|&pid| pid != avoid && self.peers.contains_key(&pid));
+        while let Some(next) = fallbacks.pop() {
+            let can_req = self.peers.get(&next).is_some_and(|p| p.inflight_of(it.kind) < in_flight_cap(it.kind));
+            if !can_req {
+                continue;
+            }
+            if !fallbacks.is_empty() {
+                self.inv_fallbacks.insert(it, fallbacks);
+            }
+            if let Some(p) = self.peers.get_mut(&next) {
+                p.inflight.insert(it, Instant::now());
+            }
+            self.req.insert(it, next);
+            let _ = self.send(next, &Message::GetData(vec![it]));
+            return;
         }
     }
 
@@ -781,6 +830,9 @@ impl Core {
                 }
             }
             Message::GetMined => {
+                if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(4)) {
+                    return;
+                }
                 let items: Vec<InvItem> = self.frontier_ids().into_iter().map(|h| InvItem { kind: InvKind::Mined, id: h }).collect();
                 if !items.is_empty() {
                     self.send(id, &Message::Inv(items));
@@ -789,8 +841,15 @@ impl Core {
             Message::Inv(items) => self.on_inv(id, items),
             Message::GetData(items) => self.on_getdata(id, items),
             Message::NotFound(items) => {
+                let mut had_notfound = false;
                 for it in &items {
-                    self.take_inflight(id, it.kind, &it.id);
+                    if self.take_inflight(id, it.kind, &it.id) {
+                        had_notfound = true;
+                        self.retry_fallback(*it, id);
+                    }
+                }
+                if had_notfound {
+                    self.strike_peer(id, "withheld announced item (NotFound)");
                 }
                 self.pump(id);
             }
@@ -818,7 +877,8 @@ impl Core {
         let mut reassign = Vec::new();
         for it in items {
             if let Some(&owner) = self.req.get(&it) {
-                // If an earlier peer has withheld an announced item for >5s, allow an honest peer to take over.
+                // If an earlier peer has withheld an announced item for >5s, allow an honest peer to take over;
+                // otherwise remember this peer as a fallback in case the current owner returns NotFound or drops.
                 let stalled = owner != id
                     && self
                         .peers
@@ -826,6 +886,15 @@ impl Core {
                         .and_then(|p| p.inflight.get(&it))
                         .is_some_and(|t| t.elapsed() >= INV_STALL_FALLBACK);
                 if !stalled {
+                    if owner != id && it.kind != InvKind::Block {
+                        if self.inv_fallbacks.len() >= 4_096 {
+                            self.inv_fallbacks.retain(|k, _| self.req.contains_key(k));
+                        }
+                        let fb = self.inv_fallbacks.entry(it).or_default();
+                        if fb.len() < MAX_INV_FALLBACKS && !fb.contains(&id) {
+                            fb.push(id);
+                        }
+                    }
                     continue;
                 }
                 reassign.push((it, owner));
@@ -858,11 +927,16 @@ impl Core {
                 }
             }
         }
+        let mut stalled_owners = Vec::new();
         for (it, owner) in reassign {
             if let Some(op) = self.peers.get_mut(&owner) {
                 op.inflight.remove(&it);
             }
             self.req.remove(&it);
+            stalled_owners.push(owner);
+        }
+        for owner in stalled_owners {
+            self.strike_peer(owner, "stalled announced item");
         }
         let Some(p) = self.peers.get_mut(&id) else { return };
         for h in want_blocks {
@@ -1340,6 +1414,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         best_height: AtomicU64::new(height),
         next_peer: AtomicU64::new(1),
         inbound: AtomicUsize::new(0),
+        inbound_bytes: AtomicUsize::new(0),
         metrics: NetMetrics::default(),
         bans: Mutex::new(HashMap::new()),
         notify: broadcast::channel(EVENT_BACKLOG).0,
@@ -1395,6 +1470,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         peers: HashMap::new(),
         rejects: HashSet::new(),
         req: HashMap::new(),
+        inv_fallbacks: HashMap::new(),
         sh,
         verbose: cfg.verbose.then(|| cfg.listen.map(|a| format!(" {}", a.port())).unwrap_or_default()),
         book,

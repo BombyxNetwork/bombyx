@@ -166,3 +166,18 @@ fn close_bits_reclaims_page_rent_after_expiry() {
     // Reclaiming an already-closed page fails.
     assert_eq!(close_bits(&mut d, 0, user(8).0, auth).failure, Some(Failure::Exit(3)));
 }
+
+#[test]
+fn claim_rejected_after_expiry_and_after_close_bits() {
+    let mut d = D::new(4, 50);
+    let auth = d.auth;
+    let bits = d.bits(0);
+    ok(&d.claim(3, true)); // paid 4000
+    d.sb.env.mining_height = 51;
+    // Post-expiry claim must fail with BAD_TIMING (8), both before and after close_bits.
+    assert_eq!(d.claim(3, false).failure, Some(Failure::Exit(8)));
+    assert_eq!(d.claim(2, false).failure, Some(Failure::Exit(8)));
+    ok(&d.sb.call(&call(d.p, vec![r(d.drop), w(bits)], Ix::op(4).u32(0).id(&user(8).0).0, None), &[auth]));
+    assert_eq!(d.claim(3, true).failure, Some(Failure::Exit(8)));
+    assert_eq!(d.claim(2, true).failure, Some(Failure::Exit(8)));
+}

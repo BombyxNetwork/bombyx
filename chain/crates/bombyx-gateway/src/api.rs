@@ -86,7 +86,8 @@ impl App {
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
             public_read: IpRateLimiter::new(60, 30),
             public_model: IpRateLimiter::new(10, 10),
-            channel_rate: IpRateLimiter::new(40, 80),
+            // 2,400 req/min == 40 req/s (burst 80) per remote IP /64 on the channel router.
+            channel_rate: IpRateLimiter::new(2_400, 80),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -271,10 +272,12 @@ fn commit_replay(app: &App, pending: PendingReplay, now: u64) -> Result<(), ApiE
     })
 }
 
-fn should_record_replay(app: &App, path: &str, who: &Address) -> bool {
-    // Routes that already proved order membership, funded proposal validity, or bonded manifest eligibility
-    // before returning Ok(resp) are always recorded; generic list/heartbeat routes only record known
-    // participants so unfunded free keys cannot fill the global replay cache.
+fn should_record_replay(app: &App, method: &Method, path: &str, who: &Address) -> bool {
+    // Only mutating requests (POST/PUT/DELETE) consume replay slots; idempotent GET requests
+    // are authenticated over the ML-KEM channel within MAX_CLOCK_SKEW_SECS and cannot mutate state.
+    if *method == Method::GET {
+        return false;
+    }
     path.starts_with("/v1/orders/")
         || path.starts_with("/v1/proposals")
         || path == "/v1/provider/manifests"
@@ -295,8 +298,15 @@ async fn run(
         let t = now();
         let pending = verify_auth(&app, &r, t)?;
         let who = pending.who;
+        let record = should_record_replay(&app, &r.method, &r.path, &who);
+        if record {
+            app.replay.check_capacity(&who, t).map_err(|e| match e {
+                AuthError::Unauthorized(m) => ApiError(StatusCode::UNAUTHORIZED, m),
+                AuthError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
+            })?;
+        }
         let resp = f(&app, who, &r.body, t)?;
-        if should_record_replay(&app, &r.path, &who) {
+        if record {
             commit_replay(&app, pending, t)?;
         }
         Ok::<_, ApiError>(resp)
@@ -1032,7 +1042,6 @@ async fn get_chunks(
         let order = oid(&o)?;
         require(&known_order(&app2, &order)?, &pending.who, &[Role::Customer])?;
         let b = ensure_batch(&app2, &order, seq)?;
-        commit_replay(&app2, pending, t)?;
         Ok((order, b.result.is_some()))
     })
     .await;
@@ -1192,6 +1201,7 @@ async fn order_view(State(app): State<Arc<App>>, Path(o): Path<String>, m: Metho
                 "deliver_by": ba.deliver_by,
                 "manifest": b.manifest.to_string(),
                 "input_commitment": ba.input_commitment.to_string(),
+                "has_result": b.result.is_some(),
                 "result_commitment": b.result.as_ref().map(|r| r.commitment.to_string()),
                 "receipted": b.receipt.is_some(),
                 "plain_shares": rules::plain_shares_str(b.forbid_plain),
@@ -1874,7 +1884,13 @@ mod tests {
         assert_eq!(http(t.addr, "GET", &path, &signed(t.gw, n - 3 * MAX_CLOCK_SKEW_SECS, b""), b"").unwrap().status, 401);
         let h = signed(t.gw, n, b"");
         assert_eq!(http(t.addr, "GET", &path, &h, b"").unwrap().status, 200);
-        let replay = http(t.addr, "GET", &path, &h, b"").unwrap();
+        // Mutating POST requests from known participants are replay-protected.
+        let hb_body = br#"{"workers":1,"idle":1}"#;
+        let hb_req = Request { method: "POST", path: "/v1/provider/heartbeat", body: hb_body, time: n, nonce: 42 };
+        let hb_auth = sign_request(&t.chain, &t.gw, &kp(2), &hb_req).unwrap();
+        let hb_hdrs = vec![(HDR_TIME, n.to_string()), (HDR_NONCE, "42".to_string()), (HDR_AUTH, hex::encode(hb_auth.to_bytes()))];
+        assert_eq!(http(t.addr, "POST", "/v1/provider/heartbeat", &hb_hdrs, hb_body).unwrap().status, 200);
+        let replay = http(t.addr, "POST", "/v1/provider/heartbeat", &hb_hdrs, hb_body).unwrap();
         assert_eq!(replay.status, 401);
         assert!(String::from_utf8_lossy(&replay.body).contains("replayed"));
         let mut h2 = h.clone();
@@ -2232,21 +2248,22 @@ mod tests {
             assert_eq!(c.call("GET", &t.p(""), b"").unwrap().status, 404);
         }
         assert_eq!(t.app.replay.len(), 0, "unfunded free keys must not populate the replay cache");
-        // Honest customer still gets normal 200 (never 503 replay cache full) and IS recorded.
+        // Honest customer still gets normal 200 (never 503 replay cache full).
+        // Mutating POST is recorded; read-only GET does not consume replay slots.
         let cust = t.client(1);
         assert_eq!(cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().status, 200);
         assert_eq!(cust.call("GET", &t.p(""), b"").unwrap().status, 200);
-        assert_eq!(t.app.replay.len(), 2);
+        assert_eq!(t.app.replay.len(), 1);
 
-        // Verify channel_rate throttles a non-loopback IP after burst (80).
+        // Verify channel_rate throttles a non-loopback IP after burst (80), and refills at 40 req/s (2400/min).
         let remote: std::net::IpAddr = "203.0.113.7".parse().unwrap();
-        let mut denied = false;
+        let mut allowed = 0usize;
         for _ in 0..100 {
-            if !t.app.channel_rate.allow(remote) {
-                denied = true;
-                break;
+            if t.app.channel_rate.allow(remote) {
+                allowed += 1;
             }
         }
-        assert!(denied, "non-loopback IP must be rate-limited on channel router");
+        assert_eq!(allowed, 80, "non-loopback IP burst must be capped at 80");
+        assert!(!t.app.channel_rate.allow(remote));
     }
 }

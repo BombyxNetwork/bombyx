@@ -170,9 +170,17 @@ impl Vardiff {
         }
         let key = (*miner, *worker);
         if !self.verified.contains_key(&key) {
-            let Some(promoted) = self.pending.remove(&key) else {
-                return base_shift;
-            };
+            let promoted = self.pending.remove(&key).unwrap_or_else(|| {
+                let init = base_shift.clamp(self.cfg.min_shift, self.cfg.max_shift);
+                WorkerDiff {
+                    shift: init,
+                    prev_shift: init,
+                    changed_at: now,
+                    window_start: now,
+                    window_shares: 0,
+                    last_seen: now,
+                }
+            });
             evict_oldest(&mut self.verified, self.cfg.max_workers);
             self.verified.insert(key, promoted);
         }

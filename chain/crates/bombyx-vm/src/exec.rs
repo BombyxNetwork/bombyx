@@ -139,14 +139,19 @@ impl ResourceLimiter for MeteredLimits {
         if desired > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
-        let delta_pages = desired.saturating_sub(current).div_ceil(WASM_PAGE_BYTES) as u64;
-        let cost = delta_pages.saturating_mul(gas::MEM_PAGE);
-        let next = self.alloc_gas.saturating_add(cost);
-        if next > self.max_gas {
-            self.out_of_gas = true;
-            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        // Dynamic memory.grow (current > 0) is charged synchronously by wasmi via bytes_copied_per_fuel = 4
+        // (65_536 / 4 == gas::MEM_PAGE) before this limiter runs. Only initial allocation (current == 0)
+        // needs deferred charging immediately after instantiation.
+        if current == 0 {
+            let delta_pages = desired.div_ceil(WASM_PAGE_BYTES) as u64;
+            let cost = delta_pages.saturating_mul(gas::MEM_PAGE);
+            let next = self.alloc_gas.saturating_add(cost);
+            if next > self.max_gas {
+                self.out_of_gas = true;
+                return Err(LimiterError::ResourceLimiterDeniedAllocation);
+            }
+            self.alloc_gas = next;
         }
-        self.alloc_gas = next;
         Ok(true)
     }
 
@@ -475,12 +480,18 @@ fn run_frame(
 type C<'a> = Caller<'a, Frame>;
 
 fn charge(c: &mut C<'_>, n: u64) -> Result<(), Error> {
+    let extra = c.data_mut().limits.take_uncharged();
+    let total = n.saturating_add(extra);
     let f = c.get_fuel()?;
-    if f < n {
+    if f < total {
         c.set_fuel(0)?;
         return Err(fail(Failure::OutOfGas));
     }
-    c.set_fuel(f - n)
+    let rem = f - total;
+    c.set_fuel(rem)?;
+    let lim = &mut c.data_mut().limits;
+    lim.max_gas = lim.charged_gas.saturating_add(rem);
+    Ok(())
 }
 
 fn memory(c: &C<'_>) -> Result<Memory, Error> {

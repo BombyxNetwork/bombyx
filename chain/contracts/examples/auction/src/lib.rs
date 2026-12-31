@@ -54,7 +54,6 @@ fn process(ctx: &Ctx, input: &[u8]) -> Result {
         2 => {
             r.finish()?;
             let a = load(ctx)?;
-            require!(deposited(a)? == 0, Error::BAD_ARGUMENT);
             require!(ctx.height() >= a.read_u64(END) && a.read_u8(SETTLED) == 0, Error::BAD_TIMING);
             let best = a.read_u64(BEST);
             if best > 0 {
@@ -67,7 +66,6 @@ fn process(ctx: &Ctx, input: &[u8]) -> Result {
         3 => {
             r.finish()?;
             let a = load(ctx)?;
-            require!(deposited(a)? == 0, Error::BAD_ARGUMENT);
             require!(a.read_u8(SETTLED) == 1, Error::BAD_TIMING);
             let seller = a.read_id(SELLER);
             ctx.require_signer(&seller)?;

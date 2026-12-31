@@ -275,6 +275,11 @@ impl Gateway {
             if c.values().filter(|e| e.owner == owner).count() >= MAX_MANIFESTS_PER_PROVIDER {
                 return Err(format!("provider reached the limit of {MAX_MANIFESTS_PER_PROVIDER} registered manifests"));
             }
+            let total_tok_bytes: usize = c.values().map(|e| e.model.file.len()).sum();
+            let add_bytes = tokenizer.map_or(0, <[u8]>::len);
+            if total_tok_bytes.saturating_add(add_bytes) > 256 * 1024 * 1024 {
+                return Err("gateway reached the total community tokenizer size limit".into());
+            }
         }
         let tok = match tokenizer {
             Some(b) => {
@@ -302,6 +307,10 @@ impl Gateway {
         }
         if c.values().filter(|e| e.owner == owner).count() >= MAX_MANIFESTS_PER_PROVIDER {
             return Err(format!("provider reached the limit of {MAX_MANIFESTS_PER_PROVIDER} registered manifests"));
+        }
+        let total_tok_bytes: usize = c.values().map(|e| e.model.file.len()).sum();
+        if total_tok_bytes.saturating_add(model.file.len()) > 256 * 1024 * 1024 {
+            return Err("gateway reached the total community tokenizer size limit".into());
         }
         c.insert(hash, CommunityModel { model, owner, registered_at });
         Ok(true)

@@ -511,6 +511,14 @@ struct Seat {
     id: Hash48,
 }
 
+#[derive(Default)]
+struct SideCaps {
+    mined_per_parent: std::collections::HashMap<Hash48, u16>,
+    mined_per_height: std::collections::HashMap<u64, u16>,
+    slot_seat_blocks: std::collections::HashMap<(u64, Hash48), u8>,
+    side_tblocks: usize,
+}
+
 pub struct Chain {
     db: Database,
     params: ConsensusParams,
@@ -518,6 +526,7 @@ pub struct Chain {
     genesis: Hash48,
     rejected: RejectCache,
     checkpoints: std::sync::Mutex<Checkpoints>,
+    side_caps: std::sync::Mutex<SideCaps>,
     deferred: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) fail_before_activate: std::sync::atomic::AtomicBool,
@@ -659,6 +668,7 @@ impl Chain {
             genesis: tid,
             rejected: RejectCache::default(),
             checkpoints: std::sync::Mutex::default(),
+            side_caps: std::sync::Mutex::default(),
             deferred: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_before_activate: std::sync::atomic::AtomicBool::new(false),
@@ -1326,24 +1336,42 @@ impl Chain {
         if h.height != expected {
             return Err(ChainError::Height { got: h.height, expected });
         }
-        // Reject side mined blocks anchored at or behind the finalized point (or far behind tip during cold start)
+        // Reject side mined blocks anchored at or behind the finalized point (or far behind tip during cold start),
+        // or flooding siblings / collapsing difficulty via future timestamps on lagged parents,
         // before running expensive PoW/ZK verification or writing to disk.
         const MAX_PRE_FINAL_MINED_LAG: u64 = 64;
+        const MAX_MINED_PER_PARENT: u16 = 8;
+        const MAX_MINED_PER_HEIGHT: u16 = 16;
         let final_entry = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?;
+        let tip_entry = tindex_of(&txn, &tip_w(&txn)?)?;
         if final_entry.mining_height > 0 {
             if h.height <= final_entry.mining_height
                 || !self.is_mined_ancestor(&txn, &final_entry.last_mined, &h.parent)?
             {
                 return Err(ChainError::NotAfterFinal);
             }
-        } else {
-            let tip_entry = tindex_of(&txn, &tip_w(&txn)?)?;
-            if tip_entry.mining_height.saturating_sub(h.height) > MAX_PRE_FINAL_MINED_LAG {
-                return Err(ChainError::NotAfterFinal);
-            }
+        } else if tip_entry.mining_height.saturating_sub(h.height) > MAX_PRE_FINAL_MINED_LAG {
+            return Err(ChainError::NotAfterFinal);
         }
         if h.target != self.next_target_for(&parent)? {
             return Err(ChainError::Target);
+        }
+        let is_side_mined = h.height <= tip_entry.mining_height || h.parent != tip_entry.last_mined;
+        if is_side_mined {
+            if let Some(tip_m) = mindex_w(&txn, &tip_entry.last_mined)? {
+                let side_w = block_work(h.target);
+                let tip_w_work = block_work(tip_m.target);
+                let side_w4 = side_w.checked_add(side_w).and_then(|x| x.checked_add(x));
+                if side_w4.is_some_and(|w4| w4 < tip_w_work) {
+                    return Err(ChainError::NotAfterFinal);
+                }
+            }
+            if let Ok(g) = self.side_caps.lock()
+                && (g.mined_per_parent.get(&h.parent).copied().unwrap_or(0) >= MAX_MINED_PER_PARENT
+                    || g.mined_per_height.get(&h.height).copied().unwrap_or(0) >= MAX_MINED_PER_HEIGHT)
+            {
+                return Err(ChainError::NotAfterFinal);
+            }
         }
         if h.timestamp <= self.median_time_past(&txn, &parent)? {
             return Err(ChainError::TimeTooOld);
@@ -1375,6 +1403,16 @@ impl Chain {
         put(&txn, MINDEX, id.as_bytes(), &m.encode())?;
         put(&txn, VOTEPK, h.vote_key.as_bytes(), entry.vote_pk.as_bytes())?;
         txn.commit().map_err(st)?;
+        if is_side_mined && let Ok(mut g) = self.side_caps.lock() {
+            if g.mined_per_parent.len() > 2_048 {
+                g.mined_per_parent.clear();
+            }
+            if g.mined_per_height.len() > 2_048 {
+                g.mined_per_height.clear();
+            }
+            *g.mined_per_parent.entry(h.parent).or_insert(0) += 1;
+            *g.mined_per_height.entry(h.height).or_insert(0) += 1;
+        }
         Ok(MinedOutcome::Accepted)
     }
 
@@ -1409,8 +1447,25 @@ impl Chain {
         let entry = TIndexEntry { seq: next_seq(&txn)?, ..entry };
         store_tblock(&txn, &id, &encoded, &entry)?;
         let tip_id = tip_w(&txn)?;
+        const MAX_SIDE_TBLOCKS: usize = 256;
+        const MAX_SIDE_CHILDREN_PER_PARENT: usize = 8;
         if self.rank(&txn, &id)? <= self.rank(&txn, &tip_id)? {
+            if children(&txn, &h.parent)?.len() > MAX_SIDE_CHILDREN_PER_PARENT {
+                return Err(ChainError::NotAfterFinal);
+            }
+            if let Ok(g) = self.side_caps.lock()
+                && g.side_tblocks >= MAX_SIDE_TBLOCKS
+            {
+                return Err(ChainError::NotAfterFinal);
+            }
             txn.commit().map_err(st)?;
+            if let Ok(mut g) = self.side_caps.lock() {
+                g.side_tblocks = g.side_tblocks.saturating_add(1);
+                if g.slot_seat_blocks.len() > 4_096 {
+                    g.slot_seat_blocks.clear();
+                }
+                *g.slot_seat_blocks.entry((entry.slot, entry.seat)).or_insert(0) += 1;
+            }
             return Ok(AcceptOutcome::SideChain);
         }
         #[cfg(test)]
@@ -1421,13 +1476,22 @@ impl Chain {
             Activation::Done(disconnected) => {
                 self.advance_final(&txn)?;
                 txn.commit().map_err(st)?;
+                if let Ok(mut g) = self.side_caps.lock() {
+                    if g.slot_seat_blocks.len() > 4_096 {
+                        g.slot_seat_blocks.clear();
+                    }
+                    *g.slot_seat_blocks.entry((entry.slot, entry.seat)).or_insert(0) += 1;
+                    g.side_tblocks = g.side_tblocks.saturating_sub(1);
+                }
                 Ok(AcceptOutcome::NewTip { disconnected })
             }
             Activation::Failed { invalid, err } => {
                 txn.abort().map_err(st)?;
                 let txn = self.begin_write()?;
-                let entry = TIndexEntry { seq: next_seq(&txn)?, ..entry };
-                store_tblock(&txn, &id, &encoded, &entry)?;
+                // Store only the small TINDEX invalid marker — never persist up to 4 MB of invalid block payload in BLOCKS or TCHILDREN.
+                let mut inv_entry = TIndexEntry { seq: next_seq(&txn)?, ..entry };
+                inv_entry.status = Status::Invalid;
+                put(&txn, TINDEX, id.as_bytes(), &inv_entry.encode())?;
                 mark_invalid_in(&txn, &invalid)?;
                 txn.commit().map_err(st)?;
                 Err(err)
@@ -1507,7 +1571,12 @@ impl Chain {
         if !h.verify_leader(&pk, &b.leader_sig) {
             return Err(ChainError::LeaderSig);
         }
-        // Cap valid blocks per (parent, slot, seat) at 2 (sufficient to record equivocation) to prevent sidechain flooding.
+        // Cap valid blocks per (slot, seat) at 2 globally and per parent (sufficient to record equivocation) to prevent sidechain flooding.
+        if let Ok(g) = self.side_caps.lock()
+            && g.slot_seat_blocks.get(&(h.slot, seat.id)).copied().unwrap_or(0) >= 2
+        {
+            return Err(ChainError::Leader);
+        }
         let mut same_slot_seat = 0usize;
         for cid in children(txn, &h.parent)? {
             let ce = tindex_of(txn, &cid)?;

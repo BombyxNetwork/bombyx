@@ -469,11 +469,26 @@ impl Store {
     }
 
     pub fn remove_manifest(&self, hash: &Hash48) -> Result<bool> {
-        let removed_db = self.write(|txn| {
-            let existed = txn.open_table(MANIFESTS).map_err(se)?.remove(hash.as_bytes().as_slice()).map_err(se)?.is_some();
-            Ok(existed)
+        let (removed_db, orphan_blob) = self.write(|txn| {
+            let mut t = txn.open_table(MANIFESTS).map_err(se)?;
+            let prev = t.remove(hash.as_bytes().as_slice()).map_err(se)?.map(|v| StoredManifest::decode(v.value())).transpose()?;
+            let Some(prev) = prev else {
+                return Ok((false, None));
+            };
+            let mut still_referenced = false;
+            for item in t.iter().map_err(se)? {
+                let (_, v) = item.map_err(se)?;
+                if StoredManifest::decode(v.value())?.tokenizer_blob == prev.tokenizer_blob {
+                    still_referenced = true;
+                    break;
+                }
+            }
+            Ok((true, (!still_referenced).then_some(prev.tokenizer_blob)))
         })?;
         let removed_mem = self.gw.remove_community(hash);
+        if let Some(blob) = orphan_blob {
+            let _ = fs::remove_file(self.blob_path(&blob));
+        }
         Ok(removed_db || removed_mem)
     }
 

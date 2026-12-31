@@ -412,7 +412,7 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
             for b in batches {
                 let seq = b["seq"].as_u64().unwrap_or(0);
                 let receipted = b["receipted"] == true;
-                let has_result = b["has_result"] == true;
+                let has_result = b["has_result"] == true || b["result_commitment"].is_string();
                 let deliver_by = b["deliver_by"].as_u64().unwrap_or(0);
                 if seq <= chain_seq || receipted || !has_result || st.mining_height > deliver_by {
                     continue;

@@ -26,6 +26,7 @@ pub mod airdrop {
 
     pub fn claim(ctx: &Ctx, accounts: &mut Claim, index: u32, address: Id, amount: u64, proof: [u8; 48 * MAX_DEPTH]) -> Result {
         let Claim { drop, bits } = accounts;
+        require!(ctx.mining_height() <= drop.expiry, Error::BAD_TIMING);
         require!(index < drop.count && amount > 0 && address != NONE, Error::BAD_ARGUMENT);
         let mut leaf = [0u8; 44];
         put(&mut leaf, 0, &index.to_le_bytes());

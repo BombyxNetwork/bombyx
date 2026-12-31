@@ -102,6 +102,7 @@ pub mod brc1 {
     }
 
     pub fn revoke(ctx: &Ctx, accounts: &mut Revoke, refund_to: Id) -> Result {
+        require!(refund_to != NONE, Error::BAD_ARGUMENT);
         let Revoke { account, allowance: al } = accounts;
         account.allowances = account.allowances.saturating_sub(1);
         al.close_withdraw(&refund_to)?;
@@ -121,6 +122,7 @@ pub mod brc1 {
     }
 
     pub fn close_account(ctx: &Ctx, accounts: &mut CloseAccount, refund_to: Id) -> Result {
+        require!(refund_to != NONE, Error::BAD_ARGUMENT);
         let account = &mut accounts.account;
         require!(account.amount == 0, Brc1Error::NotEmpty);
         require!(account.allowances == 0, Brc1Error::ActiveAllowances);

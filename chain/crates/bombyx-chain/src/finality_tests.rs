@@ -237,7 +237,16 @@ fn evidence_forfeits_unsettled_seats() {
     }
     assert_eq!(n.build(with(vec![bad])).map(|_| ()), Err(ChainError::Evidence(0)));
     n.step(with(vec![ev.clone()])).unwrap();
-    n.step(with(vec![ev])).unwrap();
+    // Replaying an already-slashed offence at a later mining height must be rejected.
+    assert_eq!(n.build(with(vec![ev])).map(|_| ()), Err(ChainError::Evidence(0)));
+    // Future-epoch vote equivocation evidence must be rejected (no committee exists yet).
+    let mut future_a = a;
+    future_a.epoch = 999;
+    let mut future_b = b;
+    future_b.epoch = 999;
+    let (fx, fy) = (n.vote(1, future_a), n.vote(1, future_b));
+    let future_ev = if fx.encode() < fy.encode() { Evidence::Votes(fx, fy) } else { Evidence::Votes(fy, fx) };
+    assert_eq!(n.build(with(vec![future_ev])).map(|_| ()), Err(ChainError::Evidence(0)));
     n.until(40);
     assert!(!n.settled(5));
     assert!(!n.settled(9));

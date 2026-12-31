@@ -62,7 +62,6 @@ pub struct App {
     read_by_ip: IpRateLimiter,
     read_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
-    web_by_miner: Limiter<Address>,
     shares_accepted: AtomicU64,
     shares_rejected: AtomicU64,
     blocks_found: AtomicU64,
@@ -88,7 +87,6 @@ impl App {
             read_by_ip: IpRateLimiter::new(120, 60),
             read_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             by_miner: Limiter::new(l.rate, l.burst),
-            web_by_miner: Limiter::new(wl.rate.saturating_mul(2), wl.burst.saturating_mul(2)),
             shares_accepted: AtomicU64::new(0),
             shares_rejected: AtomicU64::new(0),
             blocks_found: AtomicU64::new(0),
@@ -142,7 +140,7 @@ async fn main_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next: 
 async fn public_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
     if req.method() == Method::GET {
         let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-        if let Some(ip) = forwarded_client_ip(req.headers(), peer)
+        if let Some(ip) = forwarded_client_ip(req.headers(), peer).or_else(|| peer.filter(|ip| !ip.is_loopback()).map(rate_limit_ip))
             && !app.read_by_ip.allow(ip)
         {
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -157,7 +155,7 @@ async fn public_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next
 }
 
 async fn metrics(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
-    if headers.contains_key("x-bombyx-ip") {
+    if headers.contains_key("x-bombyx-ip") || headers.contains_key("x-forwarded-for") {
         return StatusCode::NOT_FOUND.into_response();
     }
     blocking(move || {
@@ -472,10 +470,8 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
             Err(Reject::Duplicate) => return fail(StatusCode::CONFLICT, "duplicate share"),
             Err(Reject::Stale) => return fail(StatusCode::CONFLICT, "stale job"),
         }
-        if !app.web_by_miner.allow(&who) {
-            app.rate_limited.fetch_add(1, Ordering::Relaxed);
-            return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
-        }
+        // Do not charge per-miner limit before PoW/job validation on unauthenticated web_share,
+        // otherwise an attacker can lock out any victim address with dummy requests.
         share_reply(&app, who, worker, &body, t, true)
     })
     .await
@@ -507,6 +503,12 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
         };
         let who = pending.who;
+        if let Err(e) = app.replay.check_capacity(&who, t) {
+            return match e {
+                AuthError::Unauthorized(m) => fail(StatusCode::UNAUTHORIZED, m),
+                AuthError::Busy(m) => fail(StatusCode::SERVICE_UNAVAILABLE, m),
+            };
+        }
         if !app.by_miner.allow(&who) {
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");

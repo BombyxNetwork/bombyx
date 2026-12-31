@@ -206,7 +206,40 @@ impl Core {
             txs.pop();
         }
 
-        let tpl = self.chain.tblock_template(kp.public_key().key_id(), c, mined, txs, aux)?;
+        // Retry without offending transactions if a mempool tx became invalid at the candidate block's
+        // mining height (e.g. an expiring Order action when new mined blocks advance mh), so one bad
+        // mempool tx can never stall block production.
+        let tpl = loop {
+            match self.chain.tblock_template(kp.public_key().key_id(), c, mined.clone(), txs.clone(), aux.clone()) {
+                Ok(tpl) => break tpl,
+                Err(e) => {
+                    let bad_idx = match &e {
+                        ChainError::MissingInput { tx, .. }
+                        | ChainError::Immature { tx }
+                        | ChainError::SaltAuthority { tx }
+                        | ChainError::Locked { tx }
+                        | ChainError::LockedInput { tx, .. }
+                        | ChainError::FeeTooLow { tx }
+                        | ChainError::Order { tx, .. }
+                        | ChainError::AddressMismatch { tx, .. }
+                        | ChainError::BadSignature { tx, .. }
+                        | ChainError::WitnessForm { tx, .. }
+                        | ChainError::InsufficientInputs { tx }
+                        | ChainError::DuplicateOutput { tx }
+                        | ChainError::BadCode { tx, .. } => Some(*tx),
+                        _ => None,
+                    };
+                    if let Some(idx) = bad_idx
+                        && idx < txs.len()
+                    {
+                        self.log(|| format!("produce slot {c}: dropping invalid mempool tx #{idx}: {e}"));
+                        txs.remove(idx);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        };
         #[cfg(feature = "faults")]
         if self.double_propose(&tpl)? {
             return Ok(());

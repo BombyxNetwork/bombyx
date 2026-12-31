@@ -270,9 +270,9 @@ fn ledger_vectors() {
     use bombyx_crypto::{VOTE_PUBLIC_KEY_LEN, VOTE_SIGNATURE_LEN, VotePublicKey, VoteSignature};
 
     for (p, m, t) in [
-        (ConsensusParams::devnet(), "8f13b306698f27d0f4253f2fce2e6f78c24aa27d1440fc22f700f8af647bbd97fab275d33d3c450da6483e3e70e9f2b7", "2253a8f23caae8e05330e5f084d26ec5dc1062d177bbd93fc0df7f557aef7191a2bfac20c0b60e9e64f3697b6d2edb11"),
-        (ConsensusParams::devnet_pouw(), "00a532c28c5d776d4a8314a98fbd862de8594ccede558ce7b81a4aef36aee16a01fdce0e84787062a8be3f112c7b5de3", "c17bb87b162962b259224924f0ba7d7a6f1c300473203da496aa32b08015f3dc7fd26081a204a9867eab88b5dc26059e"),
-        (ConsensusParams::testnet(), "49027e1c42c29dc8da87c2ca409cff4f6d7a7cc5cd1c6ee8bd261c4670bcaec658f4cbf1eceef9ba5f89eb3fba4e6c1a", "1b471cf9ba1efd82b47aa723e5ee526d6ea6555e1d767a806a08f45ff643f76bff50aa309ede4a24b1697368ab3e169f"),
+        (ConsensusParams::devnet(), "8f13b306698f27d0f4253f2fce2e6f78c24aa27d1440fc22f700f8af647bbd97fab275d33d3c450da6483e3e70e9f2b7", "41c275d42cc0eb56904a7831fb101c84fd43388def1156d64dfef9b3903a8cfa4ce667434138fe7216ba6c73a7388dcb"),
+        (ConsensusParams::devnet_pouw(), "00a532c28c5d776d4a8314a98fbd862de8594ccede558ce7b81a4aef36aee16a01fdce0e84787062a8be3f112c7b5de3", "221f8db49fadbf5b91ba72809e899ea4488f04757132ddb7d3c6d588aeee613700580051380e5496cb3f32ed6c6b2c1b"),
+        (ConsensusParams::testnet(), "49027e1c42c29dc8da87c2ca409cff4f6d7a7cc5cd1c6ee8bd261c4670bcaec658f4cbf1eceef9ba5f89eb3fba4e6c1a", "55b6aeade57eee5baba428a9942a779bfe9a3a856a58c3cca17d5065c0dd92919c43a14e2ccff215b845ed978a43031d"),
     ] {
         assert_eq!(crate::genesis_block(&p).id().to_string(), m);
         assert_eq!(genesis_tblock(&p).id().to_string(), t);

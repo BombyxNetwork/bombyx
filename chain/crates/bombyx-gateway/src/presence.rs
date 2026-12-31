@@ -6,6 +6,7 @@ use bombyx_primitives::Hash48;
 
 pub const HEARTBEAT_TTL_SECS: u64 = 90;
 pub const MAX_PROVIDERS: usize = 4096;
+pub const MAX_UNKNOWN_PROVIDERS: usize = 256;
 pub const MAX_WORKERS: u32 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,15 @@ impl Presence {
             return Err(format!("need 1 <= workers <= {MAX_WORKERS} and idle <= workers"));
         }
         let mut m = self.0.lock().map_err(|_| "presence lock poisoned")?;
+        if !known && !m.contains_key(&who) {
+            let unknown_live = m.values().filter(|b| !b.known && live(b, now)).count();
+            if unknown_live >= MAX_UNKNOWN_PROVIDERS {
+                m.retain(|_, b| live(b, now));
+                if m.values().filter(|b| !b.known).count() >= MAX_UNKNOWN_PROVIDERS {
+                    return Err("provider registry is full for unverified providers".into());
+                }
+            }
+        }
         if !m.contains_key(&who) && m.len() >= MAX_PROVIDERS {
             m.retain(|_, b| live(b, now));
             if m.len() >= MAX_PROVIDERS {
@@ -118,10 +128,14 @@ mod tests {
         let p = Presence::default();
         p.beat(a(0), 1, 1, None, true, true, 0).unwrap();
         p.beat(a(1), 1, 1, None, true, false, 0).unwrap();
-        for i in 2..u32::try_from(MAX_PROVIDERS).unwrap() {
+        for i in 2..=u32::try_from(MAX_UNKNOWN_PROVIDERS).unwrap() {
             p.beat(a(i), 1, 1, None, true, false, 1).unwrap();
         }
+        // Unverified providers are capped at MAX_UNKNOWN_PROVIDERS so free keys cannot fill the registry.
         assert!(p.beat(a(u32::MAX), 1, 1, None, true, false, 10).is_err());
+        for i in (u32::try_from(MAX_UNKNOWN_PROVIDERS).unwrap() + 1)..u32::try_from(MAX_PROVIDERS).unwrap() {
+            p.beat(a(i), 1, 1, None, true, true, 1).unwrap();
+        }
         p.beat(a(0), 1, 0, None, true, true, 10).unwrap();
         p.beat(a(u32::MAX - 1), 1, 1, None, true, true, 10).unwrap();
         let now = p.live(10);

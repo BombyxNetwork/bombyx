@@ -468,8 +468,14 @@ impl Chain {
         let mat = self.params.coinbase_maturity;
         match ev {
             Evidence::Votes(a, _) => {
+                if a.link.epoch.saturating_mul(lp.epoch_len) > tip.mining_height {
+                    return Ok(false);
+                }
                 let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
                 if epoch_end.saturating_add(mat) <= tip.mining_height {
+                    return Ok(false);
+                }
+                if !self.committee_seats(&a.link.committee, a.link.epoch)?.is_some_and(|s| s.contains_key(&a.key)) {
                     return Ok(false);
                 }
                 self.needs_slash_r(&txn, ev, tip.mining_height)
@@ -558,15 +564,32 @@ impl Chain {
         let mat = self.params.coinbase_maturity;
         match ev {
             Evidence::Votes(a, _) => {
-                // Reject stale vote equivocation evidence from epochs whose maturity window has already elapsed.
+                // Reject future-epoch, non-committee, or expired vote equivocation evidence.
+                let Some(c) = self.committee(txn, a.link.epoch)? else {
+                    return Ok(None);
+                };
+                if c.id != a.link.committee || !c.seats.contains_key(&a.key) {
+                    return Ok(None);
+                }
                 let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
                 if epoch_end.saturating_add(mat) <= mining_height {
+                    return Ok(None);
+                }
+                if let Some(last_mh) = self.latest_slash_w(txn, &offender)?
+                    && epoch_end <= last_mh
+                {
                     return Ok(None);
                 }
             }
             Evidence::Blocks((hb, _), _) => {
                 // Reject future-slot block equivocation evidence and ancient evidence beyond the active maturity window.
                 if hb.slot > block_slot {
+                    return Ok(None);
+                }
+                if !is_voidable
+                    && let Some(last_mh) = self.latest_slash_w(txn, &offender)?
+                    && self.slot_at_mh_w(txn, last_mh)?.is_none_or(|s| hb.slot <= s)
+                {
                     return Ok(None);
                 }
                 let floor_mh = mining_height.saturating_sub(mat);

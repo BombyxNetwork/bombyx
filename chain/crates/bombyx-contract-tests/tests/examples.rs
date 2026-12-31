@@ -253,17 +253,15 @@ fn auction_bid_outbid_settle_close() {
     exit(&sb.call(&call(p, vec![w(au)], Ix::op(2).0, None), &[alice]), 8);
     sb.env.height = 20;
     exit(&sb.call(&call(p, vec![w(au)], bid(&alice), Some((0, 9_000))), &[alice]), 8);
+    // A forced deposit on the auction PDA must not brick settle or close; dust sweeps to seller on close.
     let rep = sb.call(&call(p, vec![w(au)], Ix::op(2).0, Some((0, 7))), &[alice]);
-    exit(&rep, 9);
-    assert_eq!(rep.appended, vec![(alice, 7)]);
-    let rep = sb.call(&call(p, vec![w(au)], Ix::op(2).0, None), &[user(9)]);
     ok(&rep);
     assert_eq!(rep.appended, vec![(seller, 2_500)]);
     exit(&sb.call(&call(p, vec![w(au)], Ix::op(2).0, None), &[user(9)]), 8);
     exit(&sb.call(&call(p, vec![w(au)], Ix::op(3).0, None), &[bob]), 2);
     let rep = sb.call(&call(p, vec![w(au)], Ix::op(3).0, None), &[seller]);
     ok(&rep);
-    assert_eq!(rep.appended, vec![(seller, deposit)]);
+    assert_eq!(rep.appended, vec![(seller, deposit + 7)]);
     assert!(sb.account(&au).is_none());
 }
 

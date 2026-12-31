@@ -12,9 +12,11 @@ use super::{Core, NodeEvent, now};
 use crate::message::{InvItem, InvKind, MAX_INV, Message};
 
 pub const PENDING_MAX: usize = 64;
-pub const PENDING_PER_PEER: usize = 16;
+pub const PENDING_PER_PEER: usize = 4;
+pub const PENDING_BYTES_PER_PEER: usize = 4 * 1024 * 1024;
 pub const PENDING_TTL: Duration = Duration::from_secs(60);
 pub const PENDING_BYTES: usize = 32 * 1024 * 1024;
+pub const FRONTIER_MAX: usize = 256;
 pub const PARKED_MAX: usize = 32;
 pub const PARKED_PER_PEER: usize = 8;
 pub const PARKED_PEERS_PER_BLOCK: usize = 4;
@@ -80,18 +82,40 @@ impl Pending {
         if self.blocks.contains_key(&id) {
             return;
         }
-        if let Some(peer) = from
-            && self.blocks.values().filter(|v| v.1 == Some(peer)).count() >= PENDING_PER_PEER
-        {
-            return;
-        }
         let size = b.encode().len();
-        let h = b.header.ledger_height;
-        while !self.blocks.is_empty() && (self.blocks.len() >= PENDING_MAX || self.bytes + size > PENDING_BYTES) {
-            let Some((old, oh)) = self.blocks.iter().map(|(k, v)| (*k, v.0.header.ledger_height)).max_by_key(|(_, oh)| *oh) else { break };
-            if oh <= h {
+        if let Some(peer) = from {
+            let (mut peer_count, mut peer_bytes) = (0usize, 0usize);
+            for v in self.blocks.values() {
+                if v.1 == Some(peer) {
+                    peer_count += 1;
+                    peer_bytes += v.2;
+                }
+            }
+            if peer_count >= PENDING_PER_PEER || peer_bytes.saturating_add(size) > PENDING_BYTES_PER_PEER {
                 return;
             }
+        }
+        while !self.blocks.is_empty() && (self.blocks.len() >= PENDING_MAX || self.bytes + size > PENDING_BYTES) {
+            // Evict the oldest entry from the peer with the largest pending footprint (falling back to highest height)
+            // so pinned minimum-height orphans from a single attacker can never starve honest out-of-order blocks.
+            let mut by_peer: HashMap<Option<u64>, (usize, usize)> = HashMap::new();
+            for v in self.blocks.values() {
+                let e = by_peer.entry(v.1).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += v.2;
+            }
+            let victim = self
+                .blocks
+                .iter()
+                .max_by(|(_, a), (_, b)| {
+                    let fa = by_peer[&a.1];
+                    let fb = by_peer[&b.1];
+                    fa.cmp(&fb)
+                        .then_with(|| a.0.header.ledger_height.cmp(&b.0.header.ledger_height))
+                        .then_with(|| b.3.cmp(&a.3))
+                })
+                .map(|(k, _)| *k);
+            let Some(old) = victim else { break };
             if let Some(v) = self.blocks.remove(&old) {
                 self.bytes -= v.2;
             }
@@ -150,6 +174,7 @@ pub(super) struct Gossip {
     m_waiting: HashMap<Hash48, Vec<(Hash48, u64)>>,
     m_waiting_len: usize,
     proofs: HashMap<Hash48, Vec<u8>>,
+    proof_best: HashMap<(u64, Hash48), (u64, usize)>,
     evidence_sent: HashSet<(Hash48, Option<u64>)>,
     next_proof_epoch: u64,
     asked: HashMap<(u64, Hash48, u64), (u64, Instant)>,
@@ -375,7 +400,9 @@ impl Core {
                 self.sh.metrics.blocks_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.sh.metrics.last_block_accept_us.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
                 self.log(|| format!("tblock {} slot {} {id} txs {} accept {elapsed_us} us -> {o:?}", b.header.ledger_height, b.header.slot, b.txs.len()));
-                if let Some(p) = from.and_then(|f| self.peers.get_mut(&f)) {
+                if matches!(o, AcceptOutcome::NewTip { .. })
+                    && let Some(p) = from.and_then(|f| self.peers.get_mut(&f))
+                {
                     p.progress = true;
                     p.last_block = Some(Instant::now());
                     p.best_height = p.best_height.max(b.header.ledger_height);
@@ -402,7 +429,15 @@ impl Core {
                     return r;
                 }
                 let final_h = self.chain.final_block().map(|(_, e)| e.ledger_height).unwrap_or(0);
-                if b.header.ledger_height <= final_h {
+                if b.header.ledger_height <= final_h || b.header.slot > self.slot_now().saturating_add(2) {
+                    return r;
+                }
+                if let Ok(Some(pk)) = self.chain.vote_pk(&b.header.leader_key)
+                    && !b.header.verify_leader(&pk, &b.leader_sig)
+                {
+                    if let Some(f) = from {
+                        self.ban(f, "invalid leader signature on orphan tblock");
+                    }
                     return r;
                 }
                 let missing = self.missing_mined(&b);
@@ -479,6 +514,9 @@ impl Core {
             Ok(MinedOutcome::Accepted) => {
                 self.log(|| format!("mined {} {id}", e.header.height));
                 self.gossip.frontier.insert((e.header.height, id));
+                while self.gossip.frontier.len() > FRONTIER_MAX {
+                    self.gossip.frontier.pop_first();
+                }
                 self.announce(InvItem { kind: InvKind::Mined, id }, from);
                 if let Some(children) = self.gossip.m_waiting.remove(&id) {
                     self.gossip.m_waiting_len -= children.len();
@@ -958,6 +996,19 @@ impl Core {
             }
             return;
         }
+        // Check already-finalized & per-(epoch, source) dedup BEFORE expensive ML-DSA-44 signature verification
+        // to prevent combinatorial subset CPU DoS on historical FinalProofs.
+        if let Ok((fid, fe)) = self.chain.final_block()
+            && fe.mining_height >= epoch_end
+            && self.chain.is_descendant(&source, &fid).unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(&(best_w, best_sigs)) = self.gossip.proof_best.get(&(l.epoch, source))
+            && (best_w >= lp.final_threshold || proof.sigs.len() <= best_sigs)
+        {
+            return;
+        }
         let weight = match self.proof_weight(&proof) {
             Ok(Some(w)) => w,
             Ok(None) => return,
@@ -969,14 +1020,10 @@ impl Core {
             }
             return;
         }
-        // Ignore proofs for epochs already superseded on our finalized chain unless conflicting with our finalized block.
-        if let Ok((fid, fe)) = self.chain.final_block()
-            && fe.mining_height >= epoch_end
-            && self.chain.is_descendant(&source, &fid).unwrap_or(false)
-        {
-            self.gossip.proofs.insert(id, proof.encode());
-            return;
+        if self.gossip.proof_best.len() >= 1_024 {
+            self.gossip.proof_best.clear();
         }
+        self.gossip.proof_best.insert((l.epoch, source), (weight, proof.sigs.len()));
         let deep = self.chain.reaches_depth(&source, lp.relaxed_depth).unwrap_or(false);
         let old = self.tip_id();
         let bytes = proof.encode();
@@ -1042,10 +1089,6 @@ impl Core {
             Evidence::Votes(a, _) => (offender, Some(a.link.epoch)),
             Evidence::Blocks((h, _), _) => (offender, Some(h.slot)),
         };
-        if self.gossip.evidence_sent.contains(&scope) || !self.chain.evidence_useful(&ev).unwrap_or(false) {
-            return;
-        }
-        let Ok(Some(pk)) = self.chain.vote_pk(&offender) else { return };
         if let Evidence::Votes(a, _) = &ev {
             match self.pool.committee_seats(&self.chain, &a.link.committee, a.link.epoch) {
                 Ok(Some(s)) if s.contains_key(&a.key) => {}
@@ -1053,6 +1096,10 @@ impl Core {
                 _ => return,
             }
         }
+        if self.gossip.evidence_sent.contains(&scope) || !self.chain.evidence_useful(&ev).unwrap_or(false) {
+            return;
+        }
+        let Ok(Some(pk)) = self.chain.vote_pk(&offender) else { return };
         if !ev.verify(&self.chain.params().chain_id, &pk) {
             return self.ban(peer, "invalid evidence");
         }

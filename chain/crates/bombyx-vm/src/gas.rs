@@ -28,5 +28,6 @@ pub fn operator_costs() -> OperatorCost {
 }
 
 pub fn dynamic_costs() -> CustomFuelCosts {
-    CustomFuelCosts { bytes_copied_per_fuel: 64, fuel_per_bytes_translated: 1, fuel_per_bytes_validated: 1 }
+    // 65_536 / 4 == 16_384 == MEM_PAGE, so wasmi charges dynamic memory.grow synchronously before allocating.
+    CustomFuelCosts { bytes_copied_per_fuel: 4, fuel_per_bytes_translated: 1, fuel_per_bytes_validated: 1 }
 }
