@@ -3,7 +3,7 @@
 use bombyx_contract_tests::{Address, Failure, Hash32, Ix, Report, Sandbox, call, events, min_balance, pda_of, r, standard, user, w};
 
 const MINT_LEN: usize = 42;
-const ACCT_LEN: usize = 73;
+const ACCT_LEN: usize = 77;
 const META_LEN: usize = 310;
 const ALLOW_LEN: usize = 105;
 const NONE: Hash32 = Hash32([0; 32]);
@@ -81,7 +81,7 @@ impl T {
     fn approve(&mut self, owner: &Address, acct: Hash32, spender: &Hash32, expected: u64, amount: u64) -> Report {
         let al = self.allow_of(&acct, spender);
         let dep = self.sb.account(&al).is_none().then_some((1, min_balance(ALLOW_LEN)));
-        self.sb.call(&call(self.p, vec![r(acct), w(al)], Ix::op(9).id(spender).u64(expected).u64(amount).0, dep), &[*owner])
+        self.sb.call(&call(self.p, vec![w(acct), w(al)], Ix::op(9).id(spender).u64(expected).u64(amount).0, dep), &[*owner])
     }
 
     fn u64_at(&self, id: &Hash32, off: usize) -> u64 {
@@ -238,7 +238,7 @@ fn brc1_allowance() {
     ok(&t.approve(&alice, a, &bob.0, 70, 10));
     assert_eq!(t.u64_at(&al, 97), 10);
     let al_c = t.allow_of(&a, &carol.0);
-    exit(&t.sb.call(&call(t.p, vec![r(a), w(al)], Ix::op(9).id(&carol.0).u64(10).u64(1).0, None), &[alice]), 3);
+    exit(&t.sb.call(&call(t.p, vec![w(a), w(al)], Ix::op(9).id(&carol.0).u64(10).u64(1).0, None), &[alice]), 3);
     assert!(t.sb.account(&al_c).is_none());
 
     let gold = t.init_mint(b"GOLD", 0);
@@ -249,8 +249,9 @@ fn brc1_allowance() {
     assert_eq!((t.amount(&a), t.supply(), t.u64_at(&al, 97)), (966, 996, 6));
 
     let refund = user(8);
-    exit(&t.sb.call(&call(t.p, vec![w(al)], Ix::op(10).id(&refund.0).0, None), &[bob]), 2);
-    let rep = t.sb.call(&call(t.p, vec![w(al)], Ix::op(10).id(&refund.0).0, None), &[alice]);
+    exit(&t.sb.call(&call(t.p, vec![w(a), w(al)], Ix::op(10).id(&refund.0).0, None), &[bob]), 2);
+    exit(&t.sb.call(&call(t.p, vec![w(b), w(al)], Ix::op(10).id(&refund.0).0, None), &[alice]), 3);
+    let rep = t.sb.call(&call(t.p, vec![w(a), w(al)], Ix::op(10).id(&refund.0).0, None), &[alice]);
     ok(&rep);
     assert_eq!(rep.appended, vec![(refund, min_balance(ALLOW_LEN))]);
     assert_eq!(events(&rep, "approve"), vec![cat(&[a.as_bytes(), bob.0.as_bytes(), &0u64.to_le_bytes()]).as_slice()]);
@@ -261,17 +262,24 @@ fn brc1_allowance() {
 }
 
 #[test]
-fn brc1_allowance_survives_account_close_for_revoke() {
+fn brc1_close_account_requires_revoking_active_allowances() {
     let mut t = T::new();
     let (alice, bob) = (user(2), user(3));
     let a = t.open(&alice);
     ok(&t.approve(&alice, a, &bob.0, 0, 5));
     let al = t.allow_of(&a, &bob.0);
-    ok(&t.sb.call(&call(t.p, vec![w(a)], Ix::op(13).id(&alice.0).0, None), &[alice]));
-    assert!(t.sb.account(&a).is_none());
-    let rep = t.sb.call(&call(t.p, vec![w(al)], Ix::op(10).id(&alice.0).0, None), &[alice]);
+    // Closing while an allowance exists is rejected (ActiveAllowances = 103), preventing stale allowance resurrection.
+    exit(&t.sb.call(&call(t.p, vec![w(a)], Ix::op(13).id(&alice.0).0, None), &[alice]), 103);
+    assert!(t.sb.account(&a).is_some());
+    // Revoking decrements the counter and refunds the allowance rent.
+    let rep = t.sb.call(&call(t.p, vec![w(a), w(al)], Ix::op(10).id(&alice.0).0, None), &[alice]);
     ok(&rep);
     assert_eq!(rep.appended, vec![(alice, min_balance(ALLOW_LEN))]);
+    // Now the account can close cleanly.
+    let rep = t.sb.call(&call(t.p, vec![w(a)], Ix::op(13).id(&alice.0).0, None), &[alice]);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(alice, min_balance(ACCT_LEN))]);
+    assert!(t.sb.account(&a).is_none());
 }
 
 #[test]
@@ -343,7 +351,7 @@ fn brc1_deposit_on_unowned_account_is_claimed() {
     let a = t.open(&alice);
     let al = t.allow_of(&a, &bob.0);
     t.sb.airdrop(al, 7);
-    let rep = t.sb.call(&call(t.p, vec![r(a), w(al)], Ix::op(9).id(&bob.0).u64(0).u64(3).0, Some((1, min_balance(ALLOW_LEN)))), &[alice]);
+    let rep = t.sb.call(&call(t.p, vec![w(a), w(al)], Ix::op(9).id(&bob.0).u64(0).u64(3).0, Some((1, min_balance(ALLOW_LEN)))), &[alice]);
     ok(&rep);
     let acc = t.sb.account(&al).unwrap();
     assert_eq!((acc.owner, acc.balance), (t.p, min_balance(ALLOW_LEN) + 7));

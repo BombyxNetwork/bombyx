@@ -2,7 +2,7 @@
 
 use bombyx_contract_tests::{Address, Failure, Hash32, Ix, Report, Sandbox, call, events, min_balance, pda_of, r, standard, user, w};
 
-const PROP_LEN: usize = 187;
+const PROP_LEN: usize = 219;
 const NONE: Hash32 = Hash32([0; 32]);
 
 fn ok(rep: &Report) {
@@ -68,11 +68,16 @@ impl M {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn propose_full(&mut self, v: Hash32, who: &Address, action: u8, program: &Hash32, from: &Hash32, to: &Hash32, amount: u64, expiry: u64) -> (Hash32, Report) {
+    fn propose_with_refund(&mut self, v: Hash32, who: &Address, refund_to: &Hash32, action: u8, program: &Hash32, from: &Hash32, to: &Hash32, amount: u64, expiry: u64) -> (Hash32, Report) {
         let prop = self.prop_id(&v, self.seq(&v));
-        let ix = Ix::op(2).id(&who.0).u8(action).id(program).id(from).id(to).u64(amount).u64(expiry);
+        let ix = Ix::op(2).id(&who.0).id(refund_to).u8(action).id(program).id(from).id(to).u64(amount).u64(expiry);
         let rep = self.sb.call(&call(self.p, vec![w(v), w(prop)], ix.0, Some((1, min_balance(PROP_LEN)))), &[*who]);
         (prop, rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_full(&mut self, v: Hash32, who: &Address, action: u8, program: &Hash32, from: &Hash32, to: &Hash32, amount: u64, expiry: u64) -> (Hash32, Report) {
+        self.propose_with_refund(v, who, &who.0, action, program, from, to, amount, expiry)
     }
 
     fn propose_withdraw(&mut self, amount: u64) -> Hash32 {
@@ -129,7 +134,7 @@ fn multisig_withdraw_flow_2_of_3() {
     let prop = s.propose_withdraw(300_000);
     assert_eq!(s.seq(&s.v), 1);
     let pd = s.sb.account(&prop).unwrap().data.clone();
-    assert_eq!((pd[0], pd[81], pd[82]), (b'P', 0b001, 0));
+    assert_eq!((pd[0], pd[113], pd[114]), (b'P', 0b001, 0));
     exit(&s.execute(prop, vec![]), 103);
     let m1 = s.m[1];
     let rep = s.vote(3, prop, &m1);
@@ -165,7 +170,7 @@ fn multisig_votes_and_timing() {
     assert_eq!(*events(&rep, "unapprov")[0].last().unwrap(), 1);
     exit(&s.execute(prop, vec![]), 103);
     ok(&s.vote(3, prop, &m2));
-    assert_eq!(s.sb.account(&prop).unwrap().data[81], 0b101);
+    assert_eq!(s.sb.account(&prop).unwrap().data[113], 0b101);
 
     s.sb.env.height = 101;
     exit(&s.vote(3, prop, &m1), 8);
@@ -200,9 +205,10 @@ fn multisig_propose_rules() {
     exit(&bad(&mut s, &m0, 0, &NONE, &NONE, &NONE, 1, 100), 9);
     exit(&bad(&mut s, &m0, 0, &NONE, &NONE, &to, 0, 100), 9);
     exit(&bad(&mut s, &m0, 0, &NONE, &NONE, &to, 1, 10), 9);
+    exit(&s.propose_with_refund(v, &m0, &NONE, 0, &NONE, &NONE, &to, 1, 100).1, 9);
     assert_eq!(s.seq(&v), 0);
     let wrong = s.prop_id(&v, 5);
-    let ix = Ix::op(2).id(&m0.0).u8(0).id(&NONE).id(&NONE).id(&to).u64(1).u64(100);
+    let ix = Ix::op(2).id(&m0.0).id(&m0.0).u8(0).id(&NONE).id(&NONE).id(&to).u64(1).u64(100);
     let rep = s.sb.call(&call(s.p, vec![w(v), w(wrong)], ix.0, Some((1, min_balance(PROP_LEN)))), &[m0]);
     assert!(matches!(rep.failure, Some(Failure::Access(_))), "{:?}", rep.failure);
     assert_eq!(s.seq(&v), 0);
@@ -241,7 +247,7 @@ fn multisig_create_rules() {
     exit(&s8.execute(prop, vec![]), 103);
     let m7 = s8.m[7];
     ok(&s8.vote(3, prop, &m7));
-    assert_eq!(s8.sb.account(&prop).unwrap().data[81], 0xff);
+    assert_eq!(s8.sb.account(&prop).unwrap().data[113], 0xff);
     ok(&s8.execute(prop, vec![]));
 }
 
@@ -386,4 +392,22 @@ fn multisig_config_rules() {
     let mut s8 = M::new(1, 8);
     let m = s8.m[0];
     exit(&s8.config(&m, &NONE, &user(20).0, 1).1, 9);
+}
+
+#[test]
+fn multisig_refund_to_routes_proposal_rent() {
+    let mut s = M::new(1, 2);
+    let (m0, refund) = (s.m[0], user(8));
+    let v = s.v;
+    let (p1, rep) = s.propose_with_refund(v, &m0, &refund.0, 0, &NONE, &NONE, &user(7).0, 100, 100);
+    ok(&rep);
+    let rep = s.execute(p1, vec![]);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(user(7), 100), (refund, min_balance(PROP_LEN))]);
+
+    let (p2, rep) = s.propose_with_refund(v, &m0, &refund.0, 0, &NONE, &NONE, &user(7).0, 100, 100);
+    ok(&rep);
+    let rep = s.cancel(p2, &m0);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(refund, min_balance(PROP_LEN))]);
 }

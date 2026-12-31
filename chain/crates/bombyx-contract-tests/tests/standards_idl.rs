@@ -17,7 +17,7 @@ fn check(name: &str, instructions: usize, events: usize, errors: usize) {
 
 #[test]
 fn brc1_idl_frozen() {
-    check("brc1", 14, 7, 3);
+    check("brc1", 14, 7, 4);
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn escrow_idl_frozen() {
 
 #[test]
 fn airdrop_idl_frozen() {
-    check("airdrop", 4, 4, 2);
+    check("airdrop", 5, 5, 2);
 }
 
 #[test]

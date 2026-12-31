@@ -10,7 +10,7 @@ Standard contracts are ordinary v1 programs. They do not change consensus or the
 - See `contract-idl.md` for instruction encoding, IDL, and event formats.
 - Seeds are listed in order, separated by `‖`. An ID is one 32-byte seed.
 - The storage deposit is `min_balance(len) = (400 + len) × 1,000` atom. A Call has only one deposit target. To create multiple accounts, deposit into the first account; the program uses `transfer` within the same call to fund subsequent accounts.
-- **Signer inheritance**: during CPI, the callee sees all of the caller's signers, plus signers that the caller proves with PDA seeds. Calling an untrusted program therefore grants it the authority of the transaction's signers. These contracts only invoke programs recorded in account data and selected by the user.
+- **Signer inheritance**: during CPI, the callee sees the original transaction signers plus signers that the immediate caller proves with PDA seeds (parent-derived PDA signers are not re-forwarded across a second CPI hop). Calling an untrusted program therefore grants it the authority of the transaction's signers. These contracts only invoke programs recorded in account data and selected by the user.
 - Closing an account always pays its deposit to an **address** through `withdraw` (`close_withdraw`). If the address is a PDA, no one can spend the output. Callers must pass an address backed by a real key.
 
 ## 2. BRC-1 fungible tokens
@@ -22,19 +22,18 @@ Amounts use `u64`, with at most 18 decimal places, as in SPL Token. Mint and hol
 | Account | Seeds | Length | Layout (offsets) |
 |---|---|---|---|
 | Mint | `"mint" ‖ creator ‖ tag(≤32)` | 42 | `'M'`@0 ‖ mint authority:32@1 ‖ supply:u64@33 ‖ decimals:u8@41 |
-| Holding | `"acct" ‖ mint ‖ holder` | 73 | `'A'`@0 ‖ mint:32@1 ‖ holder:32@33 ‖ amount:u64@65 |
+| Holding | `"acct" ‖ mint ‖ holder` | 77 | `'A'`@0 ‖ mint:32@1 ‖ holder:32@33 ‖ amount:u64@65 ‖ allowances:u32@73 |
 | Metadata | `"meta" ‖ mint` | 310 | `'D'`@0 ‖ mint:32@1 ‖ metadata authority:32@33 ‖ name len:u8@65 + 32@66 ‖ symbol len:u8@98 + 10@99 ‖ URI len:u8@109 + 200@110 |
 | Allowance | `"allow" ‖ holding_account ‖ delegate` | 105 | `'L'`@0 ‖ holding account:32@1 ‖ holder:32@33 ‖ delegate:32@65 ‖ allowance:u64@97 |
 
 - The creator is the mint authority at creation. The authority can later be transferred or renounced; the mint ID remains unchanged.
 - Unused bytes in string fields must be 0. A `len` that exceeds capacity returns `BAD_INSTRUCTION`; the macro's `bytes(N)` enforces this limit.
-- The allowance account records the holder so that the holder can revoke it and recover its deposit after the holding account is closed.
-- Closing a holding account does not revoke its allowances. A holding account reopened at the same ID is spendable by them again; revoke before closing.
+- Each holding account tracks its active allowance count (`allowances`); closing a holding account while any allowance remains active fails with `ACTIVE_ALLOWANCES`, preventing stale allowances from reviving when the same ID is reopened.
 - Invariant: supply = the sum of amounts in all holding accounts for that mint.
 
 ### 2.2 Instructions
 
-“X signs” means `ctx.require_signer(X)`; otherwise, return `MISSING_SIGNER`. “Validate that holding account a belongs to mint m” means that a is owned by this program, has length 73, starts with `'A'`, and has its mint field set to m's ID; otherwise, return `WRONG_ACCOUNT`. All amount arguments must be > 0, otherwise `BAD_ARGUMENT`; the only exceptions are `expected` and `amount` in `approve`, which can be 0. All additions and subtractions use checked arithmetic (`OVERFLOW` / `INSUFFICIENT`).
+“X signs” means `ctx.require_signer(X)`; otherwise, return `MISSING_SIGNER`. “Validate that holding account a belongs to mint m” means that a is owned by this program, has length 77, starts with `'A'`, and has its mint field set to m's ID; otherwise, return `WRONG_ACCOUNT`. All amount arguments must be > 0, otherwise `BAD_ARGUMENT`; the only exceptions are `expected` and `amount` in `approve`, which can be 0. All additions and subtractions use checked arithmetic (`OVERFLOW` / `INSUFFICIENT`).
 
 | Tag | Instruction | Accounts | Arguments | Rules |
 |---|---|---|---|---|
@@ -47,11 +46,11 @@ Amounts use `u64`, with at most 18 decimal places, as in SPL Token. Mint and hol
 | 6 | `init_metadata` | mint, metadata (writable) | `name:bytes(32)`, `symbol:bytes(10)`, `uri:bytes(200)` | The mint authority is not 0³² and signs; metadata authority := current mint authority |
 | 7 | `update_metadata` | metadata (writable) | Same as above | The metadata authority is not 0³² and signs; replace all fields |
 | 8 | `set_metadata_authority` | metadata (writable) | `new_authority:id` | Same as 5 |
-| 9 | `approve` | holding, allowance (writable) | `spender:id`, `expected:u64`, `amount:u64` | The holder signs. If the allowance account is not owned by this program—either absent or an ownerless account created by a deposit—create it from the seeds and require expected = 0. Otherwise, the current allowance must equal expected, or return `ALLOWANCE_CHANGED`. New allowance can be 0 |
-| 10 | `revoke` | allowance (writable) | `refund_to:id` | The recorded holder signs; close the account and pay its deposit to the recipient address |
+| 9 | `approve` | holding (writable), allowance (writable) | `spender:id`, `expected:u64`, `amount:u64` | The holder signs. If the allowance account is not owned by this program—either absent or an ownerless account created by a deposit—create it from the seeds, require expected = 0, and increment holding `allowances`. Otherwise, the current allowance must equal expected, or return `ALLOWANCE_CHANGED`. New allowance can be 0 |
+| 10 | `revoke` | holding (writable), allowance (writable) | `refund_to:id` | Allowance belongs to holding and the recorded holder signs; decrement holding `allowances`, close the allowance account, and pay its deposit to the recipient address |
 | 11 | `transfer_from` | allowance (writable), from (writable), to (writable) | `amount:u64` | The delegate signs; allowance's holding account = from; allowance −= amount; the source and destination use the same mint |
 | 12 | `burn_from` | allowance (writable), mint (writable), from (writable) | `amount:u64` | Same as 11; also reduce the supply |
-| 13 | `close_account` | holding (writable) | `refund_to:id` | The holder signs; amount = 0, otherwise return `NOT_EMPTY`; pay the deposit to the recipient address |
+| 13 | `close_account` | holding (writable) | `refund_to:id` | The holder signs; amount = 0 (otherwise `NOT_EMPTY`) and `allowances` = 0 (otherwise `ACTIVE_ALLOWANCES`); pay the deposit to the recipient address |
 
 - The expected current allowance in `approve` implements compare-and-set. It prevents the ERC-20 front-running case in which a delegate spends N before an allowance changes from N to M, then spends M as well.
 - Holders and delegates can be PDAs, with their owning programs proving signatures through CPI. Multisig and escrow use this mechanism to compose contracts.
@@ -74,6 +73,7 @@ Amounts use `u64`, with at most 18 decimal places, as in SPL Token. Mint and hol
 | `RENOUNCED` | 100 — Authority has been renounced |
 | `ALLOWANCE_CHANGED` | 101 — Current allowance differs from the expected value |
 | `NOT_EMPTY` | 102 — Closing a nonempty holding account |
+| `ACTIVE_ALLOWANCES` | 103 — Closing a holding account that still has active allowances |
 
 ## 3. Multisig vault
 
@@ -84,7 +84,7 @@ The vault is m-of-n, with at most 8 members. Members and threshold change only t
 | Account | Seeds | Length | Layout |
 |---|---|---|---|
 | Vault | `"msig" ‖ creator ‖ tag(≤32)` | 84 + 32n | `'V'`@0 ‖ threshold:u8@1 ‖ n:u8@2 ‖ next sequence:u64@3 ‖ tag len:u8@11 + 32@12 ‖ creator:32@44 ‖ since:u64@76 ‖ members:32×n@84 |
-| Proposal | `"prop" ‖ vault ‖ sequence:u64(8 bytes)` | 187 | `'P'`@0 ‖ vault:32@1 ‖ sequence:u64@33 ‖ proposer:32@41 ‖ expiry height:u64@73 ‖ approval bitmap:u8@81 ‖ action:u8@82 ‖ program:32@83 ‖ from:32@115 ‖ to:32@147 ‖ amount:u64@179 |
+| Proposal | `"prop" ‖ vault ‖ sequence:u64(8 bytes)` | 219 | `'P'`@0 ‖ vault:32@1 ‖ sequence:u64@33 ‖ proposer:32@41 ‖ refund_to:32@73 ‖ expiry height:u64@105 ‖ approval bitmap:u8@113 ‖ action:u8@114 ‖ program:32@115 ‖ from:32@147 ‖ to:32@179 ‖ amount:u64@211 |
 
 - The creator is member 0 at creation and may later be removed. The vault stores creator and tag so it can sign as the vault PDA during execution.
 - Proposals with sequence < `since` are stale: they cannot be approved or executed, and anyone can cancel them.
@@ -99,17 +99,17 @@ The vault is m-of-n, with at most 8 members. Members and threshold change only t
 |---|---|---|---|---|
 | 0 | `create` | vault (writable) | `tag:bytes(32)`, `threshold:u8`, `n:u8`, `members:array(256)` | Member 0 signs; 1 ≤ threshold ≤ n ≤ 8; members are distinct and ≠ 0³²; bytes of `members` from offset 32n onward must all be 0; deposit → vault |
 | 1 | `deposit` | vault (writable) | – | Checks only that the account is a vault; BOMX comes from this call's deposit |
-| 2 | `propose` | vault (writable), proposal (writable) | `proposer:id`, `action:u8`, `program:id`, `from:id`, `to:id`, `amount:u64`, `expiry:u64` | The proposer is a member and signs; amount > 0; expiry > current height; actions 0 and 1 require `to` ≠ 0³²; action 2 is checked as above; create the proposal PDA using the vault's current next sequence, then increment the sequence by 1; the proposer automatically approves; direct the deposit to the proposal |
+| 2 | `propose` | vault (writable), proposal (writable) | `proposer:id`, `refund_to:id`, `action:u8`, `program:id`, `from:id`, `to:id`, `amount:u64`, `expiry:u64` | The proposer is a member and signs; `refund_to` ≠ 0³²; amount > 0; expiry > current height; actions 0 and 1 require `to` ≠ 0³²; action 2 is checked as above; create the proposal PDA using the vault's current next sequence, then increment the sequence by 1; the proposer automatically approves; direct the deposit to the proposal |
 | 3 | `approve` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; not stale; the member has not already approved, otherwise return `ALREADY_APPROVED` |
 | 4 | `unapprove` | vault, proposal (writable) | `member:id` | The member signs; not past expiry; not stale; the member has approved, otherwise return `NOT_APPROVED` |
-| 5 | `execute` | vault (writable), proposal (writable); action 1 also requires program, from (writable), to (writable) | – | Current height ≤ expiry; not stale; approval count ≥ threshold, otherwise return `BELOW_THRESHOLD`; the additional account IDs match the proposal; execute the action, then close the proposal and pay its deposit to the proposer |
-| 6 | `cancel` | vault, proposal (writable) | – | The proposer signs, or anyone can cancel when current height > expiry or the proposal is stale; close the proposal and pay its deposit to the proposer |
+| 5 | `execute` | vault (writable), proposal (writable); action 1 also requires program, from (writable), to (writable) | – | Current height ≤ expiry; not stale; approval count ≥ threshold, otherwise return `BELOW_THRESHOLD`; the additional account IDs match the proposal; execute the action, then close the proposal and pay its deposit to `refund_to` |
+| 6 | `cancel` | vault, proposal (writable) | – | The proposer signs, or anyone can cancel when current height > expiry or the proposal is stale; close the proposal and pay its deposit to `refund_to` |
 
 - “Not past expiry” means current height ≤ expiry height. A member is one of the first n entries in the vault's member list; otherwise, return `NOT_MEMBER`.
 - The proposal must belong to the vault: its vault field equals the vault ID, and its ID equals the PDA derived from the sequence. Otherwise, return `WRONG_ACCOUNT`.
 - The sequence only increases; closed proposal IDs are never recreated.
 - After a withdrawal, the vault balance must remain at least equal to its storage deposit. Otherwise, the entire call fails at the executor's final check.
-- If the proposer is a PDA, the proposal deposit is refunded to an output no one can spend. Members should be key-backed addresses.
+- Proposal rent is refunded to the explicit `refund_to` address rather than hardcoded to the proposer, allowing PDA members to propose safely.
 
 ### 3.3 Events and errors
 
@@ -139,8 +139,8 @@ A maker locks BRC-1 token A in exchange for a specified amount of token B or BOM
 
 | Account | Seeds | Length | Layout |
 |---|---|---|---|
-| Offer | `"offer" ‖ maker ‖ tag(≤32)` (this program) | 187 | `'O'`@0 ‖ maker:32@1 ‖ token program:32@33 ‖ give mint:32@65 ‖ give amount:u64@97 ‖ want kind:u8@105 ‖ want mint:32@106 ‖ want amount:u64@138 ‖ expiry height:u64@146 ‖ tag len:u8@154 + 32@155 |
-| Escrow holding | BRC-1 holding account `"acct" ‖ give_mint ‖ offer` (token program PDA) | 73 | BRC-1 §2.1, holder = offer |
+| Offer | `"offer" ‖ maker ‖ tag(≤32)` (this program) | 219 | `'O'`@0 ‖ maker:32@1 ‖ refund_to:32@33 ‖ token program:32@65 ‖ give mint:32@97 ‖ give amount:u64@129 ‖ want kind:u8@137 ‖ want mint:32@138 ‖ want amount:u64@170 ‖ expiry height:u64@178 ‖ tag len:u8@186 + 32@187 |
+| Escrow holding | BRC-1 holding account `"acct" ‖ give_mint ‖ offer` (token program PDA) | 77 | BRC-1 §2.1, holder = offer |
 
 - Want kind 0 means BOMX and requires want mint to be 0³²; 1 means token B under the same token program.
 - Expiry height 0 means no expiry.
@@ -153,20 +153,20 @@ A maker locks BRC-1 token A in exchange for a specified amount of token B or BOM
 
 | Tag | Instruction | Accounts | Arguments | Rules |
 |---|---|---|---|---|
-| 0 | `create` | offer (writable), token program, give mint, escrow holding (writable), maker source (writable) | `tag:bytes(32)`, `maker:id`, `give_amount:u64`, `want_kind:u8`, `want_mint:id`, `want_amount:u64`, `expiry:u64` | The maker signs; amounts > 0; expiry = 0 or > current height; create the offer PDA and direct the deposit to the offer, requiring at least `min_balance(187) + min_balance(73)` = 1,060,000 atom. If the escrow holding account does not exist, invoke `init_account(give_mint, escrow_holding; offer)` through CPI and transfer `min_balance(73)` from the offer to it. If it already belongs to the token program, validate and reuse it to prevent front-running creation. Invoke `transfer(maker_source, escrow_holding, give_amount)` through CPI with the inherited maker signature. Finally, withdraw the portion of the offer's balance above `min_balance(187)` to the maker. Otherwise, when reusing an account, `take` would count its extra holding deposit as a BOMX payment |
-| 1 | `take` | offer (writable), token program, escrow holding (writable), taker destination (writable); kind 1 also requires taker source (writable), maker destination (writable) | `give_amount:u64`, `want_amount:u64` | The terms the taker saw: want amount must equal the offer's, and the escrow holding must hold at least give amount, otherwise `TERMS_CHANGED`. Not past expiry. Kind 0: offer balance − `min_balance(187)` ≥ want amount; BOMX enters the offer through this call's deposit, otherwise `INSUFFICIENT`. Kind 1: validate that maker destination belongs to want mint, then invoke `transfer(taker_source, maker_destination, want_amount)` through CPI. Then settle as below |
+| 0 | `create` | offer (writable), token program, give mint, escrow holding (writable), maker source (writable) | `tag:bytes(32)`, `maker:id`, `refund_to:id`, `give_amount:u64`, `want_kind:u8`, `want_mint:id`, `want_amount:u64`, `expiry:u64` | The maker signs; `refund_to` ≠ 0³²; amounts > 0; expiry = 0 or > current height; create the offer PDA and direct the deposit to the offer, requiring at least `min_balance(219) + min_balance(77)` = 1,096,000 atom. If the escrow holding account does not exist, invoke `init_account(give_mint, escrow_holding; offer)` through CPI and transfer `min_balance(77)` from the offer to it. If it already belongs to the token program, validate and reuse it to prevent front-running creation. Invoke `transfer(maker_source, escrow_holding, give_amount)` through CPI with the inherited maker signature. Finally, withdraw the portion of the offer's balance above `min_balance(219)` to `refund_to`. Otherwise, when reusing an account, `take` would count its extra holding deposit as a BOMX payment |
+| 1 | `take` | offer (writable), token program, escrow holding (writable), taker destination (writable); kind 1 also requires taker source (writable), maker destination (writable) | `give_amount:u64`, `want_amount:u64` | The terms the taker saw: want amount must equal the offer's, and the escrow holding must hold at least give amount, otherwise `TERMS_CHANGED`. Not past expiry. Kind 0: offer balance − `min_balance(219)` ≥ want amount; BOMX enters the offer through this call's deposit, otherwise `INSUFFICIENT`. Kind 1: validate that maker destination belongs to want mint, then invoke `transfer(taker_source, maker_destination, want_amount)` through CPI. Then settle as below |
 | 2 | `cancel` | offer (writable), token program, escrow holding (writable), maker destination (writable) | – | The maker signs, or anyone can cancel if expiry ≠ 0 and current height > expiry; validate that maker destination belongs to give mint; settle to maker destination |
 
 **Settlement**: `take` settles to taker destination; `cancel` settles to maker destination.
 
 1. Validate escrow holding and read its **entire current amount** q, which must be at least give amount. Include tokens transferred in by others; otherwise, the holding account cannot be closed and the escrow remains locked.
 2. Sign as the offer PDA and invoke `transfer(escrow_holding, destination, q)` through CPI.
-3. Sign as the offer PDA and invoke `close_account(escrow_holding; maker)` through CPI, paying the deposit to the maker's address.
-4. Run `close_withdraw(maker)` on the offer, paying its entire balance to the maker's address: the deposit, the kind 0 payment, and funds transferred in by others.
+3. Sign as the offer PDA and invoke `close_account(escrow_holding; refund_to)` through CPI, paying the deposit to `refund_to`.
+4. Run `close_withdraw(refund_to)` on the offer, paying its entire balance to `refund_to`: the deposit, the kind 0 payment, and funds transferred in by others.
 
 - The taker destination has no holder restriction; the taker chooses the receiving account. BRC-1 `transfer` enforces the requirement that both accounts use the same mint.
 - Settlement deletes both the offer and the escrow holding account. The same maker and tag can create another offer.
-- Deposit amounts such as `min_balance(187)` are compiled into escrow and Wrapped BOMX. Changing the rent parameters requires new program versions.
+- Deposit amounts such as `min_balance(219)` are compiled into escrow and Wrapped BOMX. Changing the rent parameters requires new program versions.
 
 ### 4.3 Events
 

@@ -465,3 +465,50 @@ fn select_aux_takes_repeat_evidence_only_when_it_voids() {
     assert!(!n.c.evidence_useful(&voids).unwrap());
     assert!(n.c.evidence_useful(&n.double_signed(25, 0)).unwrap(), "a first offence always counts");
 }
+
+#[test]
+fn future_slot_block_evidence_is_rejected() {
+    let n = Net::new(30);
+    n.until(10);
+    let (id, _) = n.block_at_mh(10);
+    let blk = n.c.block(&id).unwrap().unwrap();
+    let mut h1 = blk.clone();
+    h1.header.slot = tip_pos(&n.c).slot + 10_000;
+    let mut h2 = h1.clone();
+    h2.header.final_epochs += 1;
+    let future_ev = ordered(crate::testkit::sign(h1, &n.keys[1]), crate::testkit::sign(h2, &n.keys[1]));
+    assert!(!n.c.evidence_useful(&future_ev).unwrap());
+    assert_eq!(
+        n.build(Aux { evidence: vec![future_ev], ..Aux::default() }).map(|_| ()),
+        Err(ChainError::Evidence(0))
+    );
+}
+
+#[test]
+fn fresh_post_slash_equivocation_forfeits_newly_mined_seat() {
+    let n = Net::new(30);
+    n.until(10);
+    // Slash key 1 via an early vote equivocation at mh 10.
+    let a = n.sample_link(2);
+    let mut b = a;
+    b.target = n.block_at_mh(4).0;
+    let (x, y) = (n.vote(1, a), n.vote(1, b));
+    let first = if x.encode() < y.encode() { Evidence::Votes(x, y) } else { Evidence::Votes(y, x) };
+    n.step(Aux { evidence: vec![first], ..Aux::default() }).unwrap();
+
+    // Advance so key 1 mines a brand-new seat AFTER being slashed (seat at mh = 13: key_of(13) == 1).
+    n.until(14);
+    assert_eq!(n.key_of(13), 1);
+
+    // Key 1 commits a fresh equivocation AFTER seat 13 was mined.
+    let fresh = n.double_signed(13, 1);
+    assert!(n.c.evidence_useful(&fresh).unwrap(), "fresh equivocation after a new seat must be useful");
+    let slot = tip_pos(&n.c).slot + 2;
+    let aux = n.c.select_aux(slot, &[], vec![], vec![fresh.clone()], None).unwrap();
+    assert_eq!(aux.evidence, vec![fresh]);
+    n.step(aux).unwrap();
+
+    // Advance past settlement of seat 13 (13 + 30 = 43) and verify seat 13 is forfeited!
+    n.until(44);
+    assert!(!n.settled(13), "seat mined after an earlier slash must still be forfeited by fresh equivocation");
+}

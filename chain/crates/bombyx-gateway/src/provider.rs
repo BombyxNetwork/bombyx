@@ -301,7 +301,7 @@ fn sync_receipts_from_view(conn: &Conn, c: &Client, order: &Hash48, e: &EscrowLo
     Ok(())
 }
 
-fn best_receipt(conn: &Conn, chain: &bombyx_tx::ChainId, order: &Hash48, e: &EscrowLock, min_seq: u64) -> Result<Option<bombyx_tx::Receipt>> {
+fn best_receipt(conn: &Conn, chain: &bombyx_tx::ChainId, order: &Hash48, e: &EscrowLock, min_cumulative: Amount) -> Result<Option<bombyx_tx::Receipt>> {
     let prefix = format!("{order}-");
     let rd = match std::fs::read_dir(&conn.dir) {
         Ok(rd) => rd,
@@ -317,7 +317,8 @@ fn best_receipt(conn: &Conn, chain: &bombyx_tx::ChainId, order: &Hash48, e: &Esc
         }
         let Ok(f) = AuthFile::load(&path, "receipt", order) else { continue };
         let Ok(r) = f.receipt() else { continue };
-        if r.seq <= min_seq
+        if r.seq == 0
+            || r.cumulative <= min_cumulative
             || r.cumulative > e.terms.budget
             || r.auth.policy.address() != e.terms.customer
             || r.auth.policy.authorizes(&receipt_msg(chain, order, r.seq, r.cumulative), &r.auth.signature) != Ok(true)
@@ -435,8 +436,8 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
                 }
                 let Ok(bf) = AuthFile::load(&file(conn, order, seq, "batch"), "batch", order) else { continue };
                 let Ok(batch) = bf.batch() else { continue };
-                let prior = best_receipt(conn, &c.chain, order, &e, chain_seq)?
-                    .filter(|r| r.seq < batch.seq && r.cumulative > chain_base && batch.cumulative == r.cumulative.checked_add(batch.price).unwrap_or(Amount::ZERO));
+                let prior = best_receipt(conn, &c.chain, order, &e, chain_base)?
+                    .filter(|r| r.seq != batch.seq && batch.cumulative == r.cumulative.checked_add(batch.price).unwrap_or(Amount::ZERO));
                 let base_ok = prior.is_some() || batch.cumulative == chain_base.checked_add(batch.price).unwrap_or(Amount::ZERO);
                 if !base_ok {
                     continue;
@@ -477,7 +478,7 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
     if st.mining_height > close.deadline {
         return Ok(None);
     }
-    let Some(receipt) = best_receipt(conn, &c.chain, order, &e, close.seq)? else { return Ok(None) };
+    let Some(receipt) = best_receipt(conn, &c.chain, order, &e, close.cumulative)? else { return Ok(None) };
     if receipt.cumulative <= close.cumulative {
         return Ok(None);
     }
@@ -867,11 +868,11 @@ mod tests {
         let r_low = bombyx_wallet::auth::sign(&chain, &cust, order, bombyx_wallet::auth::AuthRequest::Receipt { seq: 99, cumulative: amt(100) }).unwrap();
         std::fs::write(file(&conn, &order, 2, "receipt"), r_low.encode()).unwrap();
         // Must pick cumulative=500 (seq=1), NOT cumulative=100 (seq=99).
-        let picked = best_receipt(&conn, &chain, &order, &e, 0).unwrap().unwrap();
+        let picked = best_receipt(&conn, &chain, &order, &e, Amount::ZERO).unwrap().unwrap();
         assert_eq!((picked.seq, picked.cumulative), (1, amt(500)));
-        // When close already has seq=1, must still pick receipt.seq=99 (not filename 2).
-        let picked2 = best_receipt(&conn, &chain, &order, &e, 1).unwrap().unwrap();
-        assert_eq!((picked2.seq, picked2.cumulative), (99, amt(100)));
+        // Even if a lower-cumulative receipt (100) was settled/closing, cumulative=500 (seq=1) still wins.
+        let picked2 = best_receipt(&conn, &chain, &order, &e, amt(100)).unwrap().unwrap();
+        assert_eq!((picked2.seq, picked2.cumulative), (1, amt(500)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

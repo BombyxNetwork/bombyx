@@ -3,7 +3,7 @@
 use bombyx_contract_tests::{Hash32, Ix, Report, Sandbox, call, example, min_balance, pda_of, r, standard, user, w};
 
 const MINT_LEN: usize = 42;
-const ACCT_LEN: usize = 73;
+const ACCT_LEN: usize = 77;
 const META_LEN: usize = 310;
 
 fn ok(rep: &Report) {

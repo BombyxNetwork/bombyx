@@ -77,7 +77,7 @@ brc1() { encode "$std/brc1/brc1.idl.json" "$@"; }
 submit init-mint call --program "$token" --account "$mint:w" --ix "$(brc1 init_mint tag=text:SILK "authority=$owner" decimals=8)" --deposit 0:min:42
 for pair in "$owner:$source_account" "$second:$dest_account"; do
     submit "account-${pair#*:}" call --program "$token" --account "$mint" --account "${pair#*:}:w" \
-        --ix "$(brc1 init_account "owner=${pair%%:*}")" --deposit 1:min:73
+        --ix "$(brc1 init_account "owner=${pair%%:*}")" --deposit 1:min:77
 done
 submit mint call --program "$token" --account "$mint:w" --account "$source_account:w" --ix "$(brc1 mint_to amount=1000)"
 submit transfer call --program "$token" --account "$source_account:w" --account "$dest_account:w" --ix "$(brc1 transfer amount=400)"
@@ -89,5 +89,5 @@ submit deposit call --program "$multisig" --account "$vault:w" --ix "$(encode "$
 offer=$(pda "$escrow" offer "$owner" text:x)
 holder=$(pda "$token" acct "$mint" "id:$offer")
 submit offer call "${cpi[@]}" --program "$escrow" --account "$offer:w" --account "$token" --account "$mint" --account "$holder:w" --account "$source_account:w" \
-    --ix "$(encode "$std/escrow/escrow.idl.json" create tag=text:x "maker=$owner" give_amount=300 want_kind=0 "want_mint=$(printf '%064d' 0)" want_amount=50000000 expiry=0)" --deposit 0:1060000
+    --ix "$(encode "$std/escrow/escrow.idl.json" create tag=text:x "maker=$owner" "refund_to=$owner" give_amount=300 want_kind=0 "want_mint=$(printf '%064d' 0)" want_amount=50000000 expiry=0)" --deposit 0:1096000
 cat "$out"

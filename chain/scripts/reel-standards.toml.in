@@ -23,7 +23,7 @@ call = "token"
 instruction = "init_account"
 accounts = { account = "source" }
 args = { owner = "$signer" }
-deposit = "account:min:73"
+deposit = "account:min:77"
 
 [[step]]
 id = "init-recipient"
@@ -31,7 +31,7 @@ call = "token"
 instruction = "init_account"
 accounts = { account = "recipient" }
 args = { owner = "{{recipient}}" }
-deposit = "account:min:73"
+deposit = "account:min:77"
 
 [[step]]
 id = "mint-to"
@@ -65,5 +65,5 @@ id = "create-offer"
 call = "escrow"
 instruction = "create"
 accounts = { token_program = "$token", give_mint = "mint", maker_src = "source" }
-args = { tag = "text:x", maker = "$signer", give_amount = 300, want_kind = 0, want_mint = "0000000000000000000000000000000000000000000000000000000000000000", want_amount = 50000000, expiry = 0 }
-deposit = "offer:1060000"
+args = { tag = "text:x", maker = "$signer", refund_to = "$signer", give_amount = 300, want_kind = 0, want_mint = "0000000000000000000000000000000000000000000000000000000000000000", want_amount = 50000000, expiry = 0 }
+deposit = "offer:1096000"

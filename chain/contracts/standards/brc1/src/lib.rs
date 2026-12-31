@@ -17,7 +17,7 @@ pub mod brc1 {
 
     pub fn init_account(_ctx: &Ctx, accounts: &mut InitAccount, owner: Id) -> Result {
         let mint = accounts.mint.id();
-        accounts.account.init(&[b"acct", &mint, &owner], TokenAccount { mint, owner, amount: 0 })?;
+        accounts.account.init(&[b"acct", &mint, &owner], TokenAccount { mint, owner, amount: 0, allowances: 0 })?;
         Ok(())
     }
 
@@ -92,6 +92,7 @@ pub mod brc1 {
             }
             None => {
                 require!(expected == 0, Brc1Error::AllowanceChanged);
+                account.allowances = account.allowances.checked_add(1).ok_or(Error::OVERFLOW)?;
                 let al = Allowance { account: id, owner: account.owner, spender, amount: 0 };
                 Account::create(*allowance, &[b"allow", &id, &spender], al)?
             }
@@ -101,7 +102,8 @@ pub mod brc1 {
     }
 
     pub fn revoke(ctx: &Ctx, accounts: &mut Revoke, refund_to: Id) -> Result {
-        let al = &mut accounts.allowance;
+        let Revoke { account, allowance: al } = accounts;
+        account.allowances = account.allowances.saturating_sub(1);
         al.close_withdraw(&refund_to)?;
         emit!(ctx, ApproveEvent { account: al.account, spender: al.spender, amount: 0 })
     }
@@ -121,6 +123,7 @@ pub mod brc1 {
     pub fn close_account(ctx: &Ctx, accounts: &mut CloseAccount, refund_to: Id) -> Result {
         let account = &mut accounts.account;
         require!(account.amount == 0, Brc1Error::NotEmpty);
+        require!(account.allowances == 0, Brc1Error::ActiveAllowances);
         let id = account.id();
         account.close_withdraw(&refund_to)?;
         emit!(ctx, CloseEvent { account: id })
@@ -200,6 +203,7 @@ pub mod brc1 {
         Renounced,
         AllowanceChanged,
         NotEmpty,
+        ActiveAllowances,
     }
 }
 
@@ -215,6 +219,7 @@ pub struct TokenAccount {
     pub mint: Id,
     pub owner: Id,
     pub amount: u64,
+    pub allowances: u32,
 }
 
 #[state(tag = b'D')]
@@ -295,7 +300,7 @@ pub struct SetMetadataAuthority {
 
 #[derive(Accounts)]
 pub struct Approve {
-    #[account(signed_by = owner)]
+    #[account(mut, signed_by = owner)]
     pub account: Account<TokenAccount>,
     #[account(mut)]
     pub allowance: Acc,
@@ -303,6 +308,8 @@ pub struct Approve {
 
 #[derive(Accounts)]
 pub struct Revoke {
+    #[account(mut, constraint = allowance.account == account.id())]
+    pub account: Account<TokenAccount>,
     #[account(mut, signed_by = owner)]
     pub allowance: Account<Allowance>,
 }

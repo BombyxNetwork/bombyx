@@ -636,13 +636,13 @@ fn gas_refund_vectors() {
     assert_eq!(
         got,
         vec![
-            (true, 171_626, vec![TxOut::pay(amt(2_485_122), alice)]),
-            (false, 51_096, vec![TxOut::pay(amt(2_916_712), alice)]),
+            (true, 186_986, vec![TxOut::pay(amt(2_439_042), alice)]),
+            (false, 66_456, vec![TxOut::pay(amt(2_870_632), alice)]),
             (false, 20_000, vec![]),
         ]
     );
     let entry = e.c.tindex(&b.id()).unwrap().unwrap();
-    assert_eq!((entry.fees, entry.gas), (728_166, 242_722));
+    assert_eq!((entry.fees, entry.gas), (820_326, 273_442));
 }
 
 #[test]

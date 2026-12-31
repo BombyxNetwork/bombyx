@@ -24,6 +24,7 @@ pub mod escrow {
         accounts: &mut Create,
         tag: Bytes<32>,
         maker: Id,
+        refund_to: Id,
         give_amount: u64,
         want_kind: u8,
         want_mint: Id,
@@ -31,7 +32,7 @@ pub mod escrow {
         expiry: u64,
     ) -> Result {
         ctx.require_signer(&maker)?;
-        require!(give_amount > 0 && want_amount > 0 && (expiry == 0 || expiry > ctx.height()), Error::BAD_ARGUMENT);
+        require!(refund_to != NONE && give_amount > 0 && want_amount > 0 && (expiry == 0 || expiry > ctx.height()), Error::BAD_ARGUMENT);
         match want_kind {
             WANT_BOMX => require!(want_mint == NONE, Error::BAD_ARGUMENT),
             WANT_TOKEN => require!(want_mint != NONE, Error::BAD_ARGUMENT),
@@ -40,7 +41,7 @@ pub mod escrow {
         let Create { offer, token_program, give_mint, holder, maker_src } = accounts;
         let (program, mint) = (token_program.id(), give_mint.id());
         let data =
-            Offer { maker, program, give_mint: mint, give_amount, want_kind, want_mint, want_amount, expiry, tag };
+            Offer { maker, refund_to, program, give_mint: mint, give_amount, want_kind, want_mint, want_amount, expiry, tag };
         let offer = offer.init(&[b"offer", &maker, &tag], data)?;
         let oid = offer.id();
         holder.expect_id(&holder_id(ctx, &program, &mint, &oid)?)?;
@@ -55,7 +56,7 @@ pub mod escrow {
         brc1_transfer(ctx, *token_program, *maker_src, *holder, give_amount, None)?;
         let extra = offer.balance().saturating_sub(OFFER_MIN);
         if extra > 0 {
-            offer.acc().withdraw(&maker, extra)?;
+            offer.acc().withdraw(&refund_to, extra)?;
         }
         emit!(ctx, CreatedEvent { offer: oid, maker, give_amount, want_amount })
     }
@@ -76,8 +77,8 @@ pub mod escrow {
         let amount = settle(ctx, offer, *token_program, *holder, *taker_dst)?;
         require!(amount >= give_amount, EscrowError::TermsChanged);
         emit!(ctx, TakenEvent { offer: offer.id(), taker_dst: taker_dst.id(), amount })?;
-        let maker = offer.maker;
-        offer.close_withdraw(&maker)
+        let refund_to = offer.refund_to;
+        offer.close_withdraw(&refund_to)
     }
 
     pub fn cancel(ctx: &Ctx, accounts: &mut Cancel) -> Result {
@@ -89,8 +90,8 @@ pub mod escrow {
         token_account(*maker_dst, &token_program.id(), &offer.give_mint, &offer.maker)?;
         let amount = settle(ctx, offer, *token_program, *holder, *maker_dst)?;
         emit!(ctx, CanceledEvent { offer: offer.id(), amount })?;
-        let maker = offer.maker;
-        offer.close_withdraw(&maker)
+        let refund_to = offer.refund_to;
+        offer.close_withdraw(&refund_to)
     }
 
     fn settle(ctx: &Ctx, offer: &Account<Offer>, token_program: Acc, holder: Acc, dst: Acc) -> Result<u64> {
@@ -102,7 +103,7 @@ pub mod escrow {
             brc1_transfer(ctx, token_program, holder, dst, amount, Some(seeds))?;
         }
         let mut b = Buf::new(BRC1_CLOSE_ACCOUNT);
-        b.id(&offer.maker);
+        b.id(&offer.refund_to);
         ctx.invoke(token_program, &[(holder, true)], b.bytes(), &[seeds])?;
         Ok(amount)
     }
@@ -157,6 +158,7 @@ pub mod escrow {
 #[state(tag = b'O')]
 pub struct Offer {
     pub maker: Id,
+    pub refund_to: Id,
     pub program: Id,
     pub give_mint: Id,
     pub give_amount: u64,
@@ -172,6 +174,7 @@ pub struct TokenAccount {
     pub mint: Id,
     pub owner: Id,
     pub amount: u64,
+    pub allowances: u32,
 }
 
 #[derive(Accounts)]

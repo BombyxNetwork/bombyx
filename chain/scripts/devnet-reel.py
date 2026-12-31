@@ -351,9 +351,9 @@ def standards(relay, accounts, work):
           "1000 tokens split between source, recipient and escrow holder")
     check(data["vault"][1:3] == bytes([2, 3]) and data["vault"][84:] == bytes.fromhex("".join(members))
           and int(views["vault"]["balance_atoms"]) == 1_580_000, "funded 2-of-3 vault")
-    check(amount("offer", 97) == 300 and amount("offer", 138) == 50_000_000
-          and int(views["offer"]["balance_atoms"]) == 587_000
-          and int(views["holder"]["balance_atoms"]) == 473_000, "escrow terms and storage deposits")
+    check(amount("offer", 129) == 300 and amount("offer", 170) == 50_000_000
+          and int(views["offer"]["balance_atoms"]) == 619_000
+          and int(views["holder"]["balance_atoms"]) == 477_000, "escrow terms and storage deposits")
 
 
 def main(work):

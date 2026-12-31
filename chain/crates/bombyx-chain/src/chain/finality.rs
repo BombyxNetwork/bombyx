@@ -290,7 +290,7 @@ impl Chain {
         }
         for (i, ev) in aux.evidence.iter().enumerate() {
             let void_key = self.voidable(txn, &cx, ev)?;
-            let key = self.record_evidence(txn, ev, mining_height, void_key.is_some())?.ok_or(ChainError::Evidence(i))?;
+            let key = self.record_evidence(txn, ev, h.slot, mining_height, void_key.is_some())?.ok_or(ChainError::Evidence(i))?;
             undo.slashed.push(key);
             if let Some(key) = void_key {
                 put(txn, VOIDED, &key, &[])?;
@@ -546,7 +546,7 @@ impl Chain {
         Ok(Ok(key))
     }
 
-    pub(super) fn record_evidence(&self, txn: &WriteTransaction, ev: &Evidence, mining_height: u64, is_voidable: bool) -> Result<Option<Vec<u8>>, ChainError> {
+    pub(super) fn record_evidence(&self, txn: &WriteTransaction, ev: &Evidence, block_slot: u64, mining_height: u64, is_voidable: bool) -> Result<Option<Vec<u8>>, ChainError> {
         let offender = ev.offender();
         let Some(pk) = vote_pk(txn, &offender)? else {
             return Ok(None);
@@ -565,7 +565,10 @@ impl Chain {
                 }
             }
             Evidence::Blocks((hb, _), _) => {
-                // Reject ancient block equivocation evidence once beyond the active maturity window.
+                // Reject future-slot block equivocation evidence and ancient evidence beyond the active maturity window.
+                if hb.slot > block_slot {
+                    return Ok(None);
+                }
                 let floor_mh = mining_height.saturating_sub(mat);
                 if let Some((_, floor_lh)) = mactive_w(txn, floor_mh)?
                     && let Some(floor_id) = active_w(txn, floor_lh)?

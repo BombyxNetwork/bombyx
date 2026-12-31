@@ -64,12 +64,30 @@ pub mod airdrop {
     }
 
     pub fn close(ctx: &Ctx, accounts: &mut Close, to: Id) -> Result {
+        require!(to != NONE, Error::BAD_ARGUMENT);
         let drop = &mut accounts.drop;
         ctx.require_signer(&drop.authority)?;
         require!(ctx.mining_height() > drop.expiry, Error::BAD_TIMING);
         let did = drop.id();
         drop.close_withdraw(&to)?;
         emit!(ctx, ClosedEvent { drop: did })
+    }
+
+    pub fn close_bits(ctx: &Ctx, accounts: &mut CloseBits, page: u32, to: Id) -> Result {
+        require!(to != NONE, Error::BAD_ARGUMENT);
+        let CloseBits { drop, bits } = accounts;
+        ctx.require_signer(&drop.authority)?;
+        require!(ctx.mining_height() > drop.expiry, Error::BAD_TIMING);
+        let did = drop.id();
+        let seeds: &[&[u8]] = &[b"bits", &did, &drop.root[..32], &page.to_le_bytes()];
+        bits.expect_id(&ctx.pda(ctx.program_id(), seeds)?)?;
+        require!(bits.owner().as_ref() == Some(ctx.program_id()), Error::WRONG_ACCOUNT);
+        let bal = bits.balance();
+        bits.resize(0);
+        if bal > 0 {
+            bits.withdraw(&to, bal)?;
+        }
+        emit!(ctx, ReclaimEvent { drop: did, page })
     }
 
     fn depth(count: u32) -> usize {
@@ -106,6 +124,12 @@ pub mod airdrop {
     #[event]
     pub struct ClosedEvent {
         pub drop: Id,
+    }
+
+    #[event]
+    pub struct ReclaimEvent {
+        pub drop: Id,
+        pub page: u32,
     }
 
     #[error_code]
@@ -148,4 +172,11 @@ pub struct Claim {
 pub struct Close {
     #[account(mut)]
     pub drop: Account<Drop>,
+}
+
+#[derive(Accounts)]
+pub struct CloseBits {
+    pub drop: Account<Drop>,
+    #[account(mut)]
+    pub bits: Acc,
 }

@@ -748,7 +748,11 @@ pub(crate) mod tests {
         assert!(ok(&t.batch(&t.cust, 1, 1_001, 1_001, 20, &inp)).unwrap_err().contains("budget"));
         assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q - 1, 20, &inp)).unwrap_err().contains("quote"));
         assert!(ok(&t.batch(&t.cust, 1, Q + 1, Q + 1, 20, &inp)).unwrap_err().contains("quote"));
-        assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10, &inp)).unwrap_err().contains("deliver_by"));
+        assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10 + MIN_DELIVER_IN - 1, &inp)).unwrap_err().contains("deliver_by"));
+        assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10 + MIN_DELIVER_IN, &inp)).is_ok());
+        let mut exact_budget = t.e;
+        exact_budget.terms.budget = amt(Q);
+        assert!(admit_batch(&t.gw, &exact_budget, 10, &p, &t.batch(&t.cust, 1, Q, Q, 20, &inp), &t.m, &inp).unwrap_err().contains("strictly below"));
         let f = t.batch(&t.cust, 1, Q, Q, 20, &inp);
         let other = format!("{}\n{}\n", req("1", "z", Some(4)), req("2", "b", Some(4)));
         assert!(t.admit(&p, &f, other.as_bytes()).unwrap_err().contains("commitment"));

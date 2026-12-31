@@ -72,7 +72,7 @@ fn counter_runs_and_is_deterministic() {
         assert_eq!(call(slots.clone(), vec![], vec![]), o);
     }
     let code_len = slots[0].account.as_ref().unwrap().data.len() as u64;
-    let fixed = 10_000 + 2 * 4_000 + code_len.div_ceil(4) + 2 + 20_000 + code_len.div_ceil(4) + 28 * code_len + 2 * 1_024 + (120_000 + 10 * (45 + 8));
+    let fixed = 10_000 + 2 * 4_000 + code_len.div_ceil(4) + 2 + 20_000 + code_len.div_ceil(4) + 28 * code_len + 2 * bombyx_vm::gas::MEM_PAGE + (120_000 + 10 * (45 + 8));
     assert_eq!(o.gas_used - fixed, COUNTER_EXEC_GAS, "gas used {}", o.gas_used);
 }
 
@@ -496,7 +496,7 @@ fn cpi_reuses_compiled_module_and_charges_frames() {
     let again = f2 - f1;
     assert_eq!(f3 - f2, again, "every re-entry costs the same");
     assert!(first >= 28 * callee_len, "first entry pays the load fee");
-    let frame = 20_000 + callee_len.div_ceil(4) + 2 * 1_024;
+    let frame = 20_000 + callee_len.div_ceil(4) + 2 * bombyx_vm::gas::MEM_PAGE;
     assert!(again >= frame && again < frame + 200, "again = {again}, frame = {frame}");
     assert_eq!(first - again, 28 * callee_len);
 }
@@ -565,4 +565,82 @@ fn block_env_is_readable() {
     assert_eq!(u64::from_le_bytes(d[..8].try_into().unwrap()), 9);
     assert_eq!(u64::from_le_bytes(d[8..16].try_into().unwrap()), 4);
     assert_eq!(u64::from_le_bytes(d[16..].try_into().unwrap()), 1_800_000_000);
+}
+
+#[test]
+fn cpi_does_not_reforward_parent_pda_signers() {
+    let prog_a = program(
+        "A2",
+        wasm(r#"
+          (data (i32.const 200) "\01\01\04auth")
+          (func (export "entrypoint") (result i32)
+            ;; accounts for B: [b_acc(w), prog_c(r), c_acc(w)] -> local indices [1, 2, 3]
+            (i32.store8 (i32.const 100) (i32.const 1))
+            (i32.store8 (i32.const 101) (i32.const 1))
+            (i32.store8 (i32.const 102) (i32.const 2))
+            (i32.store8 (i32.const 103) (i32.const 0))
+            (i32.store8 (i32.const 104) (i32.const 3))
+            (i32.store8 (i32.const 105) (i32.const 1))
+            (call $invoke (i32.const 0) (i32.const 100) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 200) (i32.const 7))
+            (i32.const 0))
+        "#),
+    );
+    let prog_b = program(
+        "B2",
+        wasm(r#"
+          (func (export "entrypoint") (result i32)
+            (i32.store (i32.const 0) (call $signer_count))
+            (if (call $signer_count) (then (call $signer (i32.const 0) (i32.const 4))))
+            (call $account_write (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 36))
+            (i32.store8 (i32.const 100) (i32.const 2))
+            (i32.store8 (i32.const 101) (i32.const 1))
+            (call $invoke (i32.const 1) (i32.const 100) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (i32.const 0))
+        "#),
+    );
+    let prog_c = program("C2", wasm(RECORDER));
+    let b_acc = data_account("b_acc2", prog_b.id, vec![0; 36], 0, true);
+    let c_acc = data_account("c_acc2", prog_c.id, vec![0; 36], 0, true);
+    let o = call(vec![prog_a.clone(), prog_b, b_acc, prog_c, c_acc], vec![], vec![]);
+    assert_eq!(o.result, Ok(()));
+    let want_pda = pda(&prog_a.id, &encode_seeds(&[b"auth"]).unwrap()).unwrap();
+    assert_eq!(&data(&o, 2)[..4], &1u32.to_le_bytes());
+    assert_eq!(&data(&o, 2)[4..], want_pda.as_bytes());
+    assert_eq!(&data(&o, 4)[..4], &0u32.to_le_bytes());
+}
+
+#[test]
+fn memory_grow_and_table_allocation_are_metered() {
+    let base = program("noop_m", wasm(r#"(func (export "entrypoint") (result i32) (i32.const 0))"#));
+    let grower = program(
+        "grow_m",
+        wasm(r#"(func (export "entrypoint") (result i32) (drop (memory.grow (i32.const 10))) (i32.const 0))"#),
+    );
+    let o_base = call(vec![base], vec![], vec![]);
+    let o_grow = call(vec![grower.clone()], vec![], vec![]);
+    assert_eq!(o_base.result, Ok(()));
+    assert_eq!(o_grow.result, Ok(()));
+    assert!(
+        o_grow.gas_used >= o_base.gas_used + 10 * bombyx_vm::gas::MEM_PAGE,
+        "grow gas {} vs base {}",
+        o_grow.gas_used,
+        o_base.gas_used
+    );
+    let tight = exec(vec![grower], vec![], None, o_base.gas_used + 5 * bombyx_vm::gas::MEM_PAGE);
+    assert_eq!(tight.result, Err(Failure::OutOfGas));
+
+    let tabled = program(
+        "tab_m",
+        wasm(r#"(table 512 funcref) (func (export "entrypoint") (result i32) (i32.const 0))"#),
+    );
+    let o_tab = call(vec![tabled], vec![], vec![]);
+    assert_eq!(o_tab.result, Ok(()));
+    assert!(
+        o_tab.gas_used >= o_base.gas_used + 512 * bombyx_vm::gas::TABLE_ELEM,
+        "table gas {} vs base {}",
+        o_tab.gas_used,
+        o_base.gas_used
+    );
+    let huge_tab = wasm(r#"(table 1025 funcref) (func (export "entrypoint") (result i32) (i32.const 0))"#);
+    assert!(bombyx_vm::validate_code(&huge_tab).is_err());
 }

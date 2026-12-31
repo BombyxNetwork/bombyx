@@ -2,7 +2,8 @@ use wasmi::{CustomFuelCosts, OperatorCost};
 
 pub const LOAD_PER_BYTE: u64 = 28;
 pub const FRAME_BASE: u64 = 20_000;
-pub const MEM_PAGE: u64 = 1_024;
+pub const MEM_PAGE: u64 = 16_384;
+pub const TABLE_ELEM: u64 = 64;
 pub const CALL_BASE: u64 = 10_000;
 pub const ACCOUNT_LOAD: u64 = 4_000;
 pub const ACCOUNT_WRITE_BASE: u64 = 120_000;

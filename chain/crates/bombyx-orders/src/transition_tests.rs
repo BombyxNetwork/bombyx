@@ -187,7 +187,7 @@ fn checkpoint_settles_and_splits() {
     assert_eq!(
         t.prefix,
         vec![
-            escrow_out(a(600_000), EscrowLock { settled: a(400_000), seq: 1, ..e }),
+            escrow_out(a(600_000), EscrowLock { settled: a(400_000), seq: 0, ..e }),
             TxOut::pay(a(388_000), e.terms.provider),
             TxOut::pay(a(4_000), f.dev),
         ]
@@ -217,12 +217,20 @@ fn checkpoint_rejects_wrong_signer_and_forged_signature() {
 }
 
 #[test]
-fn checkpoint_rejects_stale_sequence() {
+fn checkpoint_rejects_zero_seq_and_orders_by_cumulative() {
     let f = F::new();
     let e = EscrowLock { settled: a(100_000), seq: 3, ..f.open() };
-    for seq in [2, 3] {
-        assert_eq!(err(f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, seq, 400_000), None)), OrderError::ReceiptSeq);
-    }
+    assert_eq!(err(f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, 0, 400_000), None)), OrderError::ReceiptSeq);
+    // Finding 9 Addendum: a receipt with lower seq but higher cumulative succeeds and does NOT overwrite e.seq.
+    let t = f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, 2, 400_000), None).unwrap();
+    let n = next(&t);
+    assert_eq!((n.settled, n.seq), (a(400_000), 3));
+    // Even after a seq = u64::MAX tiny-cumulative checkpoint, higher-cumulative receipts and Deliver remain unblocked.
+    let e_max = next(&f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, u64::MAX, 100_100), None).unwrap());
+    assert_eq!((e_max.settled, e_max.seq), (a(100_100), 3));
+    let n2 = next(&f.run(H, &e_max, &f.checkpoint_action(&f.cust, &f.prov, &e_max, 1, 500_000), None).unwrap());
+    assert_eq!((n2.settled, n2.seq), (a(500_000), 3));
+    assert!(f.run(H, &e_max, &f.deliver(&e_max, 4, 100_000, None), None).is_ok());
 }
 
 #[test]
@@ -322,9 +330,12 @@ fn start_close_by_provider_with_receipt() {
     let e = EscrowLock { settled: a(100_000), seq: 1, ..f.open() };
     let act = f.start(&f.prov, Party::Provider, &e, Some(f.receipt(&f.cust, &e, 2, 300_000)), H);
     let t = f.run(H, &e, &act, None).unwrap();
-    assert_eq!(t.prefix, vec![escrow_out(a(900_000), closing(&e, 300_000, 2, H + K + u64::from(CHALLENGE)))]);
-    let stale = f.start(&f.prov, Party::Provider, &e, Some(f.receipt(&f.cust, &e, 1, 300_000)), H);
-    assert_eq!(err(f.run(H, &e, &stale, None)), OrderError::ReceiptSeq);
+    // Receipt advances closing.cumulative while keeping closing.seq at e.seq (the batch watermark).
+    assert_eq!(t.prefix, vec![escrow_out(a(900_000), closing(&e, 300_000, 1, H + K + u64::from(CHALLENGE)))]);
+    let zero_seq = f.start(&f.prov, Party::Provider, &e, Some(f.receipt(&f.cust, &e, 0, 300_000)), H);
+    assert_eq!(err(f.run(H, &e, &zero_seq, None)), OrderError::ReceiptSeq);
+    let low_cum = f.start(&f.prov, Party::Provider, &e, Some(f.receipt(&f.cust, &e, 2, 100_000)), H);
+    assert_eq!(err(f.run(H, &e, &low_cum, None)), OrderError::Cumulative);
 }
 
 #[test]
@@ -351,8 +362,12 @@ fn challenge_updates_closing_without_extending_deadline() {
     let f = F::new();
     let e = closing(&f.open(), 100_000, 1, H + 5);
     let t = f.run(H + 5, &e, &f.challenge_action(&f.cust, &f.prov, &e, 2, 300_000), None).unwrap();
-    assert_eq!(t.prefix, vec![escrow_out(a(BUDGET), closing(&e, 300_000, 2, H + 5))]);
+    assert_eq!(t.prefix, vec![escrow_out(a(BUDGET), closing(&e, 300_000, 1, H + 5))]);
     assert_eq!(t.miner, Amount::ZERO);
+    // Finding 9: a higher-cumulative receipt wins Challenge even when closing.seq == u64::MAX.
+    let e_max = closing(&f.open(), 100_000, u64::MAX, H + 5);
+    let t2 = f.run(H + 5, &e_max, &f.challenge_action(&f.cust, &f.prov, &e_max, 1, 480_000), None).unwrap();
+    assert_eq!(t2.prefix, vec![escrow_out(a(BUDGET), closing(&e_max, 480_000, u64::MAX, H + 5))]);
 }
 
 #[test]
@@ -362,8 +377,8 @@ fn challenge_rejections() {
     let ok = f.challenge_action(&f.cust, &f.prov, &e, 2, 300_000);
     assert_eq!(err(f.run(H + 6, &e, &ok, None)), OrderError::ChallengeEnded);
     assert_eq!(err(f.run(H, &f.open(), &ok, None)), OrderError::NotClosing);
-    let stale = f.challenge_action(&f.cust, &f.prov, &e, 1, 300_000);
-    assert_eq!(err(f.run(H, &e, &stale, None)), OrderError::ReceiptSeq);
+    let zero_seq = f.challenge_action(&f.cust, &f.prov, &e, 0, 300_000);
+    assert_eq!(err(f.run(H, &e, &zero_seq, None)), OrderError::ReceiptSeq);
     for bad_cum in [0, 50_000, 100_000, BUDGET + 1] {
         let bad = f.challenge_action(&f.cust, &f.prov, &e, 2, bad_cum);
         assert_eq!(err(f.run(H, &e, &bad, None)), OrderError::Cumulative, "{bad_cum}");
@@ -570,7 +585,7 @@ fn deliver_with_receipt_checkpoints_first() {
     let e = f.open();
     let t = f.run(H, &e, &f.deliver(&e, 2, 100_000, Some(f.receipt(&f.cust, &e, 1, 400_000))), None).unwrap();
     let n = next(&t);
-    assert_eq!((n.settled, n.seq), (a(400_000), 1));
+    assert_eq!((n.settled, n.seq), (a(400_000), 0));
     let p = n.pending.unwrap();
     assert_eq!((p.seq, p.cumulative, p.price), (2, a(500_000), a(100_000)));
     assert_eq!(t.prefix[0].value, a(600_000));

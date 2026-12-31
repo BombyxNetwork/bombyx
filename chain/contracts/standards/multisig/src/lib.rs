@@ -50,6 +50,7 @@ pub mod multisig {
         ctx: &Ctx,
         accounts: &mut Propose,
         proposer: Id,
+        refund_to: Id,
         action: u8,
         program: Id,
         from: Id,
@@ -60,7 +61,7 @@ pub mod multisig {
         let Propose { vault, proposal } = accounts;
         let bit = member_bit(vault, &proposer)?;
         ctx.require_signer(&proposer)?;
-        require!(amount > 0 && expiry > ctx.height(), Error::BAD_ARGUMENT);
+        require!(refund_to != NONE && amount > 0 && expiry > ctx.height(), Error::BAD_ARGUMENT);
         match action {
             ACT_WITHDRAW => require!(program == NONE && from == NONE && to != NONE, Error::BAD_ARGUMENT),
             ACT_TOKEN => require!(program != NONE && from != NONE && to != NONE, Error::BAD_ARGUMENT),
@@ -73,7 +74,7 @@ pub mod multisig {
         let seq = vault.seq;
         vault.seq = seq.checked_add(1).ok_or(Error::OVERFLOW)?;
         let vid = vault.id();
-        let data = Proposal { vault: vid, seq, proposer, expiry, bits: bit, action, program, from, to, amount };
+        let data = Proposal { vault: vid, seq, proposer, refund_to, expiry, bits: bit, action, program, from, to, amount };
         proposal.init(&[b"prop", &vid, &seq.to_le_bytes()], data)?;
         emit!(ctx, ProposedEvent { vault: vid, seq, proposer })
     }
@@ -116,18 +117,18 @@ pub mod multisig {
             ctx.invoke(program, &[(from, true), (dst, true)], &data, &[&[b"msig", &vault.creator, &vault.tag]])?;
         }
         let seq = proposal.seq;
-        let proposer = proposal.proposer;
-        proposal.close_withdraw(&proposer)?;
+        let refund_to = proposal.refund_to;
+        proposal.close_withdraw(&refund_to)?;
         emit!(ctx, ExecutedEvent { vault: vault.id(), seq })
     }
 
     pub fn cancel(ctx: &Ctx, accounts: &mut Cancel) -> Result {
         let Cancel { vault, proposal } = accounts;
-        let (seq, proposer) = (proposal.seq, proposal.proposer);
+        let (seq, proposer, refund_to) = (proposal.seq, proposal.proposer, proposal.refund_to);
         if ctx.height() <= proposal.expiry && proposal.seq >= vault.since {
             ctx.require_signer(&proposer)?;
         }
-        proposal.close_withdraw(&proposer)?;
+        proposal.close_withdraw(&refund_to)?;
         emit!(ctx, CanceledEvent { vault: vault.id(), seq })
     }
 
@@ -262,6 +263,7 @@ pub struct Proposal {
     pub vault: Id,
     pub seq: u64,
     pub proposer: Id,
+    pub refund_to: Id,
     pub expiry: u64,
     pub bits: u8,
     pub action: u8,

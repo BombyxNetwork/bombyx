@@ -1530,4 +1530,22 @@ mod tests {
         assert_eq!(ring.latencies[0], 37);
         assert_eq!(ProviderMetrics::decode(&ring.encode()).unwrap(), ring);
     }
+
+    #[test]
+    fn zero_cost_all_error_result_withholds_avail() {
+        let t = setup();
+        let dir = TmpDir::new("zero-cost");
+        let o = t.e.order_id;
+        let inp_v = input();
+        let inp = inp_v.as_slice();
+        let s = Store::open(&dir.0, gateway()).unwrap();
+        s.submit_batch(&t.e, 10, &t.batch(1, Q, Q, inp), &t.m, inp, false, 1).unwrap();
+        let all_err = concat!(
+            "{\"id\":\"b-1\",\"custom_id\":\"1\",\"response\":null,\"error\":{\"code\":\"server_error\",\"message\":\"oom\"}}\n",
+            "{\"id\":\"b-2\",\"custom_id\":\"2\",\"response\":null,\"error\":{\"code\":\"server_error\",\"message\":\"oom\"}}\n",
+        );
+        let stored = s.submit_result(&o, 1, all_err.as_bytes(), 10, 2).unwrap();
+        assert!(stored.avail.is_empty(), "all-error zero-cost result must not issue a signed avail");
+        assert_eq!(s.provider_metrics(&t.prov).unwrap().delivered, 0);
+    }
 }

@@ -49,7 +49,7 @@ mod tests {
         assert_eq!(genesis_accounts().len(), 10);
         assert_eq!(
             genesis_state_root().to_string(),
-            "ce9f42978a18b0ed822b4a079fb01610791c15c148afb03e415486d742afd4b9a9da4cc04f5e44c72b6cd018344ad6e0"
+            "7d360d9272aafeae41c996626a53c27fee1d33aae4ead936614598f617101fdcb575eed356798ccf4bc87cdcf67da99f"
         );
     }
 }

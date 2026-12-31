@@ -795,7 +795,7 @@ mod tests {
         deliver(Some(rp), "dlv2-rc").unwrap();
         t.mine();
         let e = t.escrow(&oid).unwrap();
-        assert_eq!((e.settled, e.seq), (bomx(925), 1));
+        assert_eq!((e.settled, e.seq), (bomx(925), 0));
         assert_eq!(e.pending.unwrap().cumulative, bomx(1_925));
         assert_eq!(t.bal(p), p0 + fee_split(Amount::ZERO, bomx(925)).unwrap().provider.atoms());
         let c = bombyx_gateway::client::Client { addr: g.addr.into(), chain: t.p.chain_id, service: addr(&t.gw), signer: kp(2).into() };

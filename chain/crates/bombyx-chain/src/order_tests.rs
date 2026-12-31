@@ -160,7 +160,7 @@ impl Env {
         vec![
             TxOut {
                 value: e.terms.budget.checked_sub(r.cumulative).unwrap(),
-                lock: Lock::escrow(EscrowLock { settled: r.cumulative, seq: r.seq, ..*e }),
+                lock: Lock::escrow(EscrowLock { settled: r.cumulative, ..*e }),
             },
             TxOut::pay(s.provider, e.terms.provider),
             TxOut::pay(s.dev, self.dev_fund()),
@@ -214,7 +214,7 @@ fn open_checkpoint_coop_close() {
     assert_eq!(env.c.orders_of(&parties[3]).unwrap()[0].0, esc1);
     assert_eq!(env.c.tindex(&blk.id()).unwrap().unwrap().fees, 2_000_000);
     let (v1, e1) = env.escrow(&esc1);
-    assert_eq!((v1.value, e1.settled, e1.seq), (bomx(4), bomx(1), 1));
+    assert_eq!((v1.value, e1.settled, e1.seq), (bomx(4), bomx(1), 0));
     assert_eq!(env.pay_balance(&addr(&env.prov)), prov0 + 97_000_000);
     assert_eq!(env.pay_balance(&env.dev_fund()), 1_000_000);
 
@@ -272,7 +272,7 @@ fn unilateral_close_challenge_and_finalize() {
     };
     let h_start = env.height() + 1;
     let deadline = h_start + K + u64::from(CHALLENGE);
-    let closing = Closing { cumulative: bomx(1), seq: 1, deadline };
+    let closing = Closing { cumulative: bomx(1), seq: 0, deadline };
     let out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing: Some(closing), ..e }) };
     let tx = env.order_tx(esc0, None, start, vec![out]);
     let esc1 = OutPoint { txid: tx.txid(), index: 0 };
@@ -283,16 +283,16 @@ fn unilateral_close_challenge_and_finalize() {
     assert_eq!(order_err(env.try_tx(early)), OrderError::ChallengeOpen);
 
     let r3 = env.receipt(&env.cust, &oid, 3, bomx(3));
-    let closing3 = Closing { cumulative: bomx(3), seq: 3, deadline };
+    let closing3 = Closing { cumulative: bomx(3), seq: 0, deadline };
     let out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing: Some(closing3), ..e }) };
     let tx = env.order_tx(esc1, None, env.challenge_action(&oid, r3), vec![out]);
     let esc2 = OutPoint { txid: tx.txid(), index: 0 };
     env.mine(vec![tx]);
 
     let (v2, e2) = env.escrow(&esc2);
-    let r2 = env.receipt(&env.cust, &oid, 2, bomx(4));
-    let stale = env.order_tx(esc2, None, env.challenge_action(&oid, r2), vec![v2.clone()]);
-    assert_eq!(order_err(env.try_tx(stale)), OrderError::ReceiptSeq);
+    let r0 = env.receipt(&env.cust, &oid, 0, bomx(4));
+    let zero_seq = env.order_tx(esc2, None, env.challenge_action(&oid, r0), vec![v2.clone()]);
+    assert_eq!(order_err(env.try_tx(zero_seq)), OrderError::ReceiptSeq);
 
     // Downgrading closing.cumulative back to 0 via Challenge is rejected on chain.
     let downgrade_r = env.receipt(&env.cust, &oid, 4, Amount::ZERO);
@@ -385,9 +385,13 @@ fn receipt_and_signature_attacks() {
     let esc1 = OutPoint { txid: tx.txid(), index: 0 };
     env.mine(vec![tx]);
     let (_, e1) = env.escrow(&esc1);
-    let replay = env.receipt(&env.cust, &oid, 1, bomx(2));
-    let tx = env.order_tx(esc1, None, env.checkpoint_action(&oid, replay.clone()), env.checkpoint_outputs(&e1, &replay));
+    let zero_seq = env.receipt(&env.cust, &oid, 0, bomx(2));
+    let tx = env.order_tx(esc1, None, env.checkpoint_action(&oid, zero_seq.clone()), env.checkpoint_outputs(&e1, &zero_seq));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::ReceiptSeq);
+    // Replaying the same cumulative is rejected even with a higher seq.
+    let same_cum = env.receipt(&env.cust, &oid, 2, bomx(1));
+    let tx = env.order_tx(esc1, None, env.checkpoint_action(&oid, same_cum.clone()), vec![TxOut { value: bomx(4), lock: Lock::escrow(e1) }]);
+    assert_eq!(order_err(env.try_tx(tx)), OrderError::Cumulative);
 
     let msg = close_msg(&chain, &oid, bomx(1));
     let action = OrderAction::CoopClose {
@@ -949,7 +953,7 @@ impl Env {
             Some(c) => {
                 let closing = Some(Closing {
                     cumulative: rc.cumulative,
-                    seq: rc.seq,
+                    seq: c.seq,
                     deadline: c.deadline.max(review_deadline + u64::from(e.terms.challenge_blocks)),
                 });
                 vec![TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing, pending, ..e }) }]
@@ -1020,7 +1024,7 @@ fn deliver_with_receipt_settles_then_opens_review() {
     assert_eq!(env.c.tindex(&blk.id()).unwrap().unwrap().fees, 2_000_000);
     let (v1, e1) = env.escrow(&esc1);
     let p = e1.pending.unwrap();
-    assert_eq!((v1.value, e1.settled, e1.seq, p.seq, p.cumulative), (bomx(4), bomx(1), 1, 2, amt(150_000_000)));
+    assert_eq!((v1.value, e1.settled, e1.seq, p.seq, p.cumulative), (bomx(4), bomx(1), 0, 2, amt(150_000_000)));
     assert_eq!(env.pay_balance(&addr(&env.prov)), prov0 + 97_000_000);
     assert_eq!(env.pay_balance(&env.dev_fund()), 1_000_000);
 
@@ -1055,7 +1059,7 @@ fn deliver_with_receipt_while_closing_acts_as_challenge() {
     let (v2, e2) = env.escrow(&esc2);
     assert_eq!(v2.value, bomx(5));
     let extended = deadline.max(e2.pending.unwrap().review_deadline + u64::from(CHALLENGE));
-    assert_eq!(e2.closing, Some(Closing { cumulative: bomx(1), seq: 1, deadline: extended }));
+    assert_eq!(e2.closing, Some(Closing { cumulative: bomx(1), seq: 0, deadline: extended }));
     assert_eq!(e2.pending.unwrap().cumulative, bomx(5));
 
     env.mine_until_next(e2.pending.unwrap().review_deadline);

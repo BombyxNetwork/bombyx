@@ -3,9 +3,10 @@ use std::sync::Arc;
 use bombyx_crypto::{Address, PublicKey, Signature, mldsa};
 use bombyx_primitives::{Hash32, ID_LEN, MAX_AMOUNT, TaggedHasher, domain};
 use wasmi::{
-    Caller, CompilationMode, Config, Engine, EnforcedLimits, Error, Extern, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode,
+    Caller, CompilationMode, Config, Engine, EnforcedLimits, Error, Extern, Linker, Memory, Module, ResourceLimiter, Store,
+    TrapCode,
 };
+use wasmi_core::LimiterError;
 
 use crate::account::{min_balance, pda};
 use crate::gas::{self, per_bytes};
@@ -102,12 +103,79 @@ struct Shared {
     rt: Arc<Runtime>,
     slots: Vec<Slot>,
     modules: Vec<Option<Module>>,
+    tx_signers: Vec<Hash32>,
     withdrawals: Vec<(Address, u64)>,
     logs: Vec<Log>,
     log_bytes: usize,
     ret: Vec<u8>,
     stack: Vec<Hash32>,
     env: Env,
+}
+
+const MAX_TABLE_ELEMENTS: usize = 1_024;
+const WASM_PAGE_BYTES: usize = 65_536;
+
+struct MeteredLimits {
+    max_gas: u64,
+    alloc_gas: u64,
+    charged_gas: u64,
+    out_of_gas: bool,
+}
+
+impl MeteredLimits {
+    fn new(max_gas: u64) -> Self {
+        Self { max_gas, alloc_gas: 0, charged_gas: 0, out_of_gas: false }
+    }
+
+    fn take_uncharged(&mut self) -> u64 {
+        let delta = self.alloc_gas.saturating_sub(self.charged_gas);
+        self.charged_gas = self.alloc_gas;
+        delta
+    }
+}
+
+impl ResourceLimiter for MeteredLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool, LimiterError> {
+        if desired > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        let delta_pages = desired.saturating_sub(current).div_ceil(WASM_PAGE_BYTES) as u64;
+        let cost = delta_pages.saturating_mul(gas::MEM_PAGE);
+        let next = self.alloc_gas.saturating_add(cost);
+        if next > self.max_gas {
+            self.out_of_gas = true;
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        self.alloc_gas = next;
+        Ok(true)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool, LimiterError> {
+        if desired > MAX_TABLE_ELEMENTS || maximum.is_some_and(|m| desired > m) {
+            return Ok(false);
+        }
+        let delta_elems = desired.saturating_sub(current) as u64;
+        let cost = delta_elems.saturating_mul(gas::TABLE_ELEM);
+        let next = self.alloc_gas.saturating_add(cost);
+        if next > self.max_gas {
+            self.out_of_gas = true;
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        self.alloc_gas = next;
+        Ok(true)
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        1
+    }
+
+    fn memories(&self) -> usize {
+        1
+    }
 }
 
 struct Frame {
@@ -118,7 +186,7 @@ struct Frame {
     signers: Vec<Hash32>,
     input: Vec<u8>,
     depth: usize,
-    limits: StoreLimits,
+    limits: MeteredLimits,
 }
 
 fn fail(f: Failure) -> Error {
@@ -159,13 +227,9 @@ impl Frame {
             signers: Vec::new(),
             input: Vec::new(),
             depth: 0,
-            limits: store_limits(),
+            limits: MeteredLimits::new(u64::MAX),
         }
     }
-}
-
-fn store_limits() -> StoreLimits {
-    StoreLimitsBuilder::new().memory_size(MAX_MEMORY_BYTES).table_elements(10_000).instances(1).tables(1).memories(1).build()
 }
 
 pub fn execute(call: Call) -> Outcome {
@@ -198,10 +262,14 @@ pub fn execute(call: Call) -> Outcome {
     };
     static RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
     let n = slots.len();
+    let mut signers = call.signers;
+    signers.sort_unstable();
+    signers.dedup();
     let sh = Box::new(Shared {
         rt: Arc::clone(RUNTIME.get_or_init(|| Arc::new(runtime()))),
         slots,
         modules: vec![None; n],
+        tx_signers: signers.clone(),
         withdrawals: Vec::new(),
         logs: Vec::new(),
         log_bytes: 0,
@@ -211,9 +279,6 @@ pub fn execute(call: Call) -> Outcome {
     });
     let map: Vec<usize> = (0..n).filter(|i| *i != call.program).collect();
     let writable = map.iter().map(|i| sh.slots[*i].writable).collect();
-    let mut signers = call.signers;
-    signers.sort_unstable();
-    signers.dedup();
     let budget = call.gas_limit - intrinsic;
     let (sh, left, r) = run_frame(sh, call.program, map, writable, signers, call.input, budget, 0);
     let Some(mut sh) = sh else {
@@ -350,31 +415,56 @@ fn run_frame(
             m
         }
     };
-    let Some(pages) = module.get_export("memory").and_then(|t| t.memory().map(|m| m.minimum())) else {
+    if module.get_export("memory").is_none_or(|t| t.memory().is_none()) {
         return (Some(sh), gas, Err(Failure::BadModule("missing memory export".into())));
-    };
-    let Ok(f) = take(gas, gas::MEM_PAGE.saturating_mul(pages)) else { return (Some(sh), 0, Err(Failure::OutOfGas)) };
-    gas = f;
+    }
     sh.stack.push(id);
-    let frame = Frame { sh: Some(sh), program: id, map, writable, signers, input, depth, limits: store_limits() };
+    let frame = Frame { sh: Some(sh), program: id, map, writable, signers, input, depth, limits: MeteredLimits::new(gas) };
     let mut store = Store::new(&rt.engine, frame);
     store.limiter(|f| &mut f.limits);
     let r = (|| -> Result<(), Failure> {
         store.set_fuel(gas).map_err(|e| Failure::Trap(e.to_string()))?;
-        let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| match classify(&e) {
-            Failure::Trap(m) => Failure::BadModule(m),
-            f => f,
+        let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| {
+            if store.data().limits.out_of_gas {
+                return Failure::OutOfGas;
+            }
+            match classify(&e) {
+                Failure::Trap(m) => Failure::BadModule(m),
+                f => f,
+            }
         })?;
+        // Deduct initial memory-page and table-element allocation gas immediately after instantiation.
+        let init_alloc = store.data_mut().limits.take_uncharged();
+        let rem = store.get_fuel().unwrap_or(0);
+        if rem < init_alloc {
+            let _ = store.set_fuel(0);
+            return Err(Failure::OutOfGas);
+        }
+        store.set_fuel(rem - init_alloc).map_err(|e| Failure::Trap(e.to_string()))?;
         inst.get_memory(&store, "memory").ok_or_else(|| Failure::BadModule("missing memory export".into()))?;
         let entry =
             inst.get_typed_func::<(), i32>(&store, "entrypoint").map_err(|_| Failure::BadModule("missing entrypoint: () -> i32".into()))?;
-        match entry.call(&mut store, ()) {
+        let call_res = match entry.call(&mut store, ()) {
             Ok(0) => Ok(()),
             Ok(code) => Err(Failure::Exit(code)),
-            Err(e) => Err(classify(&e)),
+            Err(e) => {
+                if store.data().limits.out_of_gas {
+                    Err(Failure::OutOfGas)
+                } else {
+                    Err(classify(&e))
+                }
+            }
+        };
+        let extra_alloc = store.data_mut().limits.take_uncharged();
+        let rem = store.get_fuel().unwrap_or(0);
+        if rem < extra_alloc {
+            let _ = store.set_fuel(0);
+            return Err(Failure::OutOfGas);
         }
+        store.set_fuel(rem - extra_alloc).map_err(|e| Failure::Trap(e.to_string()))?;
+        call_res
     })();
-    let left = store.get_fuel().unwrap_or(0);
+    let left = if store.data().limits.out_of_gas { 0 } else { store.get_fuel().unwrap_or(0) };
     let mut sh = store.into_data().sh;
     if let Some(s) = sh.as_mut() {
         s.stack.pop();
@@ -723,7 +813,13 @@ fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32,
         map.push(g);
         writable.push(w);
     }
-    let mut signers = c.data().signers.clone();
+    // Charge any dynamic memory/table growth accrued in this frame before transferring remaining fuel to the child frame.
+    let pending_alloc = c.data_mut().limits.take_uncharged();
+    if pending_alloc > 0 {
+        charge(&mut c, pending_alloc)?;
+    }
+    // Never re-forward parent-derived PDA signers across a second CPI hop: start from top-level tx_signers only.
+    let mut signers = sh(&c)?.tx_signers.clone();
     if sl > 0 {
         let m = usize::from(seeds[0]);
         if m > MAX_PDA_SIGNERS {

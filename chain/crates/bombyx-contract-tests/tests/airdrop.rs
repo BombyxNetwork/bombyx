@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use bombyx_contract_tests::{Address, Failure, Hash32, Ix, Report, Sandbox, call, min_balance, pda_of, standard, user, w};
+use bombyx_contract_tests::{Address, Failure, Hash32, Ix, Report, Sandbox, call, events, min_balance, pda_of, r, standard, user, w};
 use bombyx_primitives::{TaggedHasher, domain};
 
 const DROP_LEN: usize = 134;
@@ -139,4 +139,30 @@ fn authority_closes_only_after_expiry() {
     ok(&rep);
     assert_eq!(rep.appended, vec![(user(8), left)]);
     assert!(d.sb.account(&d.drop).is_none());
+}
+
+#[test]
+fn close_bits_reclaims_page_rent_after_expiry() {
+    let mut d = D::new(4, 50);
+    ok(&d.claim(1, true));
+    let auth = d.auth;
+    let bits = d.bits(0);
+    let close_bits = |d: &mut D, page: u32, to: Hash32, who: Address| {
+        d.sb.call(&call(d.p, vec![r(d.drop), w(bits)], Ix::op(4).u32(page).id(&to).0, None), &[who])
+    };
+    // Rejected before expiry.
+    assert_eq!(close_bits(&mut d, 0, user(8).0, auth).failure, Some(Failure::Exit(8)));
+    d.sb.env.mining_height = 51;
+    // Non-authority and zero recipient rejected.
+    assert_eq!(close_bits(&mut d, 0, user(8).0, user(2)).failure, Some(Failure::Exit(2)));
+    assert_eq!(close_bits(&mut d, 0, Hash32([0; 32]), auth).failure, Some(Failure::Exit(9)));
+    assert_eq!(d.sb.call(&call(d.p, vec![w(d.drop)], Ix::op(3).id(&Hash32([0; 32])).0, None), &[auth]).failure, Some(Failure::Exit(9)));
+    // Authority reclaims bitmap page rent and deletes the bits PDA.
+    let rep = close_bits(&mut d, 0, user(8).0, auth);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(user(8), min_balance(PAGE))]);
+    assert!(d.sb.account(&bits).is_none());
+    assert_eq!(events(&rep, "reclaim").len(), 1);
+    // Reclaiming an already-closed page fails.
+    assert_eq!(close_bits(&mut d, 0, user(8).0, auth).failure, Some(Failure::Exit(3)));
 }

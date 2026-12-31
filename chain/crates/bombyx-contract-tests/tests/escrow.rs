@@ -2,8 +2,8 @@
 
 use bombyx_contract_tests::{AccountMeta, Address, Failure, Hash32, Ix, Report, Sandbox, call, events, min_balance, pda_of, r, standard, user, w};
 
-const OFFER_LEN: usize = 187;
-const ACCT_LEN: usize = 73;
+const OFFER_LEN: usize = 219;
+const ACCT_LEN: usize = 77;
 const NONE: Hash32 = Hash32([0; 32]);
 
 fn ok(rep: &Report) {
@@ -92,14 +92,20 @@ impl E {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn create_raw(&mut self, tag: &[u8], give: u64, kind: u8, want_mint: &Hash32, want: u64, expiry: u64, signer: &Address) -> (Offer, Report) {
+    fn create_with_refund(&mut self, tag: &[u8], refund_to: &Hash32, give: u64, kind: u8, want_mint: &Hash32, want: u64, expiry: u64, signer: &Address) -> (Offer, Report) {
         let mut o = self.offer_of(tag);
         (o.give, o.want) = (give, want);
         let src = self.acct(&self.a, &self.maker.0);
-        let ix = Ix::op(0).short(tag).id(&self.maker.0).u64(give).u8(kind).id(want_mint).u64(want).u64(expiry);
+        let ix = Ix::op(0).short(tag).id(&self.maker.0).id(refund_to).u64(give).u8(kind).id(want_mint).u64(want).u64(expiry);
         let accs = vec![w(o.id), r(self.t), r(self.a), w(o.holder), w(src)];
         let rep = self.sb.call(&call(self.e, accs, ix.0, Some((0, offer_min() + holder_min()))), &[*signer]);
         (o, rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_raw(&mut self, tag: &[u8], give: u64, kind: u8, want_mint: &Hash32, want: u64, expiry: u64, signer: &Address) -> (Offer, Report) {
+        let refund_to = self.maker.0;
+        self.create_with_refund(tag, &refund_to, give, kind, want_mint, want, expiry, signer)
     }
 
     fn create(&mut self, tag: &[u8], give: u64, kind: u8, want: u64, expiry: u64) -> Offer {
@@ -314,4 +320,34 @@ fn take_fails_when_the_maker_swaps_terms_under_the_same_id() {
     exit(&s.take(&dearer, ta, vec![], Some(50_000)), 100);
     let fair = Offer { want: 50_000, ..dearer };
     ok(&s.take(&fair, ta, vec![], Some(50_000)));
+}
+
+#[test]
+fn escrow_refund_to_routes_bomx_and_rent_away_from_maker() {
+    let mut s = E::new();
+    let (maker, refund_addr) = (s.maker, user(8));
+    // Zero refund_to is rejected.
+    exit(&s.create_with_refund(b"bad", &NONE, 100, 0, &NONE, 50_000, 0, &maker).1, 9);
+
+    // Pre-create holder so create() refunds excess holder_min() to refund_to (not maker).
+    let pre = s.offer_of(b"pda");
+    let a = s.a;
+    s.open(a, &pre.id);
+    let (o, rep) = s.create_with_refund(b"pda", &refund_addr.0, 200, 0, &NONE, 50_000, 0, &maker);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(refund_addr, holder_min())]);
+
+    // Take routes both holder rent and offer rent + BOMX payment to refund_to.
+    let ta = s.open(a, &s.taker.0.clone());
+    let rep = s.take(&o, ta, vec![], Some(50_000));
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(refund_addr, holder_min()), (refund_addr, offer_min() + 50_000)]);
+
+    // Cancel also routes both rents to refund_to.
+    let (o2, rep) = s.create_with_refund(b"pda2", &refund_addr.0, 100, 0, &NONE, 50_000, 0, &maker);
+    ok(&rep);
+    let ma = s.acct(&a, &maker.0);
+    let rep = s.cancel(&o2, ma, &maker);
+    ok(&rep);
+    assert_eq!(rep.appended, vec![(refund_addr, holder_min()), (refund_addr, offer_min())]);
 }

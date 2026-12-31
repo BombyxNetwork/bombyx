@@ -300,7 +300,7 @@ fn checkpoint(ctx: &OrderContext<'_>, e: &EscrowLock, r: &Receipt) -> Result<App
         return Err(OrderError::Closing);
     }
     check_receipt(ctx, e, r)?;
-    if r.seq <= e.seq {
+    if r.seq == 0 {
         return Err(OrderError::ReceiptSeq);
     }
     let c = r.cumulative;
@@ -311,7 +311,8 @@ fn checkpoint(ctx: &OrderContext<'_>, e: &EscrowLock, r: &Receipt) -> Result<App
     let mut pays = Vec::with_capacity(2);
     pay(s.provider, e.terms.provider, &mut pays);
     pay(s.dev, ctx.dev_fund, &mut pays);
-    Ok(Applied { escrow: EscrowLock { settled: c, seq: r.seq, ..*e }, pays, miner: s.miner })
+    // Receipts are ordered strictly by cumulative amount; do not let receipt.seq advance e.seq (the batch watermark).
+    Ok(Applied { escrow: EscrowLock { settled: c, ..*e }, pays, miner: s.miner })
 }
 
 fn challenge(ctx: &OrderContext<'_>, e: &EscrowLock, r: &Receipt) -> Result<EscrowLock, OrderError> {
@@ -320,13 +321,14 @@ fn challenge(ctx: &OrderContext<'_>, e: &EscrowLock, r: &Receipt) -> Result<Escr
         return Err(OrderError::ChallengeEnded);
     }
     check_receipt(ctx, e, r)?;
-    if r.seq <= c.seq {
+    if r.seq == 0 {
         return Err(OrderError::ReceiptSeq);
     }
     if r.cumulative <= c.cumulative || r.cumulative > e.terms.budget {
         return Err(OrderError::Cumulative);
     }
-    Ok(EscrowLock { closing: Some(Closing { cumulative: r.cumulative, seq: r.seq, deadline: c.deadline }), ..*e })
+    // Challenges win strictly by higher cumulative amount regardless of receipt.seq; keep c.seq as the batch watermark.
+    Ok(EscrowLock { closing: Some(Closing { cumulative: r.cumulative, seq: c.seq, deadline: c.deadline }), ..*e })
 }
 
 fn escrow_out(value: Amount, e: EscrowLock) -> TxOut {
@@ -422,13 +424,14 @@ pub fn transition(
                 None => (e.settled, e.seq),
                 Some(r) => {
                     check_receipt(ctx, &e, r)?;
-                    if r.seq <= e.seq {
+                    if r.seq == 0 {
                         return Err(OrderError::ReceiptSeq);
                     }
                     if r.cumulative <= e.settled || r.cumulative > e.terms.budget {
                         return Err(OrderError::Cumulative);
                     }
-                    (r.cumulative, r.seq)
+                    // Keep e.seq as the batch watermark so a receipt's seq cannot block Deliver or Challenge.
+                    (r.cumulative, e.seq)
                 }
             };
             let closing = Some(Closing { cumulative, seq, deadline: anchored_deadline(ctx, *anchor, e.terms.challenge_blocks)? });
@@ -493,7 +496,7 @@ pub fn transition(
             }
             let msg = avail_msg(ctx.chain, &e.order_id, batch.seq, result_commitment);
             check_auth(gateway, e.terms.gateway, Role::Gateway, &msg)?;
-            if batch.seq <= last_seq {
+            if batch.seq <= last_seq || receipt.as_ref().is_some_and(|r| r.seq == batch.seq) {
                 return Err(OrderError::ReceiptSeq);
             }
             if batch.price == Amount::ZERO || batch.cumulative != base.checked_add(batch.price)? {

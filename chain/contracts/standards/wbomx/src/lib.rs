@@ -41,12 +41,14 @@ pub mod wbomx {
         emit!(ctx, InitEvent { mint: mint.id() })
     }
 
-    pub fn wrap(ctx: &Ctx, accounts: &mut Wrap) -> Result {
+    pub fn wrap(ctx: &Ctx, accounts: &mut Wrap, amount: u64) -> Result {
         let Wrap { vault, mint, to, brc1 } = accounts;
         check_token(ctx, *brc1, *mint)?;
+        require!(amount > 0, Error::BAD_ARGUMENT);
         let held = vault.balance().checked_sub(vault.base).ok_or(Error::INSUFFICIENT)?;
-        let amount = held.checked_sub(vault.backing).filter(|a| *a > 0).ok_or(Error::BAD_ARGUMENT)?;
-        vault.backing = held;
+        let surplus = held.checked_sub(vault.backing).ok_or(Error::INSUFFICIENT)?;
+        require!(surplus >= amount, Error::INSUFFICIENT);
+        vault.backing = vault.backing.checked_add(amount).ok_or(Error::OVERFLOW)?;
         let mut b = Buf::new(BRC1_MINT_TO);
         b.put(&amount.to_le_bytes());
         ctx.invoke(*brc1, &[(*mint, true), (*to, true)], b.bytes(), &[&[b"auth"]])?;

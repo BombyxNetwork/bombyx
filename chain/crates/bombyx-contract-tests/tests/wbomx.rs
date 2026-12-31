@@ -4,7 +4,7 @@ use bombyx_contract_tests::{Address, Hash32, Ix, Report, Sandbox, call, min_bala
 
 const VAULT_LEN: usize = 17;
 const MINT_LEN: usize = 42;
-const ACCT_LEN: usize = 73;
+const ACCT_LEN: usize = 77;
 const META_LEN: usize = 310;
 
 fn ok(rep: &Report) {
@@ -44,8 +44,11 @@ impl W {
     }
 
     fn wrap(&mut self, to: Hash32, amount: u64, brc1: Hash32) -> Report {
-        let dep = (amount > 0).then_some((0, amount));
-        self.sb.call(&call(self.p, vec![w(self.vault), w(self.mint), w(to), r(brc1)], vec![1], dep), &[user(9)])
+        self.wrap_with_deposit(to, amount, (amount > 0).then_some(amount), brc1)
+    }
+
+    fn wrap_with_deposit(&mut self, to: Hash32, amount: u64, deposit: Option<u64>, brc1: Hash32) -> Report {
+        self.sb.call(&call(self.p, vec![w(self.vault), w(self.mint), w(to), r(brc1)], Ix::op(1).u64(amount).0, deposit.map(|d| (0, d))), &[user(9)])
     }
 
     fn unwrap(&mut self, from: Hash32, amount: u64, to: &Address, signer: Address) -> Report {
@@ -111,4 +114,22 @@ fn rejects_a_fake_token_program_and_foreign_mints() {
     let ix = Ix::op(2).u64(100).id(&user(1).0);
     assert!(!t.sb.call(&call(t.p, vec![w(t.vault), w(other_mint), w(other), r(t.brc1)], ix.0, None), &[user(1)]).ok());
     assert_eq!(t.backing(), 100);
+}
+
+#[test]
+fn wrap_mints_explicit_amount_and_ignores_unrelated_surplus() {
+    let mut t = W::new();
+    let alice = user(5);
+    let a = t.open(&alice);
+    let brc1 = t.brc1;
+    // Simulate stray BOMX sent directly to the vault.
+    t.sb.airdrop(t.vault, 500);
+    // Wrapping an explicit 1_000 mints only 1_000, not 1_500.
+    ok(&t.wrap(a, 1_000, brc1));
+    assert_eq!((t.amount(&a), t.supply(), t.backing()), (1_000, 1_000, 1_000));
+    // Requesting more than available surplus (500 stray + 100 deposit = 600 < 1_000) fails cleanly.
+    assert!(!t.wrap_with_deposit(a, 1_000, Some(100), brc1).ok());
+    // Zero amount is rejected even when stray surplus exists.
+    assert!(!t.wrap_with_deposit(a, 0, None, brc1).ok());
+    assert_eq!((t.amount(&a), t.supply(), t.backing()), (1_000, 1_000, 1_000));
 }
