@@ -1128,6 +1128,29 @@ impl Chain {
         }
     }
 
+    fn is_mined_ancestor(&self, txn: &WriteTransaction, anc: &Hash48, desc: &Hash48) -> Result<bool, ChainError> {
+        let Some(a) = mindex_w(txn, anc)? else {
+            return Ok(false);
+        };
+        let mut cur = *desc;
+        let Some(mut e) = mindex_w(txn, &cur)? else {
+            return Ok(false);
+        };
+        loop {
+            if e.height < a.height {
+                return Ok(false);
+            }
+            if e.height == a.height {
+                return Ok(cur == *anc);
+            }
+            if mactive_w(txn, e.height)?.map(|x| x.0) == Some(cur) {
+                return Ok(mactive_w(txn, a.height)?.map(|x| x.0) == Some(*anc));
+            }
+            cur = e.parent;
+            e = mindex_w(txn, &cur)?.ok_or_else(|| st("broken mined ancestry"))?;
+        }
+    }
+
     fn is_ancestor(&self, txn: &WriteTransaction, anc: &Hash48, desc: &Hash48) -> Result<bool, ChainError> {
         let Some(a) = tindex_w(txn, anc)? else {
             return Ok(false);
@@ -1302,6 +1325,22 @@ impl Chain {
         let expected = parent.height + 1;
         if h.height != expected {
             return Err(ChainError::Height { got: h.height, expected });
+        }
+        // Reject side mined blocks anchored at or behind the finalized point (or far behind tip during cold start)
+        // before running expensive PoW/ZK verification or writing to disk.
+        const MAX_PRE_FINAL_MINED_LAG: u64 = 64;
+        let final_entry = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?;
+        if final_entry.mining_height > 0 {
+            if h.height <= final_entry.mining_height
+                || !self.is_mined_ancestor(&txn, &final_entry.last_mined, &h.parent)?
+            {
+                return Err(ChainError::NotAfterFinal);
+            }
+        } else {
+            let tip_entry = tindex_of(&txn, &tip_w(&txn)?)?;
+            if tip_entry.mining_height.saturating_sub(h.height) > MAX_PRE_FINAL_MINED_LAG {
+                return Err(ChainError::NotAfterFinal);
+            }
         }
         if h.target != self.next_target_for(&parent)? {
             return Err(ChainError::Target);

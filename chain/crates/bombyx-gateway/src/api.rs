@@ -14,7 +14,7 @@ use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::{EscrowLock, Lock};
 use bombyx_wallet::auth::AuthFile;
 use bombyx_wallet::rpc::Rpc;
-use bombyx_wallet::service::{AuthError, MAX_CLOCK_SKEW_SECS, ReplayGuard};
+use bombyx_wallet::service::{AuthError, MAX_CLOCK_SKEW_SECS, PendingReplay, ReplayGuard};
 use bombyx_wallet::parse_hash;
 use serde_json::{Value, json};
 
@@ -69,6 +69,7 @@ pub struct App {
     replay: ReplayGuard,
     public_read: IpRateLimiter,
     public_model: IpRateLimiter,
+    channel_rate: IpRateLimiter,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
     results_delivered: AtomicU64,
@@ -85,6 +86,7 @@ impl App {
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
             public_read: IpRateLimiter::new(60, 30),
             public_model: IpRateLimiter::new(10, 10),
+            channel_rate: IpRateLimiter::new(40, 80),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -136,7 +138,23 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/orders/{oid}/batches", post(upload_batch))
         .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
         .layer(DefaultBodyLimit::max(limit));
-    small.merge(proposals).merge(manifests).merge(payloads).with_state(app)
+    small
+        .merge(proposals)
+        .merge(manifests)
+        .merge(payloads)
+        .layer(middleware::from_fn_with_state(app.clone(), channel_rate_limit))
+        .with_state(app)
+}
+
+async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    if let Some(peer) = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()) {
+        let ip = bombyx_channel::server::rate_limit_ip(peer);
+        if !ip.is_loopback() && !app.channel_rate.allow(ip) {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return (StatusCode::TOO_MANY_REQUESTS, "err too many requests\n").into_response();
+        }
+    }
+    next.run(req).await
 }
 
 async fn public_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
@@ -238,12 +256,29 @@ struct Req {
     body: Bytes,
 }
 
-fn authenticate(app: &App, r: &Req, now: u64) -> Result<Address, ApiError> {
+fn verify_auth(app: &App, r: &Req, now: u64) -> Result<PendingReplay, ApiError> {
     let get = |k: &str| r.headers.get(k).and_then(|v| v.to_str().ok());
-    app.replay.authenticate(&app.store.gw.chain, &app.store.gw.address, r.method.as_str(), &r.path, &r.body, get, now).map_err(|e| match e {
+    app.replay.verify(&app.store.gw.chain, &app.store.gw.address, r.method.as_str(), &r.path, &r.body, get, now).map_err(|e| match e {
         AuthError::Unauthorized(m) => ApiError(StatusCode::UNAUTHORIZED, m),
         AuthError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
     })
+}
+
+fn commit_replay(app: &App, pending: PendingReplay, now: u64) -> Result<(), ApiError> {
+    app.replay.commit(pending, now).map_err(|e| match e {
+        AuthError::Unauthorized(m) => ApiError(StatusCode::UNAUTHORIZED, m),
+        AuthError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
+    })
+}
+
+fn should_record_replay(app: &App, path: &str, who: &Address) -> bool {
+    // Routes that already proved order membership, funded proposal validity, or bonded manifest eligibility
+    // before returning Ok(resp) are always recorded; generic list/heartbeat routes only record known
+    // participants so unfunded free keys cannot fill the global replay cache.
+    path.starts_with("/v1/orders/")
+        || path.starts_with("/v1/proposals")
+        || path == "/v1/provider/manifests"
+        || app.store.has_any_order(who)
 }
 
 async fn run(
@@ -258,8 +293,13 @@ async fn run(
     let r = Req { method, path, headers, body };
     let res = tokio::task::spawn_blocking(move || {
         let t = now();
-        let who = authenticate(&app, &r, t)?;
-        f(&app, who, &r.body, t)
+        let pending = verify_auth(&app, &r, t)?;
+        let who = pending.who;
+        let resp = f(&app, who, &r.body, t)?;
+        if should_record_replay(&app, &r.path, &who) {
+            commit_replay(&app, pending, t)?;
+        }
+        Ok::<_, ApiError>(resp)
     })
     .await;
     match res {
@@ -987,10 +1027,12 @@ async fn get_chunks(
     };
     let app2 = app.clone();
     let check = tokio::task::spawn_blocking(move || -> Result<(Hash48, bool), ApiError> {
-        let who = authenticate(&app2, &req, now())?;
+        let t = now();
+        let pending = verify_auth(&app2, &req, t)?;
         let order = oid(&o)?;
-        require(&known_order(&app2, &order)?, &who, &[Role::Customer])?;
+        require(&known_order(&app2, &order)?, &pending.who, &[Role::Customer])?;
         let b = ensure_batch(&app2, &order, seq)?;
+        commit_replay(&app2, pending, t)?;
         Ok((order, b.result.is_some()))
     })
     .await;
@@ -1218,6 +1260,7 @@ mod tests {
         m: Hash48,
         e: EscrowLock,
         mock: Arc<Mock>,
+        app: Arc<App>,
         dir: std::path::PathBuf,
         _rt: tokio::runtime::Runtime,
     }
@@ -1271,8 +1314,8 @@ mod tests {
         let public = pl.local_addr().unwrap();
         let pr = public_router(app.clone());
         rt.spawn(async move { axum::serve(pl, pr).await });
-        rt.spawn(serve(l, app));
-        T { addr, public, chain, gw, m, e, mock, dir, _rt: rt }
+        rt.spawn(serve(l, app.clone()));
+        T { addr, public, chain, gw, m, e, mock, app, dir, _rt: rt }
     }
 
     impl T {
@@ -2175,5 +2218,35 @@ mod tests {
 
         let info3 = http(t.addr, "GET", "/v1/info", &[], b"").unwrap().json().unwrap();
         assert!(info3["models"][0]["min_median_latency_secs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn unfunded_free_keys_do_not_fill_replay_cache_and_channel_rate_limits_remote_ip() {
+        let t = setup("replay-dos", Limits::default());
+        // 128 distinct unfunded keys spam signed routes (list, heartbeat, unknown order).
+        // None of them should consume ReplayGuard slots, so an honest participant never sees 503.
+        for i in 10u8..138u8 {
+            let c = t.client(i);
+            assert_eq!(c.call("GET", "/v1/customer/orders", b"").unwrap().status, 200);
+            assert_eq!(c.call("POST", "/v1/provider/heartbeat", br#"{"workers":1,"idle":1}"#).unwrap().status, 200);
+            assert_eq!(c.call("GET", &t.p(""), b"").unwrap().status, 404);
+        }
+        assert_eq!(t.app.replay.len(), 0, "unfunded free keys must not populate the replay cache");
+        // Honest customer still gets normal 200 (never 503 replay cache full) and IS recorded.
+        let cust = t.client(1);
+        assert_eq!(cust.call("POST", &t.p("/batches"), &t.batch_body(1, Q, Q)).unwrap().status, 200);
+        assert_eq!(cust.call("GET", &t.p(""), b"").unwrap().status, 200);
+        assert_eq!(t.app.replay.len(), 2);
+
+        // Verify channel_rate throttles a non-loopback IP after burst (80).
+        let remote: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let mut denied = false;
+        for _ in 0..100 {
+            if !t.app.channel_rate.allow(remote) {
+                denied = true;
+                break;
+            }
+        }
+        assert!(denied, "non-loopback IP must be rate-limited on channel router");
     }
 }

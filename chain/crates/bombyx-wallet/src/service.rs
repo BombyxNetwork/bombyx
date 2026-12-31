@@ -97,6 +97,12 @@ struct ReplayState {
     last_sweep: u64,
 }
 
+pub struct PendingReplay {
+    pub who: Address,
+    digest: Hash48,
+    exp: u64,
+}
+
 pub struct ReplayGuard {
     state: std::sync::Mutex<ReplayState>,
     cap: usize,
@@ -135,6 +141,65 @@ impl ReplayGuard {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn verify<'h>(
+        &self,
+        chain: &ChainId,
+        service: &Address,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        header: impl Fn(&str) -> Option<&'h str>,
+        now: u64,
+    ) -> std::result::Result<PendingReplay, AuthError> {
+        use crate::http::{HDR_AUTH, HDR_NONCE, HDR_TIME};
+        let unauth = |m: String| AuthError::Unauthorized(m);
+        let h = |k: &str| header(k).ok_or_else(|| unauth(format!("missing header {k}")));
+        let time: u64 = h(HDR_TIME)?.parse().map_err(|_| unauth("bad time header".into()))?;
+        let nonce: u64 = h(HDR_NONCE)?.parse().map_err(|_| unauth("bad nonce header".into()))?;
+        let auth_bytes = crate::hex_bytes(h(HDR_AUTH)?).map_err(unauth)?;
+        let auth = Authorization::from_bytes(&auth_bytes).map_err(|e| unauth(e.to_string()))?;
+        let req = Request { method, path, body, time, nonce };
+        let (who, digest) = verify_request(chain, service, &req, &auth, now).map_err(unauth)?;
+        {
+            let st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
+            if st.seen.contains_key(&digest) {
+                return Err(unauth("replayed request".into()));
+            }
+        }
+        // Cap expiry window so a caller cannot pin replay entries past now + MAX_CLOCK_SKEW_SECS.
+        let exp = time.saturating_add(MAX_CLOCK_SKEW_SECS).min(now.saturating_add(MAX_CLOCK_SKEW_SECS.saturating_mul(2)));
+        Ok(PendingReplay { who, digest, exp })
+    }
+
+    pub fn commit(&self, p: PendingReplay, now: u64) -> std::result::Result<(), AuthError> {
+        let mut st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
+        if st.seen.contains_key(&p.digest) {
+            return Err(AuthError::Unauthorized("replayed request".into()));
+        }
+        let signer_count = st.by_signer.get(&p.who).copied().unwrap_or(0);
+        if (signer_count >= self.per_signer_cap || st.seen.len() >= self.cap) && now > st.last_sweep {
+            Self::sweep(&mut st, now);
+        }
+        if st.by_signer.get(&p.who).copied().unwrap_or(0) >= self.per_signer_cap {
+            return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
+        }
+        if st.seen.len() >= self.cap {
+            return Err(AuthError::Busy("replay cache full, retry later".into()));
+        }
+        st.seen.insert(p.digest, (p.exp, p.who));
+        *st.by_signer.entry(p.who).or_insert(0) += 1;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().map_or(0, |st| st.seen.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn authenticate<'h>(
         &self,
         chain: &ChainId,
@@ -145,33 +210,9 @@ impl ReplayGuard {
         header: impl Fn(&str) -> Option<&'h str>,
         now: u64,
     ) -> std::result::Result<Address, AuthError> {
-        use crate::http::{HDR_AUTH, HDR_NONCE, HDR_TIME};
-        let unauth = |m: String| AuthError::Unauthorized(m);
-        let h = |k: &str| header(k).ok_or_else(|| unauth(format!("missing header {k}")));
-        let time: u64 = h(HDR_TIME)?.parse().map_err(|_| unauth("bad time header".into()))?;
-        let nonce: u64 = h(HDR_NONCE)?.parse().map_err(|_| unauth("bad nonce header".into()))?;
-        let auth_bytes = crate::hex_bytes(h(HDR_AUTH)?).map_err(unauth)?;
-        let auth = Authorization::from_bytes(&auth_bytes).map_err(|e| unauth(e.to_string()))?;
-        let req = Request { method, path, body, time, nonce };
-        let (who, digest) = verify_request(chain, service, &req, &auth, now).map_err(unauth)?;
-        let mut st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
-        if st.seen.contains_key(&digest) {
-            return Err(unauth("replayed request".into()));
-        }
-        let signer_count = st.by_signer.get(&who).copied().unwrap_or(0);
-        if (signer_count >= self.per_signer_cap || st.seen.len() >= self.cap) && now > st.last_sweep {
-            Self::sweep(&mut st, now);
-        }
-        if st.by_signer.get(&who).copied().unwrap_or(0) >= self.per_signer_cap {
-            return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
-        }
-        if st.seen.len() >= self.cap {
-            return Err(AuthError::Busy("replay cache full, retry later".into()));
-        }
-        // Cap expiry window so a caller cannot pin replay entries past now + MAX_CLOCK_SKEW_SECS.
-        let exp = time.saturating_add(MAX_CLOCK_SKEW_SECS).min(now.saturating_add(MAX_CLOCK_SKEW_SECS.saturating_mul(2)));
-        st.seen.insert(digest, (exp, who));
-        *st.by_signer.entry(who).or_insert(0) += 1;
+        let p = self.verify(chain, service, method, path, body, header, now)?;
+        let who = p.who;
+        self.commit(p, now)?;
         Ok(who)
     }
 }

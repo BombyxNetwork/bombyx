@@ -499,9 +499,32 @@ fn reorg_cannot_cross_the_final_block() {
     }
     let root = c.state_root().unwrap();
     let below = c.active_id(6).unwrap().unwrap();
-    let side = side_branch(&c, &below, 6, &addr(&kp(4)));
+    let side = side_branch(&c, &below, 1, &addr(&kp(4)));
     assert_eq!(c.accept_tblock(&side[0], NOW), Err(ChainError::NotAfterFinal));
     assert!(c.tindex(&side[0].id()).unwrap().is_none());
+
+    // A mined side block whose parent is genesis (or below final_mining_height) is rejected before storage.
+    let gen_m = c.mined_at(0).unwrap().unwrap().0;
+    let gen_t = c.active_id(0).unwrap().unwrap();
+    let (mut gh, gcb) = c.mined_template(&gen_t, &gen_m, addr(&kp(4)), voter().public_key().key_id(), mined_time(&c, 1)).unwrap();
+    let gcert = DevHashWork::mine(&mut gh, 0, u64::MAX).unwrap();
+    let gside = MEntry { header: gh, coinbase: gcb, vote_pk: voter().public_key().clone() };
+    assert_eq!(c.accept_mined(&gside, &gcert, NOW), Err(ChainError::NotAfterFinal));
+    assert!(c.mined(&gside.id()).unwrap().is_none());
+
+    // Even before finality activates (final_height == 0), a genesis-parent mined block far behind tip is rejected.
+    let pre = chain();
+    for _ in 0..70 {
+        extend(&pre, &m, vec![]);
+    }
+    assert_eq!(pre.final_block().unwrap().1.mining_height, 0);
+    let pgen_m = pre.mined_at(0).unwrap().unwrap().0;
+    let pgen_t = pre.active_id(0).unwrap().unwrap();
+    let (mut ph, pcb) = pre.mined_template(&pgen_t, &pgen_m, addr(&kp(4)), voter().public_key().key_id(), mined_time(&pre, 1)).unwrap();
+    let pcert = DevHashWork::mine(&mut ph, 0, u64::MAX).unwrap();
+    let pside = MEntry { header: ph, coinbase: pcb, vote_pk: voter().public_key().clone() };
+    assert_eq!(pre.accept_mined(&pside, &pcert, NOW), Err(ChainError::NotAfterFinal));
+    assert!(pre.mined(&pside.id()).unwrap().is_none());
 
     let at = c.active_id(7).unwrap().unwrap();
     let side = side_branch(&c, &at, 4, &addr(&kp(4)));

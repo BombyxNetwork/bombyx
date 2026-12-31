@@ -501,16 +501,26 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let path = parts.uri.path_and_query().map_or("/v1/share", |p| p.as_str());
         let get = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
         let p = &app.pool;
-        let who = match app.replay.authenticate(&p.chain, &p.cfg.address, "POST", path, &body, get, t) {
+        let pending = match app.replay.verify(&p.chain, &p.cfg.address, "POST", path, &body, get, t) {
             Ok(w) => w,
             Err(AuthError::Unauthorized(m)) => return fail(StatusCode::UNAUTHORIZED, m),
             Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
         };
+        let who = pending.who;
         if !app.by_miner.allow(&who) {
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
         }
-        share_reply(&app, who, worker, &body, t, false)
+        let resp = share_reply(&app, who, worker, &body, t, false);
+        if resp.status().is_success()
+            && let Err(e) = app.replay.commit(pending, t)
+        {
+            return match e {
+                AuthError::Unauthorized(m) => fail(StatusCode::UNAUTHORIZED, m),
+                AuthError::Busy(m) => fail(StatusCode::SERVICE_UNAVAILABLE, m),
+            };
+        }
+        resp
     })
     .await
 }

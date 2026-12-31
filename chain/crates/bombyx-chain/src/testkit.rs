@@ -68,8 +68,10 @@ pub fn mine_m_at(c: &Chain, anchor: &Hash48, parent: &Hash48, payee: &Address, d
     let (mut header, coinbase) = c.mined_template(anchor, parent, *payee, k.public_key().key_id(), mined_time(c, h) + delay).unwrap();
     let cert = DevHashWork::mine(&mut header, 0, u64::MAX).unwrap();
     let e = MEntry { header, coinbase, vote_pk: k.public_key().clone() };
-    c.accept_mined(&e, &cert, NOW).unwrap();
-    e
+    match c.accept_mined(&e, &cert, NOW) {
+        Ok(_) | Err(ChainError::NotAfterFinal) => e,
+        Err(err) => panic!("accept_mined failed: {err:?}"),
+    }
 }
 
 pub fn mine_m(c: &Chain, payee: &Address) -> MEntry {

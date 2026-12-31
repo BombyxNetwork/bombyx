@@ -509,7 +509,7 @@ impl Core {
                     }
                 }
             }
-            Err(ChainError::TimeTooNew) => {}
+            Err(ChainError::TimeTooNew | ChainError::NotAfterFinal) => {}
             Err(err @ ChainError::Store(_)) => self.log(|| format!("storage error: {err}")),
             Err(ChainError::Block(be)) if be.is_certificate_only() => {
                 if let Some(f) = from {
