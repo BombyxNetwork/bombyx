@@ -981,18 +981,35 @@ pub fn fetch_result(conn: &Conn, rpc: &Rpc, order: &Hash48, seq: u64, receipt: b
     let b = AuthFile::decode(&read_file(&file(conn, order, seq, "batch"))?)?.batch()?;
     let (_, e, _) = live_escrow(rpc, order)?;
     let result = c.call("GET", &opath(order, &format!("/batches/{seq}/result")), b"")?.ok()?;
-    let a = AuthFile::decode(&c.call("GET", &opath(order, &format!("/batches/{seq}/avail")), b"")?.text()?)?;
     let rc = result_commitment(order, seq, &b.input_commitment, &result);
-    let ok = a.kind == "avail"
-        && a.order == *order
-        && a.u64("seq")? == seq
-        && a.hash("result")? == rc
-        && a.auth.policy.address() == e.terms.gateway
-        && a.auth.policy.authorizes(&avail_msg(&c.chain, order, seq, &rc), &a.auth.signature) == Ok(true);
-    if !ok {
-        return Err("result does not match the gateway's signed availability confirmation".into());
+    let avail_resp = c.call("GET", &opath(order, &format!("/batches/{seq}/avail")), b"")?;
+    if avail_resp.status == 403 {
+        let (_, usage) = receipt_preview(conn, order, seq, &result)?;
+        if usage.cost != Amount::ZERO || usage.succeeded != 0 {
+            return Err(format!("gateway refused availability proof for billable result: {}", avail_resp.text().unwrap_or_default()));
+        }
+        let view = order_view(&c, order)?.ok_or("gateway does not know the order")?;
+        let committed = view["batches"]
+            .as_array()
+            .and_then(|bs| bs.iter().find(|x| x["seq"].as_u64() == Some(seq)))
+            .and_then(|x| x["result_commitment"].as_str())
+            .ok_or("gateway did not publish result commitment for zero-cost result")?;
+        if committed != rc.to_string() {
+            return Err("zero-cost result does not match the gateway's result commitment".into());
+        }
+    } else {
+        let a = AuthFile::decode(&avail_resp.text()?)?;
+        let ok = a.kind == "avail"
+            && a.order == *order
+            && a.u64("seq")? == seq
+            && a.hash("result")? == rc
+            && a.auth.policy.address() == e.terms.gateway
+            && a.auth.policy.authorizes(&avail_msg(&c.chain, order, seq, &rc), &a.auth.signature) == Ok(true);
+        if !ok {
+            return Err("result does not match the gateway's signed availability confirmation".into());
+        }
+        save(&file(conn, order, seq, "avail"), &a.encode())?;
     }
-    save(&file(conn, order, seq, "avail"), &a.encode())?;
     save_bytes(&file(conn, order, seq, "result"), &result)?;
     if receipt {
         sign_receipt(conn, &c, order, seq, &result)?;

@@ -8,6 +8,12 @@ use crate::store::{AUXUNDO, EPOCHS, EpochSummary, META_PRUNED, PARTVOTES, SEATFE
 
 pub(super) const PARTICIPATION_LAG: u64 = 3;
 
+pub(super) enum EvidenceAction {
+    Reject,
+    VoidOnly,
+    Slash(Vec<u8>),
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct AuxUndo {
     pub settled: Vec<OutPoint>,
@@ -123,7 +129,10 @@ impl Chain {
         let mut seats = HashMap::new();
         for h in first..=top {
             let (mid, _) = mactive_w(txn, h)?.ok_or_else(|| st("mactive gap"))?;
-            *seats.entry(mblock_header(txn, &mid)?.vote_key).or_insert(0u64) += 1;
+            let vk = mblock_header(txn, &mid)?.vote_key;
+            if vk != Hash48::ZERO {
+                *seats.entry(vk).or_insert(0u64) += 1;
+            }
         }
         Ok(Some(Committee { id, seats }))
     }
@@ -182,7 +191,9 @@ impl Chain {
             first = false;
             let hb = mblocks.get(cur.as_bytes().as_slice()).map_err(st)?.ok_or_else(|| st("missing mined block"))?;
             let h = Header::read(&mut Reader::new(hb.value())).map_err(st)?;
-            *seats.entry(h.vote_key).or_insert(0u64) += 1;
+            if h.vote_key != Hash48::ZERO {
+                *seats.entry(h.vote_key).or_insert(0u64) += 1;
+            }
             cur = m.parent;
         }
         Ok(Some(seats))
@@ -270,7 +281,7 @@ impl Chain {
         let mut weight = 0u64;
         for (key, sig) in &proof.sigs {
             let seats = *c.seats.get(key).ok_or(bad("signer is not in the committee"))?;
-            let pk = vote_pk(txn, key)?.ok_or_else(|| st("missing vote key"))?;
+            let pk = vote_pk(txn, key)?.ok_or(bad("missing vote key"))?;
             if !(Vote { link: *l, key: *key, sig: sig.clone() }).verify(&self.params.chain_id, &pk) {
                 return Err(bad("invalid signature"));
             }
@@ -290,8 +301,11 @@ impl Chain {
         }
         for (i, ev) in aux.evidence.iter().enumerate() {
             let void_key = self.voidable(txn, &cx, ev)?;
-            let key = self.record_evidence(txn, ev, h.slot, mining_height, void_key.is_some())?.ok_or(ChainError::Evidence(i))?;
-            undo.slashed.push(key);
+            match self.record_evidence(txn, ev, h.slot, mining_height, void_key.is_some())? {
+                EvidenceAction::Reject => return Err(ChainError::Evidence(i)),
+                EvidenceAction::Slash(key) => undo.slashed.push(key),
+                EvidenceAction::VoidOnly => {}
+            }
             if let Some(key) = void_key {
                 put(txn, VOIDED, &key, &[])?;
                 undo.voided.push(key);
@@ -327,28 +341,32 @@ impl Chain {
         Ok(get(txn, VOIDED, &key)?.is_none().then_some(key))
     }
 
-    fn latest_slash_r(&self, txn: &ReadTransaction, key: &Hash48) -> Result<Option<u64>, ChainError> {
+    fn latest_slash_r(&self, txn: &ReadTransaction, key: &Hash48) -> Result<Option<(u64, Option<u64>)>, ChainError> {
         let t = txn.open_table(SLASHED).map_err(st)?;
         let lo = slashed_key(key, 0);
         let hi = slashed_key(key, u64::MAX);
         let Some(item) = t.range(lo.as_slice()..=hi.as_slice()).map_err(st)?.next_back() else {
             return Ok(None);
         };
-        let (k, _) = item.map_err(st)?;
+        let (k, v) = item.map_err(st)?;
         let bytes: [u8; 8] = k.value().get(48..56).ok_or_else(|| st("slashed key len"))?.try_into().map_err(st)?;
-        Ok(Some(u64::from_be_bytes(bytes)))
+        let mh = u64::from_be_bytes(bytes);
+        let slot = v.value().get(9..17).and_then(|s| s.try_into().ok()).map(u64::from_be_bytes);
+        Ok(Some((mh, slot)))
     }
 
-    fn latest_slash_w(&self, txn: &WriteTransaction, key: &Hash48) -> Result<Option<u64>, ChainError> {
+    fn latest_slash_w(&self, txn: &WriteTransaction, key: &Hash48) -> Result<Option<(u64, Option<u64>)>, ChainError> {
         let t = txn.open_table(SLASHED).map_err(st)?;
         let lo = slashed_key(key, 0);
         let hi = slashed_key(key, u64::MAX);
         let Some(item) = t.range(lo.as_slice()..=hi.as_slice()).map_err(st)?.next_back() else {
             return Ok(None);
         };
-        let (k, _) = item.map_err(st)?;
+        let (k, v) = item.map_err(st)?;
         let bytes: [u8; 8] = k.value().get(48..56).ok_or_else(|| st("slashed key len"))?.try_into().map_err(st)?;
-        Ok(Some(u64::from_be_bytes(bytes)))
+        let mh = u64::from_be_bytes(bytes);
+        let slot = v.value().get(9..17).and_then(|s| s.try_into().ok()).map(u64::from_be_bytes);
+        Ok(Some((mh, slot)))
     }
 
     fn offence_tag(ev: &Evidence) -> [u8; 9] {
@@ -366,6 +384,13 @@ impl Chain {
         b
     }
 
+    fn slash_value(ev: &Evidence, block_slot: u64) -> [u8; 17] {
+        let mut b = [0u8; 17];
+        b[..9].copy_from_slice(&Self::offence_tag(ev));
+        b[9..].copy_from_slice(&block_slot.to_be_bytes());
+        b
+    }
+
     fn offence_slashed_r(&self, txn: &ReadTransaction, ev: &Evidence) -> Result<bool, ChainError> {
         let key = ev.offender();
         let want = Self::offence_tag(ev);
@@ -374,7 +399,7 @@ impl Chain {
         let hi = slashed_key(&key, u64::MAX);
         for item in t.range(lo.as_slice()..=hi.as_slice()).map_err(st)? {
             let (_, v) = item.map_err(st)?;
-            if v.value() == want.as_slice() {
+            if v.value().get(..9) == Some(want.as_slice()) {
                 return Ok(true);
             }
         }
@@ -389,7 +414,7 @@ impl Chain {
         let hi = slashed_key(&key, u64::MAX);
         for item in t.range(lo.as_slice()..=hi.as_slice()).map_err(st)? {
             let (_, v) = item.map_err(st)?;
-            if v.value() == want.as_slice() {
+            if v.value().get(..9) == Some(want.as_slice()) {
                 return Ok(true);
             }
         }
@@ -431,12 +456,18 @@ impl Chain {
         {
             return Ok(false);
         }
-        let Some(last_mh) = self.latest_slash_r(txn, &key)? else {
+        let Some((last_mh, last_slot)) = self.latest_slash_r(txn, &key)? else {
             return Ok(true);
         };
         let newer_offence = match ev {
             Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
-            Evidence::Blocks((h, _), _) => self.slot_at_mh_r(txn, last_mh)?.is_some_and(|s| h.slot > s),
+            Evidence::Blocks((h, _), _) => {
+                let slash_slot = match last_slot {
+                    Some(s) => Some(s),
+                    None => self.slot_at_mh_r(txn, last_mh)?,
+                };
+                slash_slot.is_some_and(|s| h.slot > s)
+            }
         };
         if !newer_offence {
             return Ok(false);
@@ -465,12 +496,18 @@ impl Chain {
         {
             return Ok(false);
         }
-        let Some(last_mh) = self.latest_slash_w(txn, &key)? else {
+        let Some((last_mh, last_slot)) = self.latest_slash_w(txn, &key)? else {
             return Ok(true);
         };
         let newer_offence = match ev {
             Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
-            Evidence::Blocks((h, _), _) => self.slot_at_mh_w(txn, last_mh)?.is_some_and(|s| h.slot > s),
+            Evidence::Blocks((h, _), _) => {
+                let slash_slot = match last_slot {
+                    Some(s) => Some(s),
+                    None => self.slot_at_mh_w(txn, last_mh)?,
+                };
+                slash_slot.is_some_and(|s| h.slot > s)
+            }
         };
         if !newer_offence {
             return Ok(false);
@@ -570,7 +607,9 @@ impl Chain {
         if c.id != link.committee || !c.seats.contains_key(&v.key) {
             return Ok(Err("key is not in the committee"));
         }
-        let pk = vote_pk(txn, &v.key)?.ok_or_else(|| st("missing vote key"))?;
+        let Some(pk) = vote_pk(txn, &v.key)? else {
+            return Ok(Err("missing vote key"));
+        };
         if !v.verify(&self.params.chain_id, &pk) {
             return Ok(Err("invalid signature"));
         }
@@ -609,66 +648,75 @@ impl Chain {
         Ok(Ok(key))
     }
 
-    pub(super) fn record_evidence(&self, txn: &WriteTransaction, ev: &Evidence, block_slot: u64, mining_height: u64, is_voidable: bool) -> Result<Option<Vec<u8>>, ChainError> {
+    pub(super) fn record_evidence(&self, txn: &WriteTransaction, ev: &Evidence, block_slot: u64, mining_height: u64, is_voidable: bool) -> Result<EvidenceAction, ChainError> {
         let offender = ev.offender();
         let Some(pk) = vote_pk(txn, &offender)? else {
-            return Ok(None);
+            return Ok(EvidenceAction::Reject);
         };
         if !ev.verify(&self.params.chain_id, &pk) {
-            return Ok(None);
-        }
-        if !is_voidable && self.offence_slashed_w(txn, ev)? {
-            return Ok(None);
+            return Ok(EvidenceAction::Reject);
         }
         let lp = self.params.ledger;
         let mat = self.params.coinbase_maturity;
+        let mut can_slash = !self.offence_slashed_w(txn, ev)?;
         match ev {
             Evidence::Votes(a, _) => {
                 // Reject future-epoch, non-committee, or expired vote equivocation evidence.
                 let Some(c) = self.committee(txn, a.link.epoch)? else {
-                    return Ok(None);
+                    return Ok(EvidenceAction::Reject);
                 };
                 if c.id != a.link.committee || !c.seats.contains_key(&a.key) {
-                    return Ok(None);
+                    return Ok(EvidenceAction::Reject);
                 }
                 let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
                 if epoch_end.saturating_add(mat) <= mining_height {
-                    return Ok(None);
+                    return Ok(EvidenceAction::Reject);
                 }
-                if let Some(last_mh) = self.latest_slash_w(txn, &offender)?
+                if let Some((last_mh, _)) = self.latest_slash_w(txn, &offender)?
                     && epoch_end <= last_mh
                 {
-                    return Ok(None);
+                    return Ok(EvidenceAction::Reject);
                 }
             }
             Evidence::Blocks((hb, _), _) => {
-                // Reject future-slot block equivocation evidence and ancient evidence beyond the active maturity window.
-                if hb.slot > block_slot {
-                    return Ok(None);
+                // Reject same-slot or future-slot block equivocation evidence so slot S is always
+                // in the block's parent ancestry before evidence for slot S can be submitted.
+                if hb.slot >= block_slot {
+                    return Ok(EvidenceAction::Reject);
                 }
-                if !is_voidable
-                    && let Some(last_mh) = self.latest_slash_w(txn, &offender)?
-                    && self.slot_at_mh_w(txn, last_mh)?.is_none_or(|s| hb.slot <= s)
+                if can_slash
+                    && let Some((last_mh, last_slot)) = self.latest_slash_w(txn, &offender)?
                 {
-                    return Ok(None);
+                    let slash_slot = match last_slot {
+                        Some(s) => Some(s),
+                        None => self.slot_at_mh_w(txn, last_mh)?,
+                    };
+                    if slash_slot.is_none_or(|s| hb.slot <= s) {
+                        can_slash = false;
+                    }
                 }
-                let floor_mh = mining_height.saturating_sub(mat);
-                if let Some((_, floor_lh)) = mactive_w(txn, floor_mh)?
-                    && let Some(floor_id) = active_w(txn, floor_lh)?
-                {
-                    let floor_slot = tindex_of(txn, &floor_id)?.slot;
-                    if hb.slot <= floor_slot && !is_voidable {
-                        return Ok(None);
+                if can_slash {
+                    let floor_mh = mining_height.saturating_sub(mat);
+                    if let Some((_, floor_lh)) = mactive_w(txn, floor_mh)?
+                        && let Some(floor_id) = active_w(txn, floor_lh)?
+                    {
+                        let floor_slot = tindex_of(txn, &floor_id)?.slot;
+                        if hb.slot <= floor_slot {
+                            can_slash = false;
+                        }
                     }
                 }
             }
         }
         let key = slashed_key(&offender, mining_height);
-        if get(txn, SLASHED, &key)?.is_some() {
-            return Ok(None);
+        if can_slash && get(txn, SLASHED, &key)?.is_none() {
+            put(txn, SLASHED, &key, &Self::slash_value(ev, block_slot))?;
+            return Ok(EvidenceAction::Slash(key));
         }
-        put(txn, SLASHED, &key, &Self::offence_tag(ev))?;
-        Ok(Some(key))
+        if is_voidable {
+            return Ok(EvidenceAction::VoidOnly);
+        }
+        Ok(EvidenceAction::Reject)
     }
 
     pub(super) fn epoch_summary(&self, txn: &WriteTransaction, b: &TBlockHeader, p: &TIndexEntry, mining_height: u64) -> Result<Option<EpochSummary>, ChainError> {

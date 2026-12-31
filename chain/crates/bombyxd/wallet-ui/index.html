@@ -777,6 +777,13 @@ function parseIdl(json ) {
     card.append(el("pre","raw-summary",wireJson(value)));return card;
   }
   const BECH32_CHARSET="qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  function activeHrp(){
+    const net=($("s-net")?.textContent||"").toLowerCase();
+    if(net.includes("devnet"))return "dbx";
+    if(net.includes("testnet"))return "tbx";
+    if(net.includes("mainnet"))return "bx";
+    return null;
+  }
   function bech32mToHex32(addr){
     const s=addr.toLowerCase();
     if(s!==addr&&addr.toUpperCase()!==addr)return null;
@@ -784,15 +791,18 @@ function parseIdl(json ) {
     if(pos<1||pos+7>s.length)return null;
     const hrp=s.slice(0,pos);
     if(!["bx","tbx","dbx"].includes(hrp))return null;
+    const expected=activeHrp();
+    if(expected&&hrp!==expected)return null;
     const vals=[];
     for(let i=pos+1;i<s.length;i++){const v=BECH32_CHARSET.indexOf(s[i]);if(v<0)return null;vals.push(v);}
     const polymod=(vs)=>{let c=1;const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];for(const v of vs){const b=c>>>25;c=((c&0x1ffffff)<<5)^v;for(let i=0;i<5;i++)if((b>>>i)&1)c^=G[i];}return c;};
     const exp=[];for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)>>>5);exp.push(0);for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)&31);
     if(polymod(exp.concat(vals))!==0x2bc830a3)return null;
     const data=vals.slice(0,-6);
+    if(data.length!==53||data[0]!==0)return null;
     let acc=0,bits=0;const out=[];
-    for(const v of data){acc=(acc<<5)|v;bits+=5;while(bits>=8){bits-=8;out.push((acc>>>bits)&255);}}
-    if(bits>=5||((acc<<(8-bits))&255)!==0||out.length!==32)return null;
+    for(const v of data.slice(1)){acc=(acc<<5)|v;bits+=5;while(bits>=8){bits-=8;out.push((acc>>>bits)&255);}}
+    if(bits!==4||(acc&15)!==0||out.length!==32)return null;
     return out.map(b=>b.toString(16).padStart(2,"0")).join("");
   }
   function hash(value){if(!/^[a-f0-9]{96}$/i.test(value))throw new Error("ID must contain 96 hexadecimal characters");return value;}

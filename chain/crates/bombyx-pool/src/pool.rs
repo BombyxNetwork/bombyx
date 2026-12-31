@@ -274,6 +274,17 @@ impl Pool {
         Ok((job, shift))
     }
 
+    /// Returns the job at the worker's current shift without mutating vardiff state (safe for unauthenticated `/v1/job`).
+    pub fn job_for_readonly(&self, who: Option<(Address, WorkerName)>, now: u64) -> Result<(Job, u32)> {
+        let mut job = self.job(now)?;
+        let shift = match who {
+            Some((miner, worker)) => self.worker_shift(&miner, &worker),
+            None => self.cfg.share_shift,
+        };
+        job.share_target = share_target(job.header.target, shift);
+        Ok((job, shift))
+    }
+
     pub fn worker_shift(&self, miner: &Address, worker: &WorkerName) -> u32 {
         self.vardiff
             .lock()
@@ -396,7 +407,6 @@ impl Pool {
             self.vardiff_lock()?.accepted_shifts(&miner, &worker, self.cfg.share_shift, now)
         };
         let cur_target = share_target(job.header.target, cur_shift);
-        let base_target = share_target(job.header.target, self.cfg.share_shift);
         let (is_block, plain, credited_target) = if cert.version == SHARE_PLAIN {
             let Some(backend) = self.plain.as_deref() else {
                 return Ok(Err(Reject::Invalid("plain shares not accepted by this pool".into())));
@@ -417,20 +427,7 @@ impl Pool {
                 }
                 Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
             };
-            let credited = if cur_shift > self.cfg.share_shift
-                && matched == cur_target
-                && (v.is_block
-                    || backend.meets(
-                        &bombyx_pouw::pouw_header(&header),
-                        &v.public_data,
-                        bombyx_primitives::target_to_compact(base_target),
-                    ))
-            {
-                base_target
-            } else {
-                matched
-            };
-            (v.is_block, Some(v), credited)
+            (v.is_block, Some(v), matched)
         } else {
             let (is_block, matched) = match self.verifier.verify(&header, &cert) {
                 Ok(()) => (true, cur_target),
@@ -451,15 +448,7 @@ impl Pool {
                 },
                 Err(e) => return Ok(Err(Reject::Invalid(format!("certificate: {e}")))),
             };
-            let credited = if cur_shift > self.cfg.share_shift
-                && matched == cur_target
-                && (is_block || self.verifier.verify_share(&header, &cert, base_target).is_ok())
-            {
-                base_target
-            } else {
-                matched
-            };
-            (is_block, None, credited)
+            (is_block, None, matched)
         };
         let share = Share { miner, work: block_work(credited_target), time: now, height: header.height, worker };
         let seq = match self.store.record_share(&dedup, &share)? {

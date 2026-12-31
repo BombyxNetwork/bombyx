@@ -1565,3 +1565,52 @@ fn web_shares_do_not_shift_native_vardiff() {
     assert_eq!(pool.worker_shift(&m, &w), tightened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn eased_vardiff_does_not_inflate_credit_and_readonly_job_does_not_mutate() {
+    use crate::store::WorkerName;
+    use crate::vardiff::VardiffConfig;
+
+    let (node, rpc) = node();
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-noinflate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let owner = address_of(&pool_key());
+    let vd = VardiffConfig {
+        enabled: true,
+        target_secs: 10,
+        min_shift: 0,
+        max_shift: SHIFT + 4,
+        retarget_shares: 2,
+        grace_secs: 60,
+        max_workers: 64,
+    };
+    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2, vardiff: vd };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
+    let _keep = node;
+
+    let m = miner(92);
+    let w = WorkerName::parse("eased-rig").unwrap();
+    // Ease worker shift from SHIFT to SHIFT + 2 via idle intervals.
+    let _ = pool.job_for(Some((m, w)), 1000).unwrap();
+    let _ = pool.job_for(Some((m, w)), 1040).unwrap();
+    let (eased_job, eased_shift) = pool.job_for(Some((m, w)), 1080).unwrap();
+    assert_eq!(eased_shift, SHIFT + 2);
+
+    // Readonly poll on an idle worker MUST NOT ease it further.
+    let (_, ro_shift) = pool.job_for_readonly(Some((m, w)), 2000).unwrap();
+    assert_eq!(ro_shift, SHIFT + 2);
+
+    // Submit a share that satisfies the HARDER base_target (SHIFT) while assigned SHIFT + 2:
+    // credit MUST equal block_work(cur_target), NOT block_work(base_target) (no 1.94x inflation).
+    let (base_job, _) = pool.job_for(None, 1085).unwrap();
+    let mut nonce = 0u64;
+    let (h, c) = find(&base_job, &mut nonce, false);
+    let work_before = pool.store.miner(&m).unwrap().work;
+    let r = pool.submit_share(m, w, &encode_share(&h, &c), 1085).unwrap().unwrap();
+    assert!(matches!(r, Accepted::Share { .. }));
+    let credited = pool.store.miner(&m).unwrap().work - work_before;
+    assert_eq!(credited, bombyx_primitives::block_work(eased_job.share_target));
+    assert!(credited < bombyx_primitives::block_work(base_job.share_target));
+    let _ = std::fs::remove_dir_all(&dir);
+}

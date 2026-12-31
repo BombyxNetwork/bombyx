@@ -552,3 +552,46 @@ fn in_epoch_vote_evidence_replay_and_historical_partvote_rejected() {
         Err(ChainError::Participation { vote: 0, reason: "epoch was not voted on" })
     );
 }
+
+#[test]
+fn voidable_replay_does_not_retroactively_slash_honest_blocks() {
+    // Epoch 0 equivocation is slashed at mh=1 (without VOIDED because epoch==0), then the same key mines
+    // an honest seat later and the SAME evidence is replayed in epoch 1..3 to void the slot:
+    // voiding must NOT insert a new SLASHED record that forfeits honest post-slash blocks.
+    let n = Net::new(30);
+    n.until(1);
+    let offender = n.key_of(1);
+    let ev = n.double_signed(1, offender);
+    assert_eq!(ev.offender(), n.keys[offender].public_key().key_id());
+    // Slash inside epoch 0 (mh=1, epoch_len=2 => epoch 0, void_floor=None).
+    n.step(Aux { evidence: vec![ev.clone()], ..Aux::default() }).unwrap();
+    // Advance so the offender mines a fresh honest seat AFTER the slash and we are in epoch >= 2.
+    let honest_mh = (3..12).find(|&m| n.key_of(m) == offender).unwrap();
+    n.until(honest_mh + 1);
+    // Replay the exact same epoch-0 evidence now that epoch >= 1 (voidable): succeeds to void slot,
+    // but MUST NOT retroactively slash honest_mh.
+    n.step(Aux { evidence: vec![ev], ..Aux::default() }).unwrap();
+    // Advance past settlement of honest_mh (honest_mh + 30) and confirm honest seat is PAID.
+    n.until(honest_mh + 31);
+    assert!(n.settled(honest_mh), "void-only replay of an already-slashed offence must not retroactively slash honest seats");
+}
+
+#[test]
+fn switch_to_best_on_invalid_side_root_terminates() {
+    let n = Net::new(30);
+    n.until(4);
+    let (parent_id, parent_e) = n.c.tip().unwrap();
+    // Build an execution-invalid side-chain tblock (wrong state_root) at the same height as a valid block.
+    let mut bad = n.build(Aux::default()).unwrap();
+    bad.header.state_root = Hash48([0xee; 48]);
+    let seat_k = n.keys.iter().find(|k| k.public_key().key_id() == bad.header.leader_key).unwrap();
+    let bad = crate::testkit::sign(bad, seat_k);
+    // Advance main tip first so `bad` enters as an unexecuted side-chain block.
+    n.step(Aux::default()).unwrap();
+    n.step(Aux::default()).unwrap();
+    assert_eq!(n.c.accept_tblock(&bad, NOW).unwrap(), crate::AcceptOutcome::SideChain);
+    // Justifying or finalizing the invalid side-chain root must mark it invalid and return cleanly (no infinite loop).
+    assert_eq!(n.c.justify(&bad.id(), parent_e.slot + 20).unwrap(), None);
+    assert_eq!(n.c.finalize(&bad.id()), Err(ChainError::FinalConflict));
+    assert_eq!(n.c.tindex(&parent_id).unwrap().unwrap().status, crate::Status::Valid);
+}

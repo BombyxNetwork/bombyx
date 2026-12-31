@@ -466,10 +466,12 @@ pub fn avail_unchecked(gw: &Gateway, order: &Hash48, batch: &BatchAuth, result: 
 }
 
 pub const AVAIL_GRACE_BLOCKS: u64 = 30;
-pub const MIN_DELIVER_IN: u64 = 10;
+pub const MIN_ONCHAIN_DELIVER_BLOCKS: u64 = 10;
+pub const MIN_DELIVER_IN: u64 = 60;
 
-pub fn avail_release(_batch: &BatchAuth, h_r: u64) -> u64 {
+pub fn avail_release(batch: &BatchAuth, h_r: u64) -> u64 {
     h_r.saturating_add(AVAIL_GRACE_BLOCKS)
+        .min(batch.deliver_by.saturating_sub(MIN_ONCHAIN_DELIVER_BLOCKS))
 }
 
 pub fn provider_avail(release_at: u64, receipted: bool, tip: u64) -> Result<()> {
@@ -722,7 +724,7 @@ pub(crate) mod tests {
         let t = setup();
         let (inp, res) = (input(), result());
         let p0 = Progress::default();
-        let b1 = t.admit(&p0, &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap();
+        let b1 = t.admit(&p0, &t.batch(&t.cust, 1, Q, Q, 100, &inp), &inp).unwrap();
         let p1 = after_batch(&p0, &b1);
         assert_eq!(p1.open_batch, Some(1));
 
@@ -733,7 +735,7 @@ pub(crate) mod tests {
         assert_eq!(f.auth.policy.address(), t.gw.address);
         assert_eq!(f.auth.policy.authorizes(&m, &f.auth.signature), Ok(true));
 
-        let b2f = t.batch(&t.cust, 2, M + Q, Q, 20, &inp);
+        let b2f = t.batch(&t.cust, 2, M + Q, Q, 100, &inp);
         assert!(t.admit(&p1, &b2f, &inp).unwrap_err().contains("still open"));
         let u = t.usage();
         assert_eq!((u.cost, settled_cumulative(&b1, &u).unwrap()), (amt(M), amt(M)));
@@ -742,7 +744,7 @@ pub(crate) mod tests {
         let p2 = after_receipt(&p1, &r);
         assert_eq!(p2, Progress { last_seq: 1, receipted: amt(M), open_batch: None });
         assert_eq!(t.admit(&p2, &b2f, &inp).unwrap().cumulative, amt(M + Q));
-        assert!(t.admit(&p2, &t.batch(&t.cust, 2, Q + Q, Q, 20, &inp), &inp).unwrap_err().contains("base"));
+        assert!(t.admit(&p2, &t.batch(&t.cust, 2, Q + Q, Q, 100, &inp), &inp).unwrap_err().contains("base"));
     }
 
     #[test]
@@ -751,25 +753,25 @@ pub(crate) mod tests {
         let inp = input();
         let p = Progress::default();
         let ok = |f: &AuthFile| t.admit(&p, f, &inp);
-        assert!(ok(&t.batch(&t.prov, 1, Q, Q, 20, &inp)).unwrap_err().contains("expected party"));
-        assert!(ok(&t.batch(&t.cust, 1, 0, 0, 20, &inp)).is_err());
-        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q, 20, &inp)).unwrap_err().contains("base"));
-        assert!(ok(&t.batch(&t.cust, 1, 1_001, 1_001, 20, &inp)).unwrap_err().contains("budget"));
-        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q - 1, 20, &inp)).unwrap_err().contains("quote"));
-        assert!(ok(&t.batch(&t.cust, 1, Q + 1, Q + 1, 20, &inp)).unwrap_err().contains("quote"));
+        assert!(ok(&t.batch(&t.prov, 1, Q, Q, 100, &inp)).unwrap_err().contains("expected party"));
+        assert!(ok(&t.batch(&t.cust, 1, 0, 0, 100, &inp)).is_err());
+        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q, 100, &inp)).unwrap_err().contains("base"));
+        assert!(ok(&t.batch(&t.cust, 1, 1_001, 1_001, 100, &inp)).unwrap_err().contains("budget"));
+        assert!(ok(&t.batch(&t.cust, 1, Q - 1, Q - 1, 100, &inp)).unwrap_err().contains("quote"));
+        assert!(ok(&t.batch(&t.cust, 1, Q + 1, Q + 1, 100, &inp)).unwrap_err().contains("quote"));
         assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10 + MIN_DELIVER_IN - 1, &inp)).unwrap_err().contains("deliver_by"));
         assert!(ok(&t.batch(&t.cust, 1, Q, Q, 10 + MIN_DELIVER_IN, &inp)).is_ok());
         let mut exact_budget = t.e;
         exact_budget.terms.budget = amt(Q);
-        assert!(admit_batch(&t.gw, &exact_budget, 10, &p, &t.batch(&t.cust, 1, Q, Q, 20, &inp), &t.m, &inp).unwrap_err().contains("strictly below"));
-        let f = t.batch(&t.cust, 1, Q, Q, 20, &inp);
+        assert!(admit_batch(&t.gw, &exact_budget, 10, &p, &t.batch(&t.cust, 1, Q, Q, 100, &inp), &t.m, &inp).unwrap_err().contains("strictly below"));
+        let f = t.batch(&t.cust, 1, Q, Q, 100, &inp);
         let other = format!("{}\n{}\n", req("1", "z", Some(4)), req("2", "b", Some(4)));
         assert!(t.admit(&p, &f, other.as_bytes()).unwrap_err().contains("commitment"));
         let other_m = bombyx_wallet::service::manifest_hash(b"other");
         assert!(admit_batch(&t.gw, &t.e, 10, &p, &f, &other_m, &inp).unwrap_err().contains("manifest"));
         let mut e = t.e;
         e.seq = 3;
-        assert!(admit_batch(&t.gw, &e, 10, &p, &t.batch(&t.cust, 3, Q, Q, 20, &inp), &t.m, &inp).unwrap_err().contains("already used"));
+        assert!(admit_batch(&t.gw, &e, 10, &p, &t.batch(&t.cust, 3, Q, Q, 100, &inp), &t.m, &inp).unwrap_err().contains("already used"));
         let mut e = t.e;
         e.terms.gateway = addr(&kp(9));
         assert!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap_err().contains("gateway"));
@@ -777,7 +779,7 @@ pub(crate) mod tests {
         e.order_id = Hash48([0x11; 48]);
         assert!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap_err().contains("this order"));
         for bad in [&b"{\"id\":1}"[..], b"[1,2]\n", b"{\"id\":1}\nnot json\n", b"", b"{\"id\":1}\n"] {
-            let f = t.batch(&t.cust, 1, Q, Q, 20, bad);
+            let f = t.batch(&t.cust, 1, Q, Q, 100, bad);
             assert!(t.admit(&p, &f, bad).is_err(), "{bad:?}");
         }
     }
@@ -786,11 +788,11 @@ pub(crate) mod tests {
     fn open_batch_resolved_on_chain_unblocks_next() {
         let t = setup();
         let inp = input();
-        let p = after_batch(&Progress::default(), &t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap());
+        let p = after_batch(&Progress::default(), &t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 100, &inp), &inp).unwrap());
         let mut e = t.e;
         e.settled = amt(Q);
         e.seq = 1;
-        let f = t.batch(&t.cust, 2, 2 * Q, Q, 20, &inp);
+        let f = t.batch(&t.cust, 2, 2 * Q, Q, 100, &inp);
         assert_eq!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap().seq, 2);
         let mut e = t.e;
         e.pending = Some(Pending {
@@ -802,7 +804,7 @@ pub(crate) mod tests {
             review_deadline: 50,
             arb_deadline: None,
         });
-        let f0 = t.batch(&t.cust, 2, Q, Q, 20, &inp);
+        let f0 = t.batch(&t.cust, 2, Q, Q, 100, &inp);
         assert!(admit_batch(&t.gw, &e, 10, &p, &f0, &t.m, &inp).unwrap_err().contains("pending on chain"));
         let mut e = t.e;
         e.seq = 1;
@@ -847,9 +849,10 @@ pub(crate) mod tests {
         let b = |deliver_by| t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, deliver_by, &inp), &inp).unwrap();
         assert_eq!(avail_release(&b(200), 100), 130);
         assert_eq!(avail_release(&b(175), 100), 130);
-        assert_eq!(avail_release(&b(160), 100), 130);
-        assert_eq!(avail_release(&b(120), 100), 130);
-        assert_eq!(avail_release(&b(20), 100), 130);
+        assert_eq!(avail_release(&b(140), 100), 130);
+        assert_eq!(avail_release(&b(135), 100), 125);
+        assert_eq!(avail_release(&b(120), 100), 110);
+        assert_eq!(avail_release(&b(70), 100), 60);
         assert!(provider_avail(130, false, 129).unwrap_err().contains("130"));
         assert!(provider_avail(130, false, 130).is_ok());
         assert!(provider_avail(130, true, 500).unwrap_err().contains("receipted"));
@@ -859,7 +862,7 @@ pub(crate) mod tests {
     fn result_and_receipt_checks() {
         let t = setup();
         let (inp, res) = (input(), result());
-        let b1 = t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 20, &inp), &inp).unwrap();
+        let b1 = t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, 100, &inp), &inp).unwrap();
         assert!(check_result(&t.gw, &t.m, &inp, format!("{}\n", ok_line("1", "A")).as_bytes()).unwrap_err().contains("lines"));
         assert!(avail(&t.gw, &t.e.order_id, &b1, &t.m, &inp, b"{\"id\":1}\nxx\n").is_err());
         assert!(check_result(&t.gw, &t.m, &inp, b"{\"id\":1,\"out\":\"A\"}\n{\"id\":2,\"out\":\"B\"}\n").is_err());

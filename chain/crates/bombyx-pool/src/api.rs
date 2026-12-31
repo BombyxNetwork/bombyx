@@ -344,7 +344,7 @@ async fn job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             Ok(v) => v,
             Err(e) => return fail(StatusCode::BAD_REQUEST, e),
         };
-        match app.pool.job_for(who, now()) {
+        match app.pool.job_for_readonly(who, now()) {
             Ok((j, shift)) => ok(&json!({
                 "id": j.id().to_string(),
                 "height": j.header.height,

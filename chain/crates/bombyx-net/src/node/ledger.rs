@@ -571,7 +571,8 @@ impl Core {
         let Ok((e, cert)) = MEntry::decode_mined(bytes) else {
             return self.ban(peer, "malformed mined block");
         };
-        if !self.take_inflight(peer, InvKind::Mined, &e.id()) {
+        let mid = e.id();
+        if !self.take_inflight(peer, InvKind::Mined, &mid) && !self.take_recent_inflight(peer, InvKind::Mined, &mid) {
             return self.drop_peer(peer, "unsolicited mined block");
         }
         let _ = self.accept_m(e, cert, Some(peer));
@@ -586,6 +587,12 @@ impl Core {
         }
         self.req.remove(&it);
         true
+    }
+
+    pub(super) fn take_recent_inflight(&mut self, peer: u64, kind: InvKind, id: &Hash48) -> bool {
+        let it = InvItem { kind, id: *id };
+        let Some(p) = self.peers.get_mut(&peer) else { return false };
+        p.recent_inflight.remove(&it).is_some_and(|t| t.elapsed() <= super::REQUEST_TIMEOUT)
     }
 
     fn fallback_fetch_block(&mut self, id: Hash48, avoid: u64) {
@@ -949,7 +956,8 @@ impl Core {
         if r.finish().is_err() {
             return self.ban(peer, "malformed final proof");
         }
-        if !self.take_inflight(peer, InvKind::FinalProof, &proof.id()) {
+        let pid = proof.id();
+        if !self.take_inflight(peer, InvKind::FinalProof, &pid) && !self.take_recent_inflight(peer, InvKind::FinalProof, &pid) {
             return self.drop_peer(peer, "unsolicited final proof");
         }
         self.on_final_proof(proof, Some(peer));

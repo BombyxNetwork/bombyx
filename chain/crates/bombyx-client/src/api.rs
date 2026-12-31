@@ -422,7 +422,8 @@ fn str_field(v: &Value, k: &str) -> Result<String, Response> {
     v.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(format!("{k} must be a string")))
 }
 
-async fn quote(State(b): State<Arc<Bridge>>, body: Bytes) -> ApiResult {
+async fn quote(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, body: Bytes) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let v = body_json(&body)?;
     let id = str_field(&v, "input_file_id")?;
     let p = blocking(&b, move |b| b.plan(&id)).await?;

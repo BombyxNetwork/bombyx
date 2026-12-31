@@ -512,7 +512,7 @@ fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 fn provider_timeout_then_unilateral_refund() {
     let mut w = world("timeout");
     w.provider_mode(false);
-    let (b, addr, key) = w.bridge_with(false, 15, 10);
+    let (b, addr, key) = w.bridge_with(false, 60, 10);
     let api = Api { addr, key };
     let f = api.upload(&input(&["t1", "t2"]));
     let id = api.create(&f, Value::Null).1["id"].as_str().unwrap().to_string();
@@ -667,8 +667,8 @@ fn provider_challenges_an_under_reported_close() {
     submit_tx(&w.rpc, &tx).unwrap();
     wait_until("close raised to the receipt", 60, || escrow(&w, &oid).and_then(|e| e.closing).is_some_and(|c| c.cumulative.atoms() == metered));
     let close = escrow(&w, &oid).unwrap().closing.unwrap();
-    assert!(close.seq >= 1);
-    assert!(w.prov.dir.join(format!("{oid}-{}.receipt", close.seq)).exists());
+    assert_eq!(close.cumulative.atoms(), metered);
+    assert!(w.prov.dir.join(format!("{oid}-1.receipt")).exists());
 
     wait_until("challenge window over", 120, || state(&w.rpc, &oid).unwrap().mining_height > close.deadline);
     let bond = state(&w.rpc, &oid).unwrap().bond.unwrap().1.value.atoms();

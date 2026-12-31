@@ -209,12 +209,31 @@ fn classify(e: &Error) -> Failure {
     Failure::Trap(e.to_string())
 }
 
+fn shared_runtime() -> Arc<Runtime> {
+    static RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
+    Arc::clone(RUNTIME.get_or_init(|| Arc::new(runtime())))
+}
+
 pub fn validate_code(code: &[u8]) -> Result<(), Failure> {
     if code.len() > MAX_CODE_BYTES {
         return Err(Failure::Limit("code too large"));
     }
-    let rt = runtime();
+    let rt = shared_runtime();
     let module = Module::new(&rt.engine, code).map_err(|e| Failure::BadModule(e.to_string()))?;
+    let mem = module
+        .get_export("memory")
+        .and_then(|e| e.memory().cloned())
+        .ok_or_else(|| Failure::BadModule("missing memory export".into()))?;
+    if mem.minimum().saturating_mul(65_536) > MAX_MEMORY_BYTES as u64 {
+        return Err(Failure::BadModule("memory exceeds limit".into()));
+    }
+    let entry = module
+        .get_export("entrypoint")
+        .and_then(|e| e.func().cloned())
+        .ok_or_else(|| Failure::BadModule("missing entrypoint: () -> i32".into()))?;
+    if !entry.params().is_empty() || entry.results() != [wasmi::ValType::I32] {
+        return Err(Failure::BadModule("missing entrypoint: () -> i32".into()));
+    }
     let mut store = Store::new(&rt.engine, Frame::scratch());
     store.limiter(|f| &mut f.limits);
     let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| Failure::BadModule(e.to_string()))?;
@@ -238,7 +257,9 @@ impl Frame {
     }
 }
 
-pub fn execute(call: Call) -> Outcome {
+pub fn execute(mut call: Call) -> Outcome {
+    call.signers.sort_unstable();
+    call.signers.dedup();
     if call.slots.get(call.program).is_some_and(|s| s.id == crate::loader_id()) {
         return crate::loader::run(call);
     }
@@ -266,13 +287,10 @@ pub fn execute(call: Call) -> Outcome {
             Err(f) => return fail_with(before, f, intrinsic),
         },
     };
-    static RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
     let n = slots.len();
-    let mut signers = call.signers;
-    signers.sort_unstable();
-    signers.dedup();
+    let signers = call.signers;
     let sh = Box::new(Shared {
-        rt: Arc::clone(RUNTIME.get_or_init(|| Arc::new(runtime()))),
+        rt: shared_runtime(),
         slots,
         modules: vec![None; n],
         tx_signers: signers.clone(),
@@ -471,7 +489,11 @@ fn run_frame(
         store.set_fuel(rem - extra_alloc).map_err(|e| Failure::Trap(e.to_string()))?;
         call_res
     })();
-    let left = if store.data().limits.out_of_gas { 0 } else { store.get_fuel().unwrap_or(0) };
+    let left = if store.data().limits.out_of_gas || matches!(r, Err(Failure::OutOfGas)) {
+        0
+    } else {
+        store.get_fuel().unwrap_or(0)
+    };
     let mut sh = store.into_data().sh;
     if let Some(s) = sh.as_mut() {
         s.stack.pop();
@@ -662,10 +684,10 @@ fn runtime() -> Runtime {
                 return Err(fail(Failure::Access("cannot fund a program account")));
             }
             let gt = global(&c, to)?;
+            let fb = account_mut(&mut c, gf)?.balance.checked_sub(x).ok_or_else(|| fail(Failure::Access("insufficient balance")))?;
             if gf == gt {
                 return Ok(());
             }
-            let fb = account_mut(&mut c, gf)?.balance.checked_sub(x).ok_or_else(|| fail(Failure::Access("insufficient balance")))?;
             let tb = existing(&c, to)?.balance.checked_add(x).filter(|v| *v <= MAX_AMOUNT).ok_or_else(|| fail(Failure::Limit("balance overflow")))?;
             account_mut(&mut c, gf)?.balance = fb;
             account_mut(&mut c, gt)?.balance = tb;

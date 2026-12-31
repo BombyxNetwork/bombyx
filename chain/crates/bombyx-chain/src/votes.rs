@@ -456,6 +456,9 @@ impl VotePool {
                 return Ok(None);
             };
             if te.slot <= c {
+                if te.mining_height < root.epoch.saturating_mul(lp.epoch_len) {
+                    return Ok(None);
+                }
                 break;
             }
             if te.ledger_height == 0 || target == root.block {

@@ -130,7 +130,9 @@ impl LoaderIx {
     }
 }
 
-pub(crate) fn run(call: Call) -> Outcome {
+pub(crate) fn run(mut call: Call) -> Outcome {
+    call.signers.sort_unstable();
+    call.signers.dedup();
     let failed = |slots, f, gas_used| Outcome {
         result: Err(f),
         gas_used,

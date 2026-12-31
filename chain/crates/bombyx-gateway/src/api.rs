@@ -1142,7 +1142,12 @@ async fn get_avail(
             return Err(forbidden("no billable result: availability proof is not issued for zero-cost results"));
         }
         if r == Role::Provider {
-            rules::provider_avail(res.release_at, b.receipt.is_some(), chain_tip(app)?).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
+            let (tip, closing) = match live_escrow(app, &order) {
+                Ok((h, e)) => (h, e.closing.is_some()),
+                Err(_) => (chain_tip(app)?, false),
+            };
+            let release_at = if closing { 0 } else { res.release_at };
+            rules::provider_avail(release_at, b.receipt.is_some(), tip).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
         }
         Ok(text(res.avail))
     })
@@ -1204,6 +1209,7 @@ async fn order_view(State(app): State<Arc<App>>, Path(o): Path<String>, m: Metho
                 "manifest": b.manifest.to_string(),
                 "input_commitment": ba.input_commitment.to_string(),
                 "has_result": b.result.is_some(),
+                "has_avail": b.result.as_ref().is_some_and(|r| !r.avail.is_empty()),
                 "result_commitment": b.result.as_ref().map(|r| r.commitment.to_string()),
                 "receipted": b.receipt.is_some(),
                 "plain_shares": rules::plain_shares_str(b.forbid_plain),

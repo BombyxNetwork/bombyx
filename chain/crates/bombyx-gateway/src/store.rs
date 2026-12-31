@@ -1262,7 +1262,7 @@ mod tests {
     impl T {
         fn batch(&self, seq: u64, cum: u64, price: u64, input: &[u8]) -> AuthFile {
             let ic = input_commitment(&self.m, &self.e.order_id, seq, input);
-            let req = AuthRequest::Batch { seq, cumulative: amt(cum), price: amt(price), deliver_by: 20, input: ic };
+            let req = AuthRequest::Batch { seq, cumulative: amt(cum), price: amt(price), deliver_by: 100, input: ic };
             sign(&self.gw.chain, &self.cust, self.e.order_id, req).unwrap()
         }
         fn receipt(&self, seq: u64, cum: u64) -> AuthFile {
@@ -1356,7 +1356,7 @@ mod tests {
             for o in &orders {
                 let e = EscrowLock { order_id: *o, ..t.e };
                 let ic = input_commitment(&t.m, o, 1, inp);
-                let req = AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 20, input: ic };
+                let req = AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 100, input: ic };
                 let f = sign(&t.gw.chain, &t.cust, *o, req).unwrap();
                 s.submit_batch(&e, 10, &f, &t.m, inp, false, 1).unwrap();
             }
@@ -1393,7 +1393,7 @@ mod tests {
         s.submit_result(&o1, 1, res, 10, 100).unwrap();
         s.submit_receipt(&t.e, &t.receipt(1, M), 100).unwrap();
         let ic = input_commitment(&t.m, &o2, 1, inp);
-        let f = sign(&t.gw.chain, &t.cust, o2, AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 20, input: ic }).unwrap();
+        let f = sign(&t.gw.chain, &t.cust, o2, AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 100, input: ic }).unwrap();
         s.submit_batch(&e2, 10, &f, &t.m, inp, false, 100).unwrap();
         assert_eq!(s.prune(150, 100).unwrap(), 0);
         assert_eq!(s.prune(200, 100).unwrap(), 1);

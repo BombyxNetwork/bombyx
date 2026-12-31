@@ -110,7 +110,9 @@ impl Chain {
             }
             let fresh = self.needs_slash(&txn, &ev, mh)?;
             let void = self.voidable(&txn, &cx, &ev)?;
-            if (fresh || void.is_some()) && self.record_evidence(&txn, &ev, slot, mh, void.is_some())?.is_some() {
+            if (fresh || void.is_some())
+                && !matches!(self.record_evidence(&txn, &ev, slot, mh, void.is_some())?, finality::EvidenceAction::Reject)
+            {
                 if let Some(key) = void {
                     put(&txn, store::VOIDED, &key, &[])?;
                 }

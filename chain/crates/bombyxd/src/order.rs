@@ -743,9 +743,9 @@ mod tests {
         let p0 = t.bal(p);
         let (m, inp) = (manifest(), input());
 
-        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, Some(bomx(999)), 30, false).unwrap_err().contains("max-price"));
-        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, Some(bomx(1_000)), 30, false).unwrap(), (1, bomx(1_000), bomx(1_000)));
-        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap_err().contains("still open"));
+        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, Some(bomx(999)), 70, false).unwrap_err().contains("max-price"));
+        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, Some(bomx(1_000)), 70, false).unwrap(), (1, bomx(1_000), bomx(1_000)));
+        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 70, false).unwrap_err().contains("still open"));
         assert_eq!(poll(&g.prov).unwrap(), vec![(oid, 1)]);
         run_echo(&g.prov);
         assert!(poll(&g.prov).unwrap().is_empty());
@@ -845,7 +845,7 @@ mod tests {
         t.mine();
         let pend = t.escrow(&oid).unwrap().pending.unwrap();
         assert_eq!(pend.seq, 1);
-        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap_err().contains("pending"));
+        assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 70, false).unwrap_err().contains("pending"));
         assert!(!g.cust.dir.join(format!("{oid}-2.batch")).exists());
         while t.mining_height() < pend.review_deadline {
             t.mine();
@@ -856,12 +856,12 @@ mod tests {
         let e = t.escrow(&oid).unwrap();
         assert_eq!((e.settled, e.seq, e.pending), (bomx(1_000), 1, None));
         assert_eq!(t.bal(p), p0 + fee_split(Amount::ZERO, bomx(1_000)).unwrap().provider.atoms());
-        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap(), (2, bomx(2_000), bomx(1_000)));
+        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 70, false).unwrap(), (2, bomx(2_000), bomx(1_000)));
 
         run_echo(&g.prov);
         bombyx_gateway::cli::fetch_result(&g.cust, &t.rpc, &oid, 2, true).unwrap();
         std::fs::write(g.cust.dir.join(format!("{oid}-3.batch")), "signed but never accepted").unwrap();
-        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap(), (4, bomx(2_925), bomx(1_000)));
+        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 70, false).unwrap(), (4, bomx(2_925), bomx(1_000)));
     }
 
     #[test]

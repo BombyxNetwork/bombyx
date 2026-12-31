@@ -236,7 +236,15 @@ pub fn build_batch(
         if size <= MAX_TX_BYTES {
             let fee = Amount::from_atoms((size as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
             let (tx, fee) = build_payment_many(chain, &with_key, registered, &pays, Some(fee), change)?;
-            return Ok(Some(Batch { tx, fee, pays }));
+            let final_size = tx.encode().len();
+            if final_size <= MAX_TX_BYTES {
+                return Ok(Some(Batch { tx, fee, pays }));
+            }
+            if limit == 1 {
+                return Err(format!("payout transaction is {final_size} bytes with a single input"));
+            }
+            limit = (limit * MAX_TX_BYTES / final_size).clamp(1, limit - 1);
+            continue;
         }
         if limit == 1 {
             return Err(format!("payout transaction is {size} bytes with a single input"));

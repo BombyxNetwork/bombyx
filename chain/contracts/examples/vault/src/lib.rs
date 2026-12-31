@@ -18,6 +18,7 @@ fn process(ctx: &Ctx, input: &[u8]) -> Result {
             let members = r.bytes(32 * n)?;
             r.finish()?;
             for i in 0..n {
+                require!(&members[32 * i..32 * i + 32] != &[0u8; 32], Error::BAD_ARGUMENT);
                 for j in 0..i {
                     require!(members[32 * i..32 * i + 32] != members[32 * j..32 * j + 32], Error::BAD_ARGUMENT);
                 }
@@ -36,7 +37,8 @@ fn process(ctx: &Ctx, input: &[u8]) -> Result {
             let to = r.id()?;
             let amount = r.u64()?;
             r.finish()?;
-            let v = load(ctx)?;
+            require!(to != [0u8; 32], Error::BAD_ARGUMENT);
+            let v = load(ctx)?.expect_writable()?;
             let n = usize::from(v.read_u8(2));
             let mut approvals = 0u8;
             for i in 0..n {

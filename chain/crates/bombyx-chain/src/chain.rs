@@ -513,11 +513,10 @@ struct Seat {
 
 #[derive(Default)]
 struct SideCaps {
-    mined_per_parent: std::collections::HashMap<Hash48, (u64, u16)>,
     mined_per_parent_key: std::collections::HashMap<(Hash48, Hash48), (u64, u16)>,
     mined_per_height_key: std::collections::HashMap<(u64, Hash48), u16>,
-    /// Tracks unfinalized empty-mined side-chain blocks per leader key: `(ledger_height, parent, payload_bytes)`.
-    empty_side_by_key: std::collections::HashMap<Hash48, Vec<(u64, Hash48, usize)>>,
+    /// Tracks unfinalized empty-mined side-chain blocks per leader key: `(ledger_height, payload_bytes)`.
+    empty_side_by_key: std::collections::HashMap<Hash48, Vec<(u64, usize)>>,
 }
 
 pub struct Chain {
@@ -720,6 +719,18 @@ impl Chain {
         for h in 1..=tip {
             let id = active_w(txn, h)?.ok_or_else(|| st("active chain gap"))?;
             let block = load_tblock(txn, &id)?;
+            let entry = tindex_of(txn, &id)?;
+            let parent = tindex_of(txn, &entry.parent)?;
+            let mat = self.params.coinbase_maturity;
+            if let Some(hi) = entry.mining_height.checked_sub(mat) {
+                for m in (parent.mining_height + 1).saturating_sub(mat).max(1)..=hi {
+                    let (mid, _) = mactive_w(txn, m)?.ok_or_else(|| st("mactive gap"))?;
+                    let cb = load_mblock(txn, &mid, self.params.max_block_bytes)?.txs.into_iter().next().ok_or_else(|| st("mined block without coinbase"))?;
+                    if let Some(a) = first_pay(&cb) {
+                        remember(seat_fees_txid(&mid), &mut std::iter::once(&TxOut::pay(Amount::ZERO, Address(a))))?;
+                    }
+                }
+            }
             let raw = get(txn, RECEIPTS, id.as_bytes())?.ok_or_else(|| st("rebuild: missing receipts"))?;
             let mut appended: std::collections::HashMap<usize, Vec<TxOut>> = std::collections::HashMap::new();
             for r in store::decode_receipts(&raw).map_err(st)? {
@@ -741,18 +752,6 @@ impl Chain {
                 remember(txid, &mut tx.outputs().iter().chain(appended.get(&pos).into_iter().flatten()))?;
                 let created = tx.outputs().iter().chain(appended.get(&pos).into_iter().flatten());
                 addrtx_put(txn, &pay_addrs(&spent, created), h, pos, &txid)?;
-            }
-            let entry = tindex_of(txn, &id)?;
-            let parent = tindex_of(txn, &entry.parent)?;
-            let mat = self.params.coinbase_maturity;
-            if let Some(hi) = entry.mining_height.checked_sub(mat) {
-                for m in (parent.mining_height + 1).saturating_sub(mat).max(1)..=hi {
-                    let (mid, _) = mactive_w(txn, m)?.ok_or_else(|| st("mactive gap"))?;
-                    let cb = load_mblock(txn, &mid, self.params.max_block_bytes)?.txs.into_iter().next().ok_or_else(|| st("mined block without coinbase"))?;
-                    if let Some(a) = first_pay(&cb) {
-                        remember(seat_fees_txid(&mid), &mut std::iter::once(&TxOut::pay(Amount::ZERO, Address(a))))?;
-                    }
-                }
             }
         }
         txn.delete_table(PAY_TMP).map_err(st)?;
@@ -916,20 +915,28 @@ impl Chain {
     }
 
     pub fn ids_after_locator(&self, locator: &[Hash48], max: usize) -> Result<Vec<Hash48>, ChainError> {
+        let txn = self.db.begin_read().map_err(st)?;
+        let tindex = txn.open_table(TINDEX).map_err(st)?;
+        let active = txn.open_table(ACTIVE).map_err(st)?;
+        let meta = txn.open_table(META).map_err(st)?;
         let mut start = 0u64;
         for id in locator {
-            if let Some(e) = self.tindex(id)?
-                && self.active_id(e.ledger_height)? == Some(*id)
-            {
-                start = e.ledger_height;
-                break;
+            if let Some(raw) = tindex.get(id.as_bytes().as_slice()).map_err(st)? {
+                let e = TIndexEntry::decode(raw.value()).map_err(st)?;
+                if active.get(e.ledger_height).map_err(st)?.is_some_and(|g| g.value() == id.as_bytes()) {
+                    start = e.ledger_height;
+                    break;
+                }
             }
         }
-        let tip_h = self.tip()?.1.ledger_height;
-        let mut out = Vec::new();
+        let tip_id = to_hash(meta.get(META_TIP).map_err(st)?.ok_or_else(|| st("meta key missing"))?.value())?;
+        let tip_raw = tindex.get(tip_id.as_bytes().as_slice()).map_err(st)?.ok_or_else(|| st("tblock not indexed"))?;
+        let tip_h = TIndexEntry::decode(tip_raw.value()).map_err(st)?.ledger_height;
+        let mut out = Vec::with_capacity(max.min(usize::try_from(tip_h.saturating_sub(start)).unwrap_or(max)));
         let mut h = start + 1;
         while h <= tip_h && out.len() < max {
-            out.push(self.active_id(h)?.ok_or_else(|| st("active chain gap"))?);
+            let g = active.get(h).map_err(st)?.ok_or_else(|| st("active chain gap"))?;
+            out.push(to_hash(g.value())?);
             h += 1;
         }
         Ok(out)
@@ -1341,7 +1348,6 @@ impl Chain {
         // or flooding siblings / collapsing difficulty via future timestamps on lagged parents,
         // before running expensive PoW/ZK verification or writing to disk.
         const MAX_PRE_FINAL_MINED_LAG: u64 = 64;
-        const MAX_MINED_PER_PARENT_TOTAL: u16 = 32;
         const MAX_MINED_PER_PARENT_KEY: u16 = 8;
         const MAX_MINED_PER_HEIGHT_KEY: u16 = 16;
         let final_entry = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?;
@@ -1374,8 +1380,7 @@ impl Chain {
                 }
             }
             if let Ok(g) = self.side_caps.lock()
-                && (g.mined_per_parent.get(&h.parent).map_or(0, |v| v.1) >= MAX_MINED_PER_PARENT_TOTAL
-                    || g.mined_per_parent_key.get(&(h.parent, h.vote_key)).map_or(0, |v| v.1) >= MAX_MINED_PER_PARENT_KEY
+                && (g.mined_per_parent_key.get(&(h.parent, h.vote_key)).map_or(0, |v| v.1) >= MAX_MINED_PER_PARENT_KEY
                     || g.mined_per_height_key.get(&(h.height, h.vote_key)).copied().unwrap_or(0) >= MAX_MINED_PER_HEIGHT_KEY)
             {
                 return Err(ChainError::NotAfterFinal);
@@ -1412,16 +1417,12 @@ impl Chain {
         put(&txn, VOTEPK, h.vote_key.as_bytes(), entry.vote_pk.as_bytes())?;
         txn.commit().map_err(st)?;
         if is_side_mined && let Ok(mut g) = self.side_caps.lock() {
-            if g.mined_per_parent.len() > 2_048 {
-                g.mined_per_parent.retain(|_, (mh, _)| *mh > final_entry.mining_height);
-            }
             if g.mined_per_parent_key.len() > 2_048 {
                 g.mined_per_parent_key.retain(|_, (mh, _)| *mh > final_entry.mining_height);
             }
             if g.mined_per_height_key.len() > 2_048 {
                 g.mined_per_height_key.retain(|(mh, _), _| *mh > final_entry.mining_height);
             }
-            g.mined_per_parent.entry(h.parent).and_modify(|e| e.1 = e.1.saturating_add(1)).or_insert((h.height, 1));
             g.mined_per_parent_key.entry((h.parent, h.vote_key)).and_modify(|e| e.1 = e.1.saturating_add(1)).or_insert((h.height, 1));
             *g.mined_per_height_key.entry((h.height, h.vote_key)).or_insert(0) += 1;
         }
@@ -1463,17 +1464,15 @@ impl Chain {
         // so competing honest branches of any length can always reorg cleanly.
         // Only bound unverified lower-rank empty-mined side-chain blocks per leader key to prevent disk flooding.
         const MAX_EMPTY_SIDE_PER_KEY: usize = 64;
-        const MAX_EMPTY_SIDE_CHILDREN_PER_PARENT_KEY: usize = 4;
         const MAX_EMPTY_SIDE_BYTES_PER_KEY: usize = 16 * 1024 * 1024;
         if self.rank(&txn, &id)? <= self.rank(&txn, &tip_id)? {
             let final_lh = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?.ledger_height;
             let is_empty_side = block.mined.is_empty();
             if is_empty_side && let Ok(mut g) = self.side_caps.lock() {
                 let entries = g.empty_side_by_key.entry(h.leader_key).or_default();
-                entries.retain(|(lh, _, _)| *lh > final_lh);
-                let total_bytes: usize = entries.iter().map(|(_, _, sz)| *sz).sum();
+                entries.retain(|(lh, _)| *lh > final_lh);
+                let total_bytes: usize = entries.iter().map(|(_, sz)| *sz).sum();
                 if entries.len() >= MAX_EMPTY_SIDE_PER_KEY
-                    || entries.iter().filter(|(_, par, _)| *par == h.parent).count() >= MAX_EMPTY_SIDE_CHILDREN_PER_PARENT_KEY
                     || total_bytes.saturating_add(encoded.len()) > MAX_EMPTY_SIDE_BYTES_PER_KEY
                 {
                     return Err(ChainError::NotAfterFinal);
@@ -1483,12 +1482,12 @@ impl Chain {
             if is_empty_side && let Ok(mut g) = self.side_caps.lock() {
                 if g.empty_side_by_key.len() > 2_048 {
                     g.empty_side_by_key.retain(|_, v| {
-                        v.retain(|(lh, _, _)| *lh > final_lh);
+                        v.retain(|(lh, _)| *lh > final_lh);
                         !v.is_empty()
                     });
                 }
                 if g.empty_side_by_key.len() <= 4_096 {
-                    g.empty_side_by_key.entry(h.leader_key).or_default().push((entry.ledger_height, h.parent, encoded.len()));
+                    g.empty_side_by_key.entry(h.leader_key).or_default().push((entry.ledger_height, encoded.len()));
                 }
             }
             return Ok(AcceptOutcome::SideChain);
@@ -1589,20 +1588,6 @@ impl Chain {
         if !h.verify_leader(&pk, &b.leader_sig) {
             return Err(ChainError::LeaderSig);
         }
-        // Only cap empty-mined duplicate blocks at the same (parent, slot, seat); never reject a
-        // heavier block carrying mined entries based on local arrival order (prevents permanent partition).
-        if b.mined.is_empty() {
-            let mut same_slot_seat = 0usize;
-            for cid in children(txn, &h.parent)? {
-                let ce = tindex_of(txn, &cid)?;
-                if ce.status == Status::Valid && ce.slot == h.slot && ce.seat == seat.id && ce.work == p.work {
-                    same_slot_seat += 1;
-                    if same_slot_seat >= 2 {
-                        return Err(ChainError::Leader);
-                    }
-                }
-            }
-        }
 
         let pay_bytes = b.payload_bytes();
         let (used_bytes, _) = self.window_used(txn, p)?;
@@ -1684,10 +1669,9 @@ impl Chain {
         self.prune(txn, final_mh)?;
         if let Ok(mut g) = self.side_caps.lock() {
             g.empty_side_by_key.retain(|_, v| {
-                v.retain(|(lh, _, _)| *lh > new_lh);
+                v.retain(|(lh, _)| *lh > new_lh);
                 !v.is_empty()
             });
-            g.mined_per_parent.retain(|_, (mh, _)| *mh > final_mh);
             g.mined_per_parent_key.retain(|_, (mh, _)| *mh > final_mh);
             g.mined_per_height_key.retain(|(mh, _), _| *mh > final_mh);
         }
@@ -1748,6 +1732,10 @@ impl Chain {
     fn switch_to_best(&self, root: &Hash48, must: bool) -> Result<Option<usize>, ChainError> {
         loop {
             let txn = self.begin_write()?;
+            if tindex_of(&txn, root)?.status != Status::Valid {
+                txn.abort().map_err(st)?;
+                return Ok(None);
+            }
             let tip = tip_w(&txn)?;
             let mut best: Option<(Rank, std::cmp::Reverse<u64>, Hash48)> = None;
             let mut stack = vec![*root];
@@ -1787,6 +1775,11 @@ impl Chain {
                     let txn = self.begin_write()?;
                     mark_invalid_in(&txn, &invalid)?;
                     txn.commit().map_err(st)?;
+                    if let Ok(mut cps) = self.checkpoints.lock() {
+                        for id in &invalid {
+                            cps.map.remove(id);
+                        }
+                    }
                 }
             }
         }
@@ -2035,17 +2028,17 @@ impl Chain {
                 if tx.block_gas() > self.params.max_block_gas {
                     return Err(ChainError::Window);
                 }
-                let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 if salt.is_some_and(|s| all.first().and_then(|o| o.lock.signer()) != Some(s.authority)) {
                     return Err(ChainError::SaltAuthority { tx: ti });
                 }
-                bombyx_vm::validate_code(code).map_err(|e| ChainError::BadCode { tx: ti, err: e.to_string() })?;
                 let deposit = Amount::from_atoms(bombyx_vm::deploy_deposit(code.len()))?;
                 let fee = fee.checked_sub(deposit).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;
                 let min = bombyx_tx::contract::deploy_gas(code.len()).saturating_mul(bombyx_tx::contract::MIN_GAS_PRICE);
                 if fee.atoms() < min {
                     return Err(ChainError::FeeTooLow { tx: ti });
                 }
+                let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
+                bombyx_vm::validate_code(code).map_err(|e| ChainError::BadCode { tx: ti, err: e.to_string() })?;
                 Ok((fee, sigs))
             }
             Transaction::Call { call, .. } => {

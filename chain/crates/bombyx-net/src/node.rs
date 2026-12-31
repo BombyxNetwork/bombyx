@@ -374,6 +374,7 @@ struct Peer {
     best_height: u64,
     want: VecDeque<Hash48>,
     inflight: HashMap<InvItem, Instant>,
+    recent_inflight: HashMap<InvItem, Instant>,
     progress: bool,
     vote_tokens: u64,
     vote_refill: Instant,
@@ -559,6 +560,7 @@ impl Core {
                 best_height: version.best_height,
                 want: VecDeque::new(),
                 inflight: HashMap::new(),
+                recent_inflight: HashMap::new(),
                 progress: false,
                 vote_tokens: ledger::VOTE_TOKENS_MAX,
                 vote_refill: at,
@@ -802,6 +804,9 @@ impl Core {
         for id in stale {
             self.drop_peer(id, "request timeout");
         }
+        for p in self.peers.values_mut() {
+            p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
+        }
         self.tick_gossip();
         #[cfg(feature = "faults")]
         self.release_held_votes();
@@ -815,11 +820,15 @@ impl Core {
     fn on_message(&mut self, id: u64, msg: Message) {
         match msg {
             Message::GetBlocks(loc) => {
-                if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(4)) {
+                if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(64)) {
                     return;
                 }
                 match self.chain.ids_after_locator(&loc, MAX_INV) {
                     Ok(ids) if !ids.is_empty() => {
+                        let extra = (ids.len() as u64) / 2;
+                        if let Some(p) = self.peers.get_mut(&id) {
+                            p.data_tokens = p.data_tokens.saturating_sub(extra);
+                        }
                         let items = ids.into_iter().map(|h| InvItem { kind: InvKind::Block, id: h }).collect();
                         self.send(id, &Message::Inv(items));
                     }
@@ -876,7 +885,27 @@ impl Core {
         let mut want_blocks = Vec::new();
         let mut get = Vec::new();
         let mut reassign = Vec::new();
+        let (mut want_room, mut kind_room) = match self.peers.get(&id) {
+            Some(p) => (
+                MAX_WANT.saturating_sub(p.want.len()),
+                [
+                    in_flight_cap(InvKind::Mined).saturating_sub(p.inflight_of(InvKind::Mined)),
+                    in_flight_cap(InvKind::Tx).saturating_sub(p.inflight_of(InvKind::Tx)),
+                    in_flight_cap(InvKind::Vote).saturating_sub(p.inflight_of(InvKind::Vote)),
+                    in_flight_cap(InvKind::FinalProof).saturating_sub(p.inflight_of(InvKind::FinalProof)),
+                ],
+            ),
+            None => return,
+        };
+        let kind_slot = |k: InvKind| match k {
+            InvKind::Mined => 0,
+            InvKind::Tx => 1,
+            InvKind::Vote => 2,
+            InvKind::FinalProof => 3,
+            InvKind::Block => 0,
+        };
         for it in items {
+            let mut stalled_owner = None;
             if let Some(&owner) = self.req.get(&it) {
                 // If an earlier peer has withheld an announced item for >5s, allow an honest peer to take over;
                 // otherwise remember this peer as a fallback in case the current owner returns NotFound or drops.
@@ -898,40 +927,72 @@ impl Core {
                     }
                     continue;
                 }
-                reassign.push((it, owner));
+                stalled_owner = Some(owner);
             }
             match it.kind {
                 InvKind::Block => {
-                    if !self.known_block(&it.id) || reassign.iter().any(|(x, _)| *x == it) {
+                    if (!self.known_block(&it.id) || stalled_owner.is_some()) && want_room > 0 {
+                        want_room -= 1;
                         want_blocks.push(it.id);
+                        if let Some(owner) = stalled_owner {
+                            reassign.push((it, owner));
+                        }
                     }
                 }
                 InvKind::Tx => {
-                    if !self.mempool.contains(&it.id) && !self.rejects.contains(&it.id) {
+                    let s = kind_slot(it.kind);
+                    if !self.mempool.contains(&it.id) && !self.rejects.contains(&it.id) && kind_room[s] > 0 {
+                        kind_room[s] -= 1;
                         get.push(it);
+                        if let Some(owner) = stalled_owner {
+                            reassign.push((it, owner));
+                        }
                     }
                 }
                 InvKind::Mined => {
-                    if !matches!(self.chain.mindex(&it.id), Ok(Some(_))) {
+                    let s = kind_slot(it.kind);
+                    if !matches!(self.chain.mindex(&it.id), Ok(Some(_))) && kind_room[s] > 0 {
+                        kind_room[s] -= 1;
                         get.push(it);
+                        if let Some(owner) = stalled_owner {
+                            reassign.push((it, owner));
+                        }
                     }
                 }
                 InvKind::Vote => {
-                    if synced && !self.known_vote(&it.id) {
+                    let s = kind_slot(it.kind);
+                    if synced && !self.known_vote(&it.id) && kind_room[s] > 0 {
+                        kind_room[s] -= 1;
                         get.push(it);
+                        if let Some(owner) = stalled_owner {
+                            reassign.push((it, owner));
+                        }
                     }
                 }
                 InvKind::FinalProof => {
-                    if !self.known_proof(&it.id) {
+                    let s = kind_slot(it.kind);
+                    if !self.known_proof(&it.id) && kind_room[s] > 0 {
+                        kind_room[s] -= 1;
                         get.push(it);
+                        if let Some(owner) = stalled_owner {
+                            reassign.push((it, owner));
+                        }
                     }
                 }
             }
         }
         let mut stalled_owners = HashSet::new();
+        let now_inst = Instant::now();
         for (it, owner) in reassign {
-            if let Some(op) = self.peers.get_mut(&owner) {
-                op.inflight.remove(&it);
+            if let Some(op) = self.peers.get_mut(&owner)
+                && op.inflight.remove(&it).is_some()
+            {
+                if op.recent_inflight.len() >= 256 {
+                    op.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
+                }
+                if op.recent_inflight.len() < 256 {
+                    op.recent_inflight.insert(it, now_inst);
+                }
             }
             self.req.remove(&it);
             stalled_owners.insert(owner);
@@ -1009,7 +1070,8 @@ impl Core {
             Ok(b) => b,
             Err(_) => return self.ban(id, "malformed block"),
         };
-        if !self.take_inflight(id, InvKind::Block, &block.id()) {
+        let bid = block.id();
+        if !self.take_inflight(id, InvKind::Block, &bid) && !self.take_recent_inflight(id, InvKind::Block, &bid) {
             return self.drop_peer(id, "unsolicited block");
         }
         let _ = self.accept_t(block, Some(id));
@@ -1022,7 +1084,8 @@ impl Core {
             Ok(t) => t,
             Err(_) => return self.ban(id, "malformed tx"),
         };
-        if !self.take_inflight(id, InvKind::Tx, &tx.txid()) {
+        let tid = tx.txid();
+        if !self.take_inflight(id, InvKind::Tx, &tid) && !self.take_recent_inflight(id, InvKind::Tx, &tid) {
             return self.drop_peer(id, "unsolicited tx");
         }
         if self.submit_tx(tx, Some(id)).is_ok() {
