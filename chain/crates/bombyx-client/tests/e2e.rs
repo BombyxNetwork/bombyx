@@ -81,7 +81,7 @@ fn world_with(tag: &str, models: Vec<rules::Model>) -> World {
 
 fn world_with_opts(tag: &str, models: Vec<rules::Model>, allow_provider_manifests: bool) -> World {
     let x = Amount::from_atoms(testnode::REWARD).unwrap();
-    let funded: Vec<_> = [1, 1, 1, 2, 2].into_iter().map(|i| (address_of(&kp(i)), x)).collect();
+    let funded: Vec<_> = [1, 1, 1, 2, 2, 3].into_iter().map(|i| (address_of(&kp(i)), x)).collect();
     let t = TestNode::new(&format!("client-{tag}"), &funded);
     let (n, rpc, dir) = (t.n.clone(), t.rpc.clone(), t.dir.clone());
     let p = n.params().clone();
@@ -124,8 +124,10 @@ impl World {
             max_bond_ratio_permille: 500,
             max_bond_total: bomx(1_000),
             min_challenge_blocks: 1,
+            max_challenge_blocks: 21_600,
             max_review_blocks: 21_600,
             max_arb_blocks: 21_600,
+            min_dispute_deposit: Amount::ZERO,
         };
         let opts = move || WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, supports_forbid_plain: true, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: Some((rpc.clone(), policy.clone())), watch: Some((rpc.clone(), dev_fund)) };
         std::thread::spawn(move || {
@@ -148,8 +150,10 @@ impl World {
             max_bond_ratio_permille: 500,
             max_bond_total: bomx(1_000),
             min_challenge_blocks: 1,
+            max_challenge_blocks: 21_600,
             max_review_blocks: 21_600,
             max_arb_blocks: 21_600,
+            min_dispute_deposit: Amount::ZERO,
         };
         let mut rejected = std::collections::HashSet::new();
         let mut round = move || -> bombyx_wallet::Result<()> {
@@ -442,27 +446,32 @@ fn auto_receipt_splits_reuses_order_and_bills() {
         review_blocks: 360,
         arb_blocks: 720,
     };
-    let post = |budget: u64| {
-        let d = bombyx_wallet::open::propose(&w.rpc, &kp(1), bombyx_tx::OrderTerms { budget: bomx(budget), ..terms }).unwrap();
-        w.client(1).call("POST", "/v1/proposals", d.encode().as_bytes()).unwrap().json().unwrap();
+    let post_as = |who: u8, budget: u64| {
+        let k = kp(who);
+        let d = bombyx_wallet::open::propose(&w.rpc, &k, bombyx_tx::OrderTerms { customer: address_of(&k), budget: bomx(budget), ..terms }).unwrap();
+        w.client(who).call("POST", "/v1/proposals", d.encode().as_bytes()).unwrap()
     };
-    post(2_000);
+    post_as(1, 2_000).json().unwrap();
+    // Reusing the same customer UTXO in a second concurrent proposal is rejected with 409.
+    assert_eq!(post_as(1, 2_001).status, 409);
     let policy = Policy {
         arbitrators: vec![address_of(&kp(5))],
         max_budget: bomx(10_000),
         max_bond_ratio_permille: 500,
         max_bond_total: bomx(1_000),
         min_challenge_blocks: 1,
+        max_challenge_blocks: 21_600,
         max_review_blocks: 21_600,
         max_arb_blocks: 21_600,
+        min_dispute_deposit: Amount::ZERO,
     };
     let mut rejected = std::collections::HashSet::new();
     assert!(auto_accept(&w.prov, &w.rpc, &policy, &mut rejected).unwrap().is_empty());
-    assert_eq!(rejected.len(), 1);
+    assert!(rejected.is_empty());
     assert_eq!(committed(&w.rpc, &w.prov.dir, &me).unwrap().bonds, bomx(1_000));
-    post(2_001);
+    post_as(3, 2_001).json().unwrap();
     let policy = Policy { max_bond_total: bomx(1_002), ..policy };
-    let got = auto_accept(&w.prov, &w.rpc, &policy, &mut std::collections::HashSet::new()).unwrap();
+    let got = auto_accept(&w.prov, &w.rpc, &policy, &mut rejected).unwrap();
     assert_eq!(got.len(), 2);
     let c = committed(&w.rpc, &w.prov.dir, &me).unwrap();
     assert_eq!(c.bonds, bomx(1_002));

@@ -64,13 +64,28 @@ fn call_body(body: &Value) -> std::result::Result<CallBody, String> {
     })
 }
 
-fn summarize(tx: &Transaction, change: Address, locked: u64, value_of: impl Fn(&bombyx_tx::OutPoint) -> Option<Amount>) -> Result<(usize, u64, u64, u64)> {
+fn summarize(
+    tx: &Transaction,
+    change: Address,
+    cosigner_returns: &[bombyx_tx::TxOut],
+    locked: u64,
+    value_of: impl Fn(&bombyx_tx::OutPoint) -> Option<Amount>,
+) -> Result<(usize, u64, u64, u64)> {
     let mut back = 0u64;
+    let mut expected_cos = cosigner_returns.to_vec();
     for o in tx.outputs() {
+        if let Some(pos) = expected_cos.iter().position(|c| c == o) {
+            expected_cos.swap_remove(pos);
+            back = back.checked_add(o.value.atoms()).ok_or("overflow")?;
+            continue;
+        }
         match o.lock {
             Lock::Pay(a) if a == change => back = back.checked_add(o.value.atoms()).ok_or("overflow")?,
             _ => return Err("unexpected output in built transaction".into()),
         }
+    }
+    if !expected_cos.is_empty() {
+        return Err("missing cosigner return output in built transaction".into());
     }
     let mut total = 0u64;
     let ins = tx.spent_outpoints();
@@ -364,10 +379,10 @@ impl WalletServer {
         };
         let mut signers = tx_signers(&tx);
         if auto_gas && signers != pre_signers {
-            if let Some(c) = call.as_mut() {
-                if let Err(e) = crate::contract::fit_gas(&self.rpc, c, &signers, self.params.max_block_gas) {
-                    return err(400, format!("simulation rejected: {e}"));
-                }
+            if let Some(c) = call.as_mut()
+                && let Err(e) = crate::contract::fit_gas(&self.rpc, c, &signers, self.params.max_block_gas)
+            {
+                return err(400, format!("simulation rejected: {e}"));
             }
             match build_once(&call) {
                 Ok((t2, f2)) => {
@@ -379,8 +394,9 @@ impl WalletServer {
             }
         }
         let locked = call.as_ref().map_or(deploy_deposit(code.len()), |c| c.deposit_amount().atoms());
+        let cos_returns: Vec<bombyx_tx::TxOut> = cos_coins.iter().map(|(_, o, _)| o.clone()).collect();
         let value_of = |op: &bombyx_tx::OutPoint| s.coins.iter().find(|(_, o, _)| o == op).map(|(_, _, t)| t.value);
-        let (inputs, inputs_total, back, real_fee) = match summarize(&tx, change, locked, value_of) {
+        let (inputs, inputs_total, back, real_fee) = match summarize(&tx, change, &cos_returns, locked, value_of) {
             Ok(v) => v,
             Err(e) => return err(500, e),
         };

@@ -1180,6 +1180,12 @@ impl Chain {
         if p.status == Status::Invalid {
             return Err(ChainError::InvalidParent);
         }
+        if !self.is_ancestor(&txn, &meta_hash(&txn, META_FINAL)?, &h.parent)? {
+            return Err(ChainError::NotAfterFinal);
+        }
+        if h.leader_key == Hash48::ZERO {
+            return Err(ChainError::Leader);
+        }
         if h.slot <= p.slot || h.ledger_height != p.ledger_height + 1 {
             return Err(ChainError::Slot);
         }
@@ -1893,6 +1899,9 @@ impl Chain {
                 Ok((fee, sigs))
             }
             Transaction::Deploy { code, salt, .. } => {
+                if tx.block_gas() > self.params.max_block_gas {
+                    return Err(ChainError::Window);
+                }
                 let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 if salt.is_some_and(|s| all.first().and_then(|o| o.lock.signer()) != Some(s.authority)) {
                     return Err(ChainError::SaltAuthority { tx: ti });
@@ -1907,6 +1916,9 @@ impl Chain {
                 Ok((fee, sigs))
             }
             Transaction::Call { call, .. } => {
+                if tx.block_gas() > self.params.max_block_gas {
+                    return Err(ChainError::Window);
+                }
                 let sigs = self.check_signed_inputs(ti, tx, &all, known, registered)?;
                 let fee = fee.checked_sub(call.deposit_amount()).map_err(|_| ChainError::InsufficientInputs { tx: ti })?;
                 if call.min_fee().is_none_or(|m| fee.atoms() < m) {

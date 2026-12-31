@@ -205,6 +205,13 @@ impl VotePool {
             return Ok(VoteOutcome::Equivocation);
         }
         let (Some(source), Some(target)) = (chain.tindex(&l.source)?, chain.tindex(&l.target)?) else {
+            if st.orphans.iter().any(|o| o.key == vote.key && o.link == l) {
+                return Ok(VoteOutcome::Duplicate);
+            }
+            if let Some(other) = st.orphans.iter().find(|o| o.key == vote.key && o.link.epoch == l.epoch && o.link.conflicts(&l)).cloned() {
+                Self::push_evidence(st, evidence_of(other, vote));
+                return Ok(VoteOutcome::Equivocation);
+            }
             if st.orphans.len() >= ORPHAN_CAP {
                 st.orphans.pop_front();
             }

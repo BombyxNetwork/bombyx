@@ -72,12 +72,15 @@ struct BlockSlotGuard<'a> {
     jobs: &'a Mutex<Jobs>,
     slot: (u64, Hash48),
     won: bool,
+    owns_proving: bool,
 }
 
 impl Drop for BlockSlotGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut j) = self.jobs.lock() {
-            j.proving_slots.remove(&self.slot);
+            if self.owns_proving || self.won {
+                j.proving_slots.remove(&self.slot);
+            }
             if self.won && !j.won_slots.contains(&self.slot) {
                 if j.won_slots.len() >= MAX_JOBS * 4 {
                     j.won_slots.pop_front();
@@ -148,12 +151,13 @@ pub struct Pool {
 struct NodeInfo {
     network: String,
     mining_height: u64,
+    final_height: u64,
     tip: Hash48,
 }
 
 fn node_info(rpc: &Rpc) -> Result<NodeInfo> {
     let i = bombyx_wallet::rpc::info(rpc)?;
-    Ok(NodeInfo { network: i.network, mining_height: i.mining_height, tip: i.tip })
+    Ok(NodeInfo { network: i.network, mining_height: i.mining_height, final_height: i.final_height, tip: i.tip })
 }
 
 pub(crate) fn node_heights(rpc: &Rpc) -> Result<(u64, u64)> {
@@ -373,6 +377,9 @@ impl Pool {
             if job.header.height < j.best && !recent {
                 return Ok(Err(Reject::Stale));
             }
+            if self.tips.mining_height().is_some_and(|m| header.height.saturating_add(1) < m) {
+                return Ok(Err(Reject::Stale));
+            }
             job
         };
         // Fast deduplication check before running expensive PoUW verification.
@@ -389,30 +396,18 @@ impl Pool {
             self.vardiff_lock()?.accepted_shifts(&miner, &worker, self.cfg.share_shift, now)
         };
         let cur_target = share_target(job.header.target, cur_shift);
-        // If vardiff eased a worker past base_shift (e.g. due to idle/unauthenticated /v1/job polls),
-        // still credit base_target work when the share genuinely meets the harder base_shift target.
         let base_target = share_target(job.header.target, self.cfg.share_shift);
-        let credit_target = |matched: U256, statement: &Hash48| -> U256 {
-            if cur_shift > self.cfg.share_shift && matched == cur_target {
-                let mut v = [0u8; 32];
-                v.copy_from_slice(&statement.as_bytes()[..32]);
-                if U256::from_big_endian(&v) <= base_target {
-                    return base_target;
-                }
-            }
-            matched
-        };
-        let (is_block, plain, matched_target) = if cert.version == SHARE_PLAIN {
+        let (is_block, plain, credited_target) = if cert.version == SHARE_PLAIN {
             let Some(backend) = self.plain.as_deref() else {
                 return Ok(Err(Reject::Invalid("plain shares not accepted by this pool".into())));
             };
-            match verify_plain_share(backend, &header, &cert.proof, cur_target) {
-                Ok(v) => (v.is_block, Some(v), cur_target),
+            let (v, matched) = match verify_plain_share(backend, &header, &cert.proof, cur_target) {
+                Ok(v) => (v, cur_target),
                 Err(WorkError::Target) => {
                     if let Some(prev_shift) = grace_shift {
                         let prev_target = share_target(job.header.target, prev_shift);
                         match verify_plain_share(backend, &header, &cert.proof, prev_target) {
-                            Ok(v) => (v.is_block, Some(v), prev_target),
+                            Ok(v) => (v, prev_target),
                             Err(WorkError::Target) => return Ok(Err(Reject::Invalid(format!("share: {}", WorkError::Target)))),
                             Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
                         }
@@ -421,17 +416,31 @@ impl Pool {
                     }
                 }
                 Err(e) => return Ok(Err(Reject::Invalid(format!("plain share: {e}")))),
-            }
+            };
+            let credited = if cur_shift > self.cfg.share_shift
+                && matched == cur_target
+                && (v.is_block
+                    || backend.meets(
+                        &bombyx_pouw::pouw_header(&header),
+                        &v.public_data,
+                        bombyx_primitives::target_to_compact(base_target),
+                    ))
+            {
+                base_target
+            } else {
+                matched
+            };
+            (v.is_block, Some(v), credited)
         } else {
-            match self.verifier.verify(&header, &cert) {
-                Ok(()) => (true, None, cur_target),
+            let (is_block, matched) = match self.verifier.verify(&header, &cert) {
+                Ok(()) => (true, cur_target),
                 Err(WorkError::Target) => match self.verifier.verify_share(&header, &cert, cur_target) {
-                    Ok(()) => (false, None, cur_target),
+                    Ok(()) => (false, cur_target),
                     Err(WorkError::Target) => {
                         if let Some(prev_shift) = grace_shift {
                             let prev_target = share_target(job.header.target, prev_shift);
                             match self.verifier.verify_share(&header, &cert, prev_target) {
-                                Ok(()) => (false, None, prev_target),
+                                Ok(()) => (false, prev_target),
                                 Err(e) => return Ok(Err(Reject::Invalid(format!("share: {e}")))),
                             }
                         } else {
@@ -441,9 +450,17 @@ impl Pool {
                     Err(e) => return Ok(Err(Reject::Invalid(format!("share: {e}")))),
                 },
                 Err(e) => return Ok(Err(Reject::Invalid(format!("certificate: {e}")))),
-            }
+            };
+            let credited = if cur_shift > self.cfg.share_shift
+                && matched == cur_target
+                && (is_block || self.verifier.verify_share(&header, &cert, base_target).is_ok())
+            {
+                base_target
+            } else {
+                matched
+            };
+            (is_block, None, credited)
         };
-        let credited_target = credit_target(matched_target, &header.statement_commitment);
         let share = Share { miner, work: block_work(credited_target), time: now, height: header.height, worker };
         let seq = match self.store.record_share(&dedup, &share)? {
             Recorded::Accepted { seq } => seq,
@@ -458,10 +475,14 @@ impl Pool {
         let slot = (header.height, header.parent);
         let guard = {
             let mut j = self.lock()?;
-            if j.won_slots.contains(&slot) || !j.proving_slots.insert(slot) {
+            if j.won_slots.contains(&slot) {
                 return Ok(Ok(Accepted::Share { seq }));
             }
-            BlockSlotGuard { jobs: &self.jobs, slot, won: false }
+            // Only deduplicate proving_slots for unproved plain-share candidates; ready ZK certificates submit immediately.
+            if plain.is_some() && !j.proving_slots.insert(slot) {
+                return Ok(Ok(Accepted::Share { seq }));
+            }
+            BlockSlotGuard { jobs: &self.jobs, slot, won: false, owns_proving: plain.is_some() }
         };
         if let Some(verdict) = plain {
             if let Ok(tx_guard) = self.prover_tx.lock()
@@ -512,7 +533,7 @@ impl Pool {
     }
 
     pub fn prove_pending(&self, task: PendingBlock) {
-        let mut guard = BlockSlotGuard { jobs: &self.jobs, slot: task.slot, won: false };
+        let mut guard = BlockSlotGuard { jobs: &self.jobs, slot: task.slot, won: false, owns_proving: true };
         let stale = self.lock().map(|j| task.header.height < j.best || j.won_slots.contains(&task.slot)).unwrap_or(false)
             || self.tips.mining_height().is_some_and(|m| m >= task.header.height);
         if stale {
@@ -567,10 +588,23 @@ impl Pool {
     }
 
     pub fn settle(&self) -> Result<Vec<BlockRecord>> {
-        let tip = node_info(&self.cfg.rpc)?.mining_height;
+        let info = node_info(&self.cfg.rpc)?;
+        let tip = info.mining_height;
+        // Settle blocks strictly using finalized mining height so a tip reorg cannot cause
+        // irreversible overpayment or permanent loss of miner credits.
+        let final_mh = if info.final_height == 0 {
+            0
+        } else {
+            self.cfg
+                .rpc
+                .call("getblockheader", serde_json::json!([info.final_height]))?
+                .get("mining_height")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
         let mut done = Vec::new();
         for b in self.store.blocks()? {
-            if b.status != BlockStatus::Pending || tip < b.height.saturating_add(self.maturity) {
+            if b.status != BlockStatus::Pending || final_mh < b.height.saturating_add(self.maturity) {
                 continue;
             }
             let status = match seat(&self.cfg.rpc, b.height)? {
@@ -583,7 +617,10 @@ impl Pool {
             self.store.settle(&b.id, status)?;
             done.push(BlockRecord { status, ..b });
         }
-        self.store.prune_seen(tip.saturating_sub(MAX_JOBS as u64 + 1))?;
+        // Clamp SEEN pruning to the oldest job still retained in j.list so lagging job caches never allow share replay.
+        let min_active = self.lock()?.list.iter().map(|x| x.header.height).min().unwrap_or(tip);
+        let cutoff = tip.saturating_sub(MAX_JOBS as u64 + 1).min(min_active);
+        self.store.prune_seen(cutoff)?;
         self.store.prune_recent(bombyx_wallet::http::now().saturating_sub(HASHRATE_WINDOW_SECS))?;
         Ok(done)
     }

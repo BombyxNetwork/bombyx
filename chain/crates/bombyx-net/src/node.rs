@@ -456,7 +456,6 @@ fn cacheable(e: &MempoolError) -> bool {
                 ChainError::Immature { .. }
                     | ChainError::Locked { .. }
                     | ChainError::InsufficientInputs { .. }
-                    | ChainError::BadSignature { .. }
             )
     )
 }

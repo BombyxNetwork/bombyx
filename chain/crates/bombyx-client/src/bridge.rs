@@ -529,7 +529,7 @@ impl Bridge {
         let t = &nb.escrow.terms;
         let p = &self.cfg.policy;
         let left = t.budget.checked_sub(nb.base).map_err(|e| e.to_string())?;
-        Ok(t.provider == p.provider && t.arbitrator == p.arbitrator && nb.escrow.closing.is_none() && left >= need)
+        Ok(t.provider == p.provider && t.arbitrator == p.arbitrator && nb.escrow.closing.is_none() && left > need)
     }
 
     fn assign_order(&self, b: &BatchRec) -> Result<()> {
@@ -560,12 +560,13 @@ impl Bridge {
         }
         let p = &self.cfg.policy;
         let me = self.me()?;
+        let min_open_budget = need.checked_add(Amount::from_atoms(1).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let terms = OrderTerms {
             customer: me,
             provider: p.provider,
             gateway: self.gw.address,
             arbitrator: p.arbitrator,
-            budget: need.max(p.min_budget),
+            budget: min_open_budget.max(p.min_budget),
             bond_required: p.bond,
             dispute_deposit: p.deposit,
             max_penalty: p.max_penalty,
@@ -831,7 +832,7 @@ impl Bridge {
 
     fn watch_disputes(&self) -> Result<()> {
         for o in self.store.orders()? {
-            let Some(w) = o.dispute.filter(|w| !w.submitted) else { continue };
+            let Some(w) = o.dispute else { continue };
             let oid = parse_hash(&o.order)?;
             let st = state(&self.cfg.rpc, &oid)?;
             let pending = st.escrow.as_ref().and_then(|(_, out)| match &out.lock {
@@ -839,16 +840,28 @@ impl Bridge {
                 _ => None,
             });
             match pending {
-                Some(p) if p.seq == w.seq && p.arb_deadline.is_none() && !st.pending_in_mempool => {
+                Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_none() && !st.pending_in_mempool => {
                     let signer = cli::connect(&self.cfg.conn)?.signer;
                     let tx = signer.dispute_tx(&self.cfg.rpc, &self.cfg.params.chain_id, self.cfg.params.dev_fund, oid, w.seq)?;
                     let txid = submit_tx(&self.cfg.rpc, &tx)?;
                     eprintln!("[client] order {}: disputed micro-batch {} (tx {txid})", o.order, w.seq);
                 }
-                Some(p) if p.seq == w.seq && p.arb_deadline.is_some() => {
+                Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_some() => {
                     self.store.update_order(&o.order, |r| r.dispute = Some(DisputeWatch { submitted: true, ..w }))?;
                 }
-                _ if st.escrow.is_none() || st.mining_height > w.deliver_by => {
+                Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height >= d) && !st.pending_in_mempool => {
+                    let (tx, _, _) = bombyx_wallet::action::build_action(
+                        &self.cfg.rpc,
+                        &self.cfg.params.chain_id,
+                        self.cfg.params.dev_fund,
+                        &oid,
+                        &bombyx_tx::OrderAction::Expire,
+                        None,
+                    )?;
+                    let txid = submit_tx(&self.cfg.rpc, &tx)?;
+                    eprintln!("[client] order {}: expired timed-out arbitration on batch {} (tx {txid})", o.order, p.seq);
+                }
+                None if st.escrow.is_none() || w.submitted || st.mining_height > w.deliver_by => {
                     self.store.update_order(&o.order, |r| r.dispute = None)?;
                 }
                 _ => {}
@@ -1059,6 +1072,9 @@ impl Bridge {
             "url": CHAT_ENDPOINT,
             "body": Value::Object(body),
         });
+        if let Some(k) = api_key {
+            crate::keys::check_model(k, &model)?;
+        }
         let raw = format!("{line}\n");
         let file = self.upload("chat.jsonl", "batch", raw.as_bytes())?;
         let (batch, _) = self.create_batch_for_key(&file.id, CHAT_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;
@@ -1086,6 +1102,9 @@ impl Bridge {
             "url": EMBEDDING_ENDPOINT,
             "body": Value::Object(body),
         });
+        if let Some(k) = api_key {
+            crate::keys::check_model(k, &model)?;
+        }
         let raw = format!("{line}\n");
         let file = self.upload("embeddings.jsonl", "batch", raw.as_bytes())?;
         let (batch, _) = self.create_batch_for_key(&file.id, EMBEDDING_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;
@@ -1116,6 +1135,9 @@ impl Bridge {
             "url": RERANK_ENDPOINT,
             "body": Value::Object(body),
         });
+        if let Some(k) = api_key {
+            crate::keys::check_model(k, &model)?;
+        }
         let raw = format!("{line}\n");
         let file = self.upload("rerank.jsonl", "batch", raw.as_bytes())?;
         let (batch, _) = self.create_batch_for_key(&file.id, RERANK_ENDPOINT, "24h", Value::Object(meta), None, api_key)?;

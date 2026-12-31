@@ -34,6 +34,7 @@ pub enum Party {
     Provider = 1,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OrderAction {
     Checkpoint { receipt: Receipt, provider: Authorization },
@@ -115,6 +116,7 @@ pub fn avail_msg(chain: &ChainId, order: &Hash48, seq: u64, result: &Hash48) -> 
     order_msg(chain, order, b'A', &w.into_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn deliver_msg(
     chain: &ChainId,
     order: &Hash48,

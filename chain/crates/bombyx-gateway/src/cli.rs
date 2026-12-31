@@ -251,6 +251,12 @@ pub struct AcceptArgs {
     /// Minimum unilateral-close challenge window (blocks)
     #[arg(long, default_value_t = crate::provider::DEFAULT_MIN_CHALLENGE_BLOCKS)]
     pub min_challenge_blocks: u32,
+    /// Maximum unilateral-close challenge window (blocks)
+    #[arg(long, default_value_t = crate::provider::DEFAULT_MAX_CHALLENGE_BLOCKS)]
+    pub max_challenge_blocks: u32,
+    /// Minimum customer dispute deposit (BOMX)
+    #[arg(long, value_name = "BOMX")]
+    pub min_dispute_deposit: Option<String>,
     /// Maximum delivery review window (blocks)
     #[arg(long, default_value_t = crate::provider::DEFAULT_MAX_REVIEW_BLOCKS)]
     pub max_review_blocks: u32,
@@ -281,6 +287,8 @@ impl AcceptArgs {
             max_bond_ratio_permille: ratio,
             max_bond_total: need(&self.max_bond_total, "--max-bond-total")?,
             min_challenge_blocks: self.min_challenge_blocks,
+            max_challenge_blocks: self.max_challenge_blocks,
+            min_dispute_deposit: self.min_dispute_deposit.as_deref().map(parse_bomx).transpose()?.unwrap_or(Amount::ZERO),
             max_review_blocks: self.max_review_blocks,
             max_arb_blocks: self.max_arb_blocks,
         };
@@ -289,6 +297,7 @@ impl AcceptArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum ProviderCmd {
     /// List proposals waiting for this provider and save the drafts as `<dir>/<order>.proposal`
     Proposals {
@@ -941,10 +950,13 @@ pub fn submit_batch(
         return Err(format!("quote {price} exceeds --max-price"));
     }
     let NextBatch { tip, escrow: e, last_seq, base } = next_batch(conn, &c, rpc, order)?;
+    if e.closing.is_some() {
+        return Err("order is closing on chain; no new batches may be submitted".into());
+    }
     let seq = last_seq.checked_add(1).ok_or("sequence overflow")?;
     let cumulative = base.checked_add(price).map_err(|e| e.to_string())?;
-    if price == Amount::ZERO || cumulative > e.terms.budget {
-        return Err(format!("price must be > 0 and cumulative {cumulative} within budget {}", e.terms.budget));
+    if price == Amount::ZERO || cumulative >= e.terms.budget {
+        return Err(format!("price must be > 0 and cumulative {cumulative} strictly below budget {}", e.terms.budget));
     }
     let m = manifest_hash(manifest);
     let ic = input_commitment(&m, order, seq, input.as_bytes());

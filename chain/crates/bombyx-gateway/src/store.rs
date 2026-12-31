@@ -682,20 +682,33 @@ impl Store {
     ) -> Result<BatchAuth> {
         let order = escrow.order_id;
         let canon = auth.encode();
+        // Perform CPU-heavy tokenization, ML-DSA verification, and blob fsync outside redb's write lock.
+        if let Ok(seq) = auth.u64("seq")
+            && let Some(old) = self.batch(&order, seq)?
+        {
+            return if old.auth == canon && old.manifest == *manifest && old.input == body_hash(input) && old.forbid_plain == forbid_plain {
+                old.batch()
+            } else {
+                Err(format!("batch {seq} already exists with different content"))
+            };
+        }
+        let progress0 = self.order(&order)?.map(|r| r.progress).unwrap_or_default();
+        let b = rules::admit_batch(&self.gw, escrow, tip_height, &progress0, auth, manifest, input)?;
+        let input_blob = self.put_blob(input)?;
         self.write(|txn| {
             let rec = Self::order_w(txn, &order)?;
-            if let Ok(seq) = auth.u64("seq")
-                && let Some(old) = Self::batch_w(txn, &order, seq)?
-            {
-                return if old.auth == canon && old.manifest == *manifest && old.input == body_hash(input) && old.forbid_plain == forbid_plain {
+            if let Some(old) = Self::batch_w(txn, &order, b.seq)? {
+                return if old.auth == canon && old.manifest == *manifest && old.input == input_blob && old.forbid_plain == forbid_plain {
                     old.batch()
                 } else {
-                    Err(format!("batch {seq} already exists with different content"))
+                    Err(format!("batch {} already exists with different content", b.seq))
                 };
             }
             let progress = rec.map(|r| r.progress).unwrap_or_default();
-            let b = rules::admit_batch(&self.gw, escrow, tip_height, &progress, auth, manifest, input)?;
-            let input_blob = self.put_blob(input)?;
+            if progress != progress0 {
+                // Re-validate state-dependent checks if concurrent batch/receipt updated progress.
+                rules::admit_batch(&self.gw, escrow, tip_height, &progress, auth, manifest, input)?;
+            }
             let t = &escrow.terms;
             let rec = OrderRecord {
                 customer: t.customer,
@@ -709,7 +722,9 @@ impl Store {
             let br = BatchRecord { auth: canon, manifest: *manifest, input: input_blob, result: None, receipt: None, ruling: None, forbid_plain };
             Self::put(txn, BATCHES, &batch_key(&order, b.seq), &br.encode())?;
             Self::event_w(txn, &order, b.seq, EventKind::BatchAccepted, now, false)?;
-            Self::update_metrics_w(txn, &rec.provider, |m| m.accepted = m.accepted.saturating_add(1))?;
+            if rec.customer != rec.provider {
+                Self::update_metrics_w(txn, &rec.provider, |m| m.accepted = m.accepted.saturating_add(1))?;
+            }
             Ok(b)
         })
     }
@@ -720,13 +735,21 @@ impl Store {
         if let Some(r) = br0.result {
             return if r.blob == body_hash(result) { Ok(r) } else { Err(format!("batch {seq} already has a different result")) };
         }
+        let batch = br0.batch()?;
+        if tip >= batch.deliver_by {
+            return Err(format!("batch {seq} expired at height {} (tip {tip})", batch.deliver_by));
+        }
         let input = self.blob(&br0.input)?;
-        rules::check_result(&self.gw, &br0.manifest, &input, result)?;
+        let usage = rules::check_result(&self.gw, &br0.manifest, &input, result)?;
         let blob = self.put_blob(result)?;
         let stored = self.blob(&blob)?;
-        let batch = br0.batch()?;
-        let (commitment, avail) = rules::avail_unchecked(&self.gw, order, &batch, &stored)?;
-        let r = StoredResult { blob, commitment, avail: avail.encode(), release_at: rules::avail_release(&batch, tip) };
+        let (commitment, avail_text) = if usage.cost > Amount::ZERO && usage.succeeded > 0 {
+            let (rc, avail) = rules::avail_unchecked(&self.gw, order, &batch, &stored)?;
+            (rc, avail.encode())
+        } else {
+            (bombyx_wallet::service::result_commitment(order, batch.seq, &batch.input_commitment, &stored), String::new())
+        };
+        let r = StoredResult { blob, commitment, avail: avail_text, release_at: rules::avail_release(&batch, tip) };
         self.write(|txn| {
             let mut br = Self::batch_w(txn, order, seq)?.ok_or_else(|| format!("no batch {seq} for order {order}"))?;
             if let Some(existing) = br.result {
@@ -741,12 +764,14 @@ impl Store {
             }
             let accepted_at = Self::events_w(txn, order, seq)?.iter().find(|e| e.kind == EventKind::BatchAccepted).map(|e| e.time);
             Self::event_w(txn, order, seq, EventKind::ResultAvailable, now, false)?;
-            Self::update_metrics_w(txn, &rec.provider, |m| {
-                m.delivered = m.delivered.saturating_add(1);
-                if let Some(t0) = accepted_at {
-                    m.push_latency(now.saturating_sub(t0));
-                }
-            })?;
+            if rec.customer != rec.provider && usage.succeeded > 0 {
+                Self::update_metrics_w(txn, &rec.provider, |m| {
+                    m.delivered = m.delivered.saturating_add(1);
+                    if let Some(t0) = accepted_at {
+                        m.push_latency(now.saturating_sub(t0));
+                    }
+                })?;
+            }
             Ok(r)
         })
     }
@@ -754,28 +779,39 @@ impl Store {
     pub fn submit_receipt(&self, escrow: &EscrowLock, f: &AuthFile, now: u64) -> Result<Receipt> {
         let order = escrow.order_id;
         let canon = f.encode();
+        // Perform CPU-heavy tokenization and ML-DSA verification outside redb's exclusive write lock.
+        let rec0 = self.order(&order)?.ok_or("order has no batches at this gateway")?;
+        let seq = match rec0.progress.open_batch {
+            Some(s) => s,
+            None => {
+                let s = rec0.progress.last_seq;
+                return match self.batch(&order, s)?.and_then(|b| b.receipt) {
+                    Some(old) if old == canon => f.receipt(),
+                    _ => Err("no open batch to receipt".into()),
+                };
+            }
+        };
+        let br0 = self.batch(&order, seq)?.ok_or("open batch record missing")?;
+        let stored = br0.result.as_ref().ok_or_else(|| format!("batch {seq} has no result yet"))?;
+        let usage = rules::check_result(&self.gw, &br0.manifest, &self.blob(&br0.input)?, &self.blob(&stored.blob)?)?;
+        let r = rules::admit_receipt(&self.gw, escrow, &br0.batch()?, &usage, f)?;
         self.write(|txn| {
             let mut rec = Self::order_w(txn, &order)?.ok_or("order has no batches at this gateway")?;
-            let seq = match rec.progress.open_batch {
-                Some(s) => s,
-                None => {
-                    let s = rec.progress.last_seq;
-                    return match Self::batch_w(txn, &order, s)?.and_then(|b| b.receipt) {
-                        Some(old) if old == canon => f.receipt(),
-                        _ => Err("no open batch to receipt".into()),
-                    };
-                }
-            };
+            if rec.progress.open_batch != Some(seq) {
+                return match Self::batch_w(txn, &order, seq)?.and_then(|b| b.receipt) {
+                    Some(old) if old == canon => Ok(r.clone()),
+                    _ => Err("no open batch to receipt".into()),
+                };
+            }
             let mut br = Self::batch_w(txn, &order, seq)?.ok_or("open batch record missing")?;
-            let stored = br.result.as_ref().ok_or_else(|| format!("batch {seq} has no result yet"))?;
-            let usage = rules::check_result(&self.gw, &br.manifest, &self.blob(&br.input)?, &self.blob(&stored.blob)?)?;
-            let r = rules::admit_receipt(&self.gw, escrow, &br.batch()?, &usage, f)?;
             br.receipt = Some(canon);
             rec.progress = rules::after_receipt(&rec.progress, &r);
             Self::put(txn, BATCHES, &batch_key(&order, seq), &br.encode())?;
             Self::put(txn, ORDERS, order.as_bytes(), &rec.encode())?;
             Self::event_w(txn, &order, seq, EventKind::ReceiptAccepted, now, false)?;
-            Self::update_metrics_w(txn, &rec.provider, |m| m.receipted = m.receipted.saturating_add(1))?;
+            if rec.customer != rec.provider {
+                Self::update_metrics_w(txn, &rec.provider, |m| m.receipted = m.receipted.saturating_add(1))?;
+            }
             Ok(r)
         })
     }
@@ -881,6 +917,9 @@ impl Store {
             if mine >= MAX_INBOX_PER_CUSTOMER {
                 return Err(format!("at most {MAX_INBOX_PER_CUSTOMER} pending proposals per customer and provider"));
             }
+            let new_inputs: std::collections::HashSet<bombyx_tx::OutPoint> = bombyx_wallet::open::Draft::decode(draft)
+                .map(|d| d.tx.signed_inputs().iter().map(|i| i.prev).collect())
+                .unwrap_or_default();
             let mut total = 0usize;
             let mut customer_total = 0usize;
             let mut expired_global = Vec::new();
@@ -896,6 +935,11 @@ impl Store {
                 total += 1;
                 if p.customer == customer {
                     customer_total += 1;
+                    if let Ok(other) = bombyx_wallet::open::Draft::decode(&p.draft)
+                        && other.tx.signed_inputs().iter().any(|i| new_inputs.contains(&i.prev))
+                    {
+                        return Err("customer coin is already committed to another active proposal".into());
+                    }
                 }
             }
             if total >= MAX_PROPOSALS_TOTAL || customer_total >= MAX_PROPOSALS_PER_CUSTOMER {
@@ -1234,7 +1278,7 @@ mod tests {
         let s = Store::open(&dir.0, gateway()).unwrap();
         assert_eq!(s.order(&o).unwrap().unwrap().progress.open_batch, Some(1));
         let stored = s.submit_result(&o, 1, res, 10, 1010).unwrap();
-        assert_eq!(stored.release_at, 10);
+        assert_eq!(stored.release_at, 10 + crate::rules::AVAIL_GRACE_BLOCKS);
         let avail = AuthFile::decode(&stored.avail).unwrap();
         let ic = input_commitment(&t.m, &o, 1, inp);
         let rc = result_commitment(&o, 1, &ic, res);

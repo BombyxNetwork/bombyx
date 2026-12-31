@@ -160,6 +160,9 @@ impl Mempool {
             return Err(MempoolError::Known);
         }
         tx.check_sanity()?;
+        if tx.block_gas() > chain.params().max_block_gas {
+            return Err(MempoolError::Chain(ChainError::Window));
+        }
         let ops = tx.spent_outpoints();
         if let Some(op) = ops.iter().find(|op| self.spends.contains_key(op)) {
             return Err(MempoolError::Conflict(*op));
@@ -178,14 +181,24 @@ impl Mempool {
         }
         let (fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
-        if let Some(byte_fee) = bombyx_chain::byte_fee(tx, fee)
+        let bf = bombyx_chain::byte_fee(tx, fee);
+        if let Some(byte_fee) = bf
             && byte_fee < min
         {
             return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
         }
-        let evict = self.plan_eviction(fee, size)?;
+        // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
+        // so refundable gas_limit inflation cannot displace transfers or starve contract slots.
+        let rank_fee = match &canonical {
+            Transaction::Call { call, .. } => {
+                let non_refund = bf.unwrap_or(0).saturating_add(call.min_gas_limit().saturating_mul(call.gas_price));
+                Amount::from_atoms(non_refund.min(fee.atoms())).unwrap_or(fee)
+            }
+            _ => fee,
+        };
+        let evict = self.plan_eviction(rank_fee, size)?;
         let refs = canonical.signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
-        Ok(Checked { txid, fee, size, evict, sigs, inline, refs })
+        Ok(Checked { txid, fee: rank_fee, size, evict, sigs, inline, refs })
     }
 
     fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {

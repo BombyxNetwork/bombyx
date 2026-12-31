@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -94,10 +95,52 @@ struct Ctx {
 }
 
 #[derive(Clone)]
-struct Slot(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
+struct Slot(#[allow(dead_code)] Arc<OwnedSemaphorePermit>, #[allow(dead_code)] Option<Arc<PerIpGuard>>);
+
+const MAX_CONNS_PER_IP: usize = 16;
+const MAX_HTTP_CONN_LIFETIME: Duration = Duration::from_secs(300);
+const UNAUTH_DRAIN_BYTES: usize = 8192;
+const UNAUTH_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BATCH_RESPONSE_BYTES: usize = 16 << 20;
+
+struct PerIpGuard {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.counts.lock()
+            && let Some(c) = m.get_mut(&self.ip)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn try_acquire_ip(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr, cap: usize) -> Option<PerIpGuard> {
+    let key = match ip.to_canonical() {
+        IpAddr::V4(a) => IpAddr::V4(a),
+        IpAddr::V6(a) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(a) & !u128::from(u64::MAX))),
+    };
+    let mut m = counts.lock().ok()?;
+    let cur = m.get(&key).copied().unwrap_or(0);
+    if cur >= cap {
+        return None;
+    }
+    m.insert(key, cur + 1);
+    Some(PerIpGuard { ip: key, counts: Arc::clone(counts) })
+}
 
 pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>) -> std::io::Result<()> {
-    let slots = Arc::new(Semaphore::new(cfg.limits.max_conns.max(1)));
+    let max_conns = cfg.limits.max_conns.max(1);
+    let slots = Arc::new(Semaphore::new(max_conns));
+    let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let max_per_ip = MAX_CONNS_PER_IP.min(max_conns);
     let ctx = Ctx { cfg: cfg.clone(), svc, rpc_requests: Arc::new(AtomicU64::new(0)) };
     let router = Router::new()
         .route("/", post(http_rpc).get(ws_rpc))
@@ -108,14 +151,29 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
         if !cfg.allows(peer.ip()) {
             continue;
         }
+        let ip_guard = if peer.ip().to_canonical().is_loopback() {
+            None
+        } else {
+            match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
+                Some(g) => Some(Arc::new(g)),
+                None => {
+                    tokio::spawn(async move {
+                        let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                        let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+                    });
+                    continue;
+                }
+            }
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(ip_guard);
             tokio::spawn(async move {
                 let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
                 let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
             });
             continue;
         };
-        let router = router.clone().layer(Extension(Slot(Arc::new(permit))));
+        let router = router.clone().layer(Extension(Slot(Arc::new(permit), ip_guard)));
         let read_timeout = cfg.limits.read_timeout;
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
@@ -124,7 +182,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
                 .header_read_timeout(read_timeout)
                 .serve_connection(TokioIo::new(tcp), TowerToHyperService::new(router))
                 .with_upgrades();
-            let _ = conn.await;
+            let _ = tokio::time::timeout(MAX_HTTP_CONN_LIFETIME, conn).await;
         });
     }
 }
@@ -134,7 +192,11 @@ fn authorized(cfg: &RpcConfig, h: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"bombyxd\"")]).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"bombyxd\""), (header::CONNECTION, "close")],
+    )
+        .into_response()
 }
 
 async fn http_metrics(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
@@ -189,10 +251,10 @@ async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Res
     let lim = &ctx.cfg.limits;
     if !authorized(&ctx.cfg, &headers) {
         let drain = async {
-            let mut body = Limited::new(body, lim.max_body);
+            let mut body = Limited::new(body, UNAUTH_DRAIN_BYTES.min(lim.max_body));
             while let Some(Ok(_)) = body.frame().await {}
         };
-        let _ = tokio::time::timeout(lim.read_timeout, drain).await;
+        let _ = tokio::time::timeout(UNAUTH_DRAIN_TIMEOUT.min(lim.read_timeout), drain).await;
         return unauthorized();
     }
     ctx.rpc_requests.fetch_add(1, Ordering::Relaxed);
@@ -247,7 +309,7 @@ async fn ws_session(mut socket: WebSocket, ctx: Ctx, _slot: Slot) {
                 let Ok((v, s)) = r else { break Some((1011, "handler panicked")) };
                 subs = s;
                 if let Some(v) = v
-                    && socket.send(Message::Text(v.to_string().into())).await.is_err()
+                    && !matches!(tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(v.to_string().into()))).await, Ok(Ok(())))
                 {
                     break None;
                 }
@@ -265,7 +327,7 @@ async fn ws_session(mut socket: WebSocket, ctx: Ctx, _slot: Slot) {
                         subs.notifications(&ctx.svc, &ev)
                     };
                     for n in frames {
-                        if socket.send(Message::Text(n.to_string().into())).await.is_err() {
+                        if !matches!(tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(n.to_string().into()))).await, Ok(Ok(()))) {
                             return;
                         }
                     }
@@ -306,14 +368,24 @@ fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Optio
             Some(response(Value::Null, Err(RpcError::invalid_request(format!("batch must have 1..={max_batch} requests")))))
         }
         Value::Array(a) => {
-            let out: Vec<Value> = a.iter().filter_map(|r| handle_one(svc, r, subs.as_deref_mut())).collect();
+            let mut out = Vec::with_capacity(a.len());
+            let mut approx_bytes = 2usize;
+            for r in &a {
+                if let Some(item) = handle_one(svc, r, subs.as_deref_mut(), true) {
+                    approx_bytes = approx_bytes.saturating_add(item.to_string().len() + 1);
+                    if approx_bytes > MAX_BATCH_RESPONSE_BYTES {
+                        return Some(response(Value::Null, Err(RpcError::invalid_request("batch response exceeds size limit"))));
+                    }
+                    out.push(item);
+                }
+            }
             (!out.is_empty()).then_some(Value::Array(out))
         }
-        v => handle_one(svc, &v, subs),
+        v => handle_one(svc, &v, subs, false),
     }
 }
 
-fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>) -> Option<Value> {
+fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>, in_batch: bool) -> Option<Value> {
     let Some(o) = v.as_object() else {
         return Some(response(Value::Null, Err(RpcError::invalid_request("request must be an object"))));
     };
@@ -328,6 +400,10 @@ fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>) -> Option<Value
             return Some(response(id.cloned().unwrap_or(Value::Null), Err(e)));
         }
     };
+    if in_batch && method == "simulatecall" {
+        let e = RpcError::invalid_request("simulatecall is not allowed inside a batch request");
+        return id.map(|id| response(id.clone(), Err(e)));
+    }
     let r = match subs {
         Some(s) if WS_ONLY.contains(&method.as_str()) => s.call(svc, method, o.get("params")),
         _ => methods::dispatch(svc, method, o.get("params")),

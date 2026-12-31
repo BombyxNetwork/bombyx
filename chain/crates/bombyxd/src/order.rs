@@ -754,9 +754,13 @@ mod tests {
         let rf = bombyx_wallet::auth::AuthFile::decode(&std::fs::read_to_string(g.cust.dir.join(format!("{oid}-1.receipt"))).unwrap()).unwrap();
         assert_eq!(rf.receipt().unwrap().cumulative, bomx(925));
 
-        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap(), (2, bomx(1_925), bomx(1_000)));
+        assert_eq!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 60, false).unwrap(), (2, bomx(1_925), bomx(1_000)));
 
         run_echo(&g.prov);
+        assert!(bombyx_gateway::cli::fetch_avail(&g.prov, &oid, 2).unwrap_err().contains("availability is released"));
+        for _ in 0..bombyx_gateway::rules::AVAIL_GRACE_BLOCKS {
+            t.mine();
+        }
         bombyx_gateway::cli::fetch_avail(&g.prov, &oid, 2).unwrap();
         let f = |ext: &str| g.prov.dir.join(format!("{oid}-2.{ext}"));
         let avail_res = AuthFile::load(&f("avail"), "avail", &oid).unwrap().hash("result").unwrap().to_string();

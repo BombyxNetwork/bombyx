@@ -398,6 +398,9 @@ pub fn admit_batch(
     if t.gateway != gw.address {
         return Err("this gateway is not the order's gateway".into());
     }
+    if escrow.closing.is_some() {
+        return Err("order is closing; new batches are not accepted".into());
+    }
     if let Some(p) = escrow.pending {
         return Err(format!("batch {} is pending on chain", p.seq));
     }
@@ -415,11 +418,14 @@ pub fn admit_batch(
     if b.price == Amount::ZERO || b.cumulative != base.checked_add(b.price).map_err(|e| e.to_string())? {
         return Err(format!("cumulative {} must equal base {base} + price {}", b.cumulative, b.price));
     }
-    if b.cumulative > t.budget {
-        return Err("cumulative exceeds the order budget".into());
+    if b.cumulative >= t.budget {
+        return Err("cumulative must stay strictly below the order budget".into());
     }
-    if b.deliver_by <= tip_height {
-        return Err(format!("deliver_by {} is not after the chain tip {tip_height}", b.deliver_by));
+    if b.deliver_by < tip_height.saturating_add(MIN_DELIVER_IN) {
+        return Err(format!(
+            "deliver_by {} must be at least {MIN_DELIVER_IN} blocks after the chain tip {tip_height}",
+            b.deliver_by
+        ));
     }
     let model = gw.model(manifest)?;
     jsonl_lines(input, &gw.limits, gw.limits.max_input_bytes, "input")?;
@@ -451,10 +457,10 @@ pub fn avail_unchecked(gw: &Gateway, order: &Hash48, batch: &BatchAuth, result: 
 }
 
 pub const AVAIL_GRACE_BLOCKS: u64 = 30;
+pub const MIN_DELIVER_IN: u64 = 10;
 
-pub fn avail_release(batch: &BatchAuth, h_r: u64) -> u64 {
-    let margin = 2 * bombyx_orders::ANCHOR_WINDOW_BLOCKS;
-    h_r.saturating_add(AVAIL_GRACE_BLOCKS.min(batch.deliver_by.saturating_sub(h_r).saturating_sub(margin)))
+pub fn avail_release(_batch: &BatchAuth, h_r: u64) -> u64 {
+    h_r.saturating_add(AVAIL_GRACE_BLOCKS)
 }
 
 pub fn provider_avail(release_at: u64, receipted: bool, tip: u64) -> Result<()> {
@@ -524,6 +530,12 @@ pub fn admit_proposal(gw: &Gateway, d: &Draft, caller: &Address, coins: &[(OutPo
         || e.pending.is_some()
     {
         return Err("proposal escrow must be fresh with a positive budget".into());
+    }
+    if t.challenge_blocks == 0 || t.review_blocks == 0 || t.arb_blocks == 0 {
+        return Err("proposal window lengths (challenge, review, arbitration) must be positive".into());
+    }
+    if t.max_penalty > t.bond_required {
+        return Err("proposal max_penalty exceeds bond_required".into());
     }
     let inputs = d.tx.signed_inputs();
     let first = inputs.first().ok_or("proposal has no inputs")?;
@@ -782,7 +794,7 @@ pub(crate) mod tests {
         let mut e = t.e;
         e.seq = 1;
         e.closing = Some(Closing { cumulative: amt(Q), seq: 1, deadline: 60 });
-        assert_eq!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap().cumulative, amt(2 * Q));
+        assert!(admit_batch(&t.gw, &e, 10, &p, &f, &t.m, &inp).unwrap_err().contains("closing"));
     }
 
     #[test]
@@ -821,10 +833,10 @@ pub(crate) mod tests {
         let inp = input();
         let b = |deliver_by| t.admit(&Progress::default(), &t.batch(&t.cust, 1, Q, Q, deliver_by, &inp), &inp).unwrap();
         assert_eq!(avail_release(&b(200), 100), 130);
-        assert_eq!(avail_release(&b(175), 100), 115);
-        assert_eq!(avail_release(&b(160), 100), 100);
-        assert_eq!(avail_release(&b(120), 100), 100);
-        assert_eq!(avail_release(&b(20), 100), 100);
+        assert_eq!(avail_release(&b(175), 100), 130);
+        assert_eq!(avail_release(&b(160), 100), 130);
+        assert_eq!(avail_release(&b(120), 100), 130);
+        assert_eq!(avail_release(&b(20), 100), 130);
         assert!(provider_avail(130, false, 129).unwrap_err().contains("130"));
         assert!(provider_avail(130, false, 130).is_ok());
         assert!(provider_avail(130, true, 500).unwrap_err().contains("receipted"));

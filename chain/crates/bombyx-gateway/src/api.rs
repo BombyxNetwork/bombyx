@@ -595,8 +595,13 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
             Some(_) => return Err(bad("supports_forbid_plain must be a boolean")),
         };
         let models = declared_models(app, v.get("manifests"))?;
-        // Only real on-chain order history grants protected `known` status (never unconfirmed proposals).
-        let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty();
+        // Only real non-self on-chain order history grants protected `known` status.
+        let known = app
+            .store
+            .orders_of(Party::Provider, &who, None, 16)
+            .map_err(bad)?
+            .iter()
+            .any(|(_, r)| r.customer != r.provider);
         app.presence.beat(who, workers, idle, models, supports_forbid_plain, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
         Ok(json_resp(json!({ "ttl_secs": crate::presence::HEARTBEAT_TTL_SECS })))
     })
@@ -615,8 +620,13 @@ async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: He
             Some(Value::String(s)) => Some(s.as_bytes()),
             Some(_) => return Err(bad("tokenizer must be a string")),
         };
-        // Require existing provider order history or a minimum spendable on-chain balance to prevent free-key slot exhaustion.
-        let has_history = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty();
+        // Require existing non-self provider order history or a minimum spendable on-chain balance to prevent free-key slot exhaustion.
+        let has_history = app
+            .store
+            .orders_of(Party::Provider, &who, None, 16)
+            .map_err(bad)?
+            .iter()
+            .any(|(_, r)| r.customer != r.provider);
         if !has_history {
             let coins = app.chain.coins(&who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
             let bal: u64 = coins.iter().fold(0u64, |acc, (_, o)| acc.saturating_add(o.value.atoms()));
@@ -886,7 +896,10 @@ async fn put_accepted(State(app): State<Arc<App>>, Path(o): Path<String>, m: Met
 
 async fn delete_proposal(State(app): State<Arc<App>>, Path(o): Path<String>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
     run(app, m, u, h, body, move |app, who, _, _| {
-        let (order, _, _) = proposal_for(app, &o, &who)?;
+        let (order, p, is_customer) = proposal_for(app, &o, &who)?;
+        if is_customer && p.accepted.is_some() {
+            return Err(ApiError(StatusCode::CONFLICT, "cannot delete an already-accepted proposal".into()));
+        }
         app.store.drop_proposal(&order).map_err(bad)?;
         Ok(json_resp(json!({ "order": order.to_string() })))
     })
@@ -1072,6 +1085,9 @@ async fn get_avail(
         let r = require(&known_order(app, &order)?, &who, &[Role::Customer, Role::Provider, Role::Arbitrator])?;
         let b = ensure_batch(app, &order, seq)?;
         let res = b.result.ok_or_else(|| not_found(format!("batch {seq} has no result yet")))?;
+        if res.avail.is_empty() {
+            return Err(forbidden("no billable result: availability proof is not issued for zero-cost results"));
+        }
         if r == Role::Provider {
             rules::provider_avail(res.release_at, b.receipt.is_some(), chain_tip(app)?).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
         }
@@ -1771,8 +1787,9 @@ mod tests {
         assert_eq!(prov.call("GET", "/v1/provider/proposals", b"").unwrap().json().unwrap(), json!([]));
         assert_eq!(cust.call("GET", &path, b"").unwrap().json().unwrap()["accepted"], a.encode());
         assert_eq!(outsider.call("DELETE", &path, b"").unwrap().status, 403);
-        assert_eq!(cust.call("DELETE", &path, b"").unwrap().status, 200);
-        assert_eq!(cust.call("GET", &path, b"").unwrap().status, 404);
+        // Once accepted by the provider, customer DELETE is rejected (409) so the provider's bond cannot be stranded.
+        assert_eq!(cust.call("DELETE", &path, b"").unwrap().status, 409);
+        assert_eq!(cust.call("GET", &path, b"").unwrap().status, 200);
     }
 
     #[test]

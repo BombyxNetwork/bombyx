@@ -12,7 +12,6 @@ use bombyx_tx::Transaction;
 use super::{Core, now};
 use crate::message::Message;
 
-pub const MAX_BLOCK_PARTICIPATION: usize = 128;
 pub const PARTICIPATION_RESEND_SLOTS: u64 = 4;
 pub const STARTUP_GRACE: Duration = Duration::from_secs(10);
 pub const PROGRESS_WINDOW: Duration = Duration::from_secs(4);
@@ -179,9 +178,15 @@ impl Core {
 
         let eb = te.mining_height / lp.epoch_len;
         let lo = eb.saturating_sub(super::ledger::PARTICIPATION_EPOCHS);
-        let mut parts: Vec<(u64, Hash48)> = self.gossip.parts.iter().filter(|((k, _), _)| (lo..eb).contains(k)).map(|((k, _), id)| (*k, *id)).collect();
+        let mut parts: Vec<(u64, Hash48)> = self
+            .gossip
+            .parts
+            .iter()
+            .filter(|((k, key), _)| (lo..eb).contains(k) && !self.chain.participation_counted(*k, key).unwrap_or(true))
+            .map(|((k, _), id)| (*k, *id))
+            .collect();
         parts.sort();
-        let votes: Vec<Vote> = parts.iter().filter_map(|(_, id)| self.gossip.votes.get(id).map(|(v, _)| v.clone())).take(MAX_BLOCK_PARTICIPATION).collect();
+        let votes: Vec<Vote> = parts.iter().filter_map(|(_, id)| self.gossip.votes.get(id).map(|(v, _)| v.clone())).collect();
         let evidence = self.pool.evidence()?;
         let proof = self.chain.final_proof(self.chain.proof_epoch(&mined)?)?;
         let offered: Vec<(u64, u64)> = votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();

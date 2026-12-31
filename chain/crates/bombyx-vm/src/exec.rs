@@ -196,9 +196,10 @@ pub fn execute(call: Call) -> Outcome {
             Err(f) => return fail_with(before, f, intrinsic),
         },
     };
+    static RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
     let n = slots.len();
     let sh = Box::new(Shared {
-        rt: Arc::new(runtime()),
+        rt: Arc::clone(RUNTIME.get_or_init(|| Arc::new(runtime()))),
         slots,
         modules: vec![None; n],
         withdrawals: Vec::new(),

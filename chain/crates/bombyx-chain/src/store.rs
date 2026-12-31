@@ -619,7 +619,7 @@ mod tests {
             appended,
             logs: vec![],
         };
-        let enc = encode_receipts(&[r.clone()]);
+        let enc = encode_receipts(std::slice::from_ref(&r));
         assert_eq!(decode_receipts(&enc).unwrap(), vec![r]);
     }
 }

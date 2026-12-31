@@ -20,8 +20,11 @@ use crate::cli::{Conn, Task, connect, fetch_task, file, meter, model_manifest, o
 use crate::pricing::Pricer;
 
 pub const DEFAULT_MIN_CHALLENGE_BLOCKS: u32 = 120;
+pub const DEFAULT_MAX_CHALLENGE_BLOCKS: u32 = 2_880;
 pub const DEFAULT_MAX_REVIEW_BLOCKS: u32 = 1_440;
 pub const DEFAULT_MAX_ARB_BLOCKS: u32 = 2_880;
+const MAX_UNBROADCAST_PER_CUSTOMER: usize = 2;
+const MAX_REJECTED_CACHE: usize = 4_096;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -30,6 +33,8 @@ pub struct Policy {
     pub max_bond_ratio_permille: u32,
     pub max_bond_total: Amount,
     pub min_challenge_blocks: u32,
+    pub max_challenge_blocks: u32,
+    pub min_dispute_deposit: Amount,
     pub max_review_blocks: u32,
     pub max_arb_blocks: u32,
 }
@@ -47,11 +52,20 @@ pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms,
     if t.budget == Amount::ZERO {
         return Err("budget must be positive".into());
     }
+    if t.bond_required == Amount::ZERO {
+        return Err("bond_required must be positive".into());
+    }
     if t.budget > p.max_budget {
         return Err(format!("budget {} exceeds --max-budget {}", t.budget.atoms(), p.max_budget.atoms()));
     }
     if t.max_penalty > t.bond_required {
         return Err(format!("max_penalty {} exceeds bond_required {}", t.max_penalty.atoms(), t.bond_required.atoms()));
+    }
+    if t.dispute_deposit > t.budget {
+        return Err(format!("dispute_deposit {} exceeds budget {}", t.dispute_deposit.atoms(), t.budget.atoms()));
+    }
+    if t.dispute_deposit < p.min_dispute_deposit {
+        return Err(format!("dispute_deposit {} is below --min-dispute-deposit {}", t.dispute_deposit.atoms(), p.min_dispute_deposit.atoms()));
     }
     if u128::from(t.bond_required.atoms()) * 1000 > u128::from(t.budget.atoms()) * u128::from(p.max_bond_ratio_permille) {
         return Err(format!("bond {} is more than {}‰ of budget {}", t.bond_required.atoms(), p.max_bond_ratio_permille, t.budget.atoms()));
@@ -60,13 +74,17 @@ pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms,
     if total > p.max_bond_total {
         return Err(format!("committed bonds {} + {} would exceed --max-bond-total {}", committed.atoms(), t.bond_required.atoms(), p.max_bond_total.atoms()));
     }
-    if t.challenge_blocks < p.min_challenge_blocks {
+    let max_ch = p.max_challenge_blocks.min(bombyx_orders::MAX_WINDOW_BLOCKS);
+    if t.challenge_blocks == 0 || t.challenge_blocks < p.min_challenge_blocks {
         return Err(format!("challenge_blocks {} is below --min-challenge-blocks {}", t.challenge_blocks, p.min_challenge_blocks));
     }
-    if t.review_blocks > p.max_review_blocks {
+    if t.challenge_blocks > max_ch {
+        return Err(format!("challenge_blocks {} exceeds --max-challenge-blocks {max_ch}", t.challenge_blocks));
+    }
+    if t.review_blocks == 0 || t.review_blocks > p.max_review_blocks.min(bombyx_orders::MAX_WINDOW_BLOCKS) {
         return Err(format!("review_blocks {} exceeds --max-review-blocks {}", t.review_blocks, p.max_review_blocks));
     }
-    if t.arb_blocks > p.max_arb_blocks {
+    if t.arb_blocks == 0 || t.arb_blocks > p.max_arb_blocks.min(bombyx_orders::MAX_WINDOW_BLOCKS) {
         return Err(format!("arb_blocks {} exceeds --max-arb-blocks {}", t.arb_blocks, p.max_arb_blocks));
     }
     Ok(())
@@ -80,6 +98,7 @@ fn accepted_file(dir: &Path, order: &Hash48) -> PathBuf {
 pub struct Committed {
     pub bonds: Amount,
     pub reserved: HashSet<OutPoint>,
+    pub unbroadcast_by_customer: std::collections::HashMap<Address, usize>,
 }
 
 pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
@@ -120,6 +139,7 @@ pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
                     add(&mut c.bonds, e.terms.bond_required)?;
                     let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
                     c.reserved.extend(mine);
+                    *c.unbroadcast_by_customer.entry(e.terms.customer).or_insert(0) += 1;
                 }
             }
             TxCheck::Mempool => add(&mut c.bonds, e.terms.bond_required)?,
@@ -159,18 +179,38 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
             rejected.insert(o);
             continue;
         }
+        if held.unbroadcast_by_customer.get(&terms.customer).copied().unwrap_or(0) >= MAX_UNBROADCAST_PER_CUSTOMER {
+            eprintln!("[provider] defer proposal {o}: customer already has {MAX_UNBROADCAST_PER_CUSTOMER} unbroadcast accepted drafts");
+            continue;
+        }
         if let Err(why) = check_policy(p, &me, &c.service, &terms, held.bonds) {
             eprintln!("[provider] skip proposal {o}: {why}");
             // Delete permanently invalid proposals from the inbox so spam cannot wedge it for 24h;
-            // keep proposals that only hit the transient --max-bond-total capacity cap.
+            // keep and do NOT permanently blacklist proposals that only hit the transient --max-bond-total cap.
             if !why.contains("--max-bond-total") {
                 let _ = c.call("DELETE", &format!("/v1/proposals/{o}"), b"");
+                if rejected.len() >= MAX_REJECTED_CACHE {
+                    rejected.clear();
+                }
+                rejected.insert(o);
             }
-            rejected.insert(o);
             continue;
         }
         let coins = spendable(rpc, me)?.into_iter().filter(|(op, _)| !held.reserved.contains(op)).collect();
-        let a = accept_from(coins, &c.chain, c.signer.keypair()?, d)?;
+        let a = match accept_from(coins, &c.chain, c.signer.keypair()?, d) {
+            Ok(a) => a,
+            Err(why) => {
+                eprintln!("[provider] reject proposal {o}: {why}");
+                if !why.contains("not enough") && !why.contains("insufficient") {
+                    let _ = c.call("DELETE", &format!("/v1/proposals/{o}"), b"");
+                    if rejected.len() >= MAX_REJECTED_CACHE {
+                        rejected.clear();
+                    }
+                    rejected.insert(o);
+                }
+                continue;
+            }
+        };
         std::fs::create_dir_all(&conn.dir).map_err(|e| format!("create {}: {e}", conn.dir.display()))?;
         bombyx_wallet::write_new(&accepted_file(&conn.dir, &o), &a.encode())?;
         c.call("PUT", &format!("/v1/proposals/{o}"), a.encode().as_bytes())?.json()?;
@@ -225,8 +265,7 @@ fn closed_file(dir: &Path, order: &Hash48) -> PathBuf {
     dir.join(format!("{order}.closed"))
 }
 
-fn sync_receipts(conn: &Conn, c: &Client, order: &Hash48, e: &EscrowLock) -> Result<()> {
-    let Some(v) = order_view(c, order)? else { return Ok(()) };
+fn sync_receipts_from_view(conn: &Conn, c: &Client, order: &Hash48, e: &EscrowLock, v: &serde_json::Value) -> Result<()> {
     let seqs = v["batches"].as_array().ok_or("gateway order view: bad batches")?.iter().filter(|b| b["receipted"] == true).filter_map(|b| b["seq"].as_u64());
     for seq in seqs {
         let p = file(conn, order, seq, "receipt");
@@ -292,12 +331,20 @@ fn best_receipt(conn: &Conn, chain: &bombyx_tx::ChainId, order: &Hash48, e: &Esc
     Ok(best)
 }
 
-fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Hash48, accepted: &Path) -> Result<Option<Hash48>> {
+fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Hash48, accepted: Option<&Path>) -> Result<Option<Hash48>> {
     let st = state(rpc, order)?;
     let Some((_, out)) = st.escrow else {
-        let d = Draft::decode(&std::fs::read_to_string(accepted).map_err(|e| format!("read {}: {e}", accepted.display()))?)?;
-        if matches!(tx_check(rpc, &d.tx)?, TxCheck::Confirmed { .. }) {
-            bombyx_wallet::write_new(&closed_file(&conn.dir, order), "")?;
+        if let Some(acc) = accepted {
+            let d = Draft::decode(&std::fs::read_to_string(acc).map_err(|e| format!("read {}: {e}", acc.display()))?)?;
+            match tx_check(rpc, &d.tx)? {
+                TxCheck::Confirmed { .. } => {
+                    bombyx_wallet::write_new(&closed_file(&conn.dir, order), "")?;
+                }
+                TxCheck::Conflicted if acc.extension().and_then(|x| x.to_str()) == Some("expired") => {
+                    let _ = std::fs::remove_file(acc);
+                }
+                _ => {}
+            }
         }
         return Ok(None);
     };
@@ -305,18 +352,42 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
     if e.terms.provider != c.signer.address() {
         return Ok(None);
     }
-    if let Err(err) = sync_receipts(conn, c, order, &e) {
+    let need_view = {
+        type ViewCache = std::collections::HashMap<(PathBuf, Hash48), (u64, Instant)>;
+        static LAST_VIEW: std::sync::OnceLock<Mutex<ViewCache>> = std::sync::OnceLock::new();
+        let map = LAST_VIEW.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (conn.dir.clone(), *order);
+        let now = Instant::now();
+        let due = e.closing.is_some()
+            || g.get(&key).is_none_or(|&(h, t)| h != st.mining_height || now.duration_since(t) >= Duration::from_secs(5));
+        if due {
+            if g.len() >= 1024 && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, (st.mining_height, now));
+        }
+        due
+    };
+    let view = if need_view {
+        match order_view(c, order) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("watch {order}: order view: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref v) = view
+        && let Err(err) = sync_receipts_from_view(conn, c, order, &e, v)
+    {
         eprintln!("watch {order}: receipt sync: {err}");
     }
-    let Some(close) = e.closing else { return Ok(None) };
-    if st.mining_height > close.deadline || st.pending_in_mempool {
+    if st.pending_in_mempool {
         return Ok(None);
     }
-    let Some(receipt) = best_receipt(conn, &c.chain, order, &e, close.seq)? else { return Ok(None) };
-    if receipt.cumulative <= close.cumulative {
-        return Ok(None);
-    }
-    let seq = receipt.seq;
     if let Some(p) = e.pending {
         let expirable = match p.arb_deadline {
             None => st.mining_height >= p.review_deadline,
@@ -325,9 +396,93 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
         if expirable {
             let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &OrderAction::Expire, None)?;
             let id = submit_tx(rpc, &tx)?;
-            println!("expired pending batch {} on closing order {order}, txid {id}", p.seq);
+            println!("expired pending batch {} on order {order}, txid {id}", p.seq);
             return Ok(Some(id));
         }
+    }
+    // Check if an unreceipted completed batch needs on-chain Deliver before deliver_by or close deadline.
+    if e.pending.is_none()
+        && let Some(ref v) = view
+        && let Some(batches) = v["batches"].as_array()
+    {
+        let (chain_seq, chain_base) = crate::rules::chain_view(&e);
+        let close_ok = e.closing.is_none_or(|cl| st.mining_height <= cl.deadline);
+        if close_ok {
+            for b in batches {
+                let seq = b["seq"].as_u64().unwrap_or(0);
+                let receipted = b["receipted"] == true;
+                let has_result = b["has_result"] == true;
+                let deliver_by = b["deliver_by"].as_u64().unwrap_or(0);
+                if seq <= chain_seq || receipted || !has_result || st.mining_height > deliver_by {
+                    continue;
+                }
+                let urgent = e.closing.is_some() || deliver_by.saturating_sub(st.mining_height) <= bombyx_orders::ANCHOR_WINDOW_BLOCKS * 2;
+                if !urgent {
+                    continue;
+                }
+                let Ok(avail_text) = c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/avail"), b"").and_then(|r| r.text()) else {
+                    continue;
+                };
+                let Ok(af) = AuthFile::decode(&avail_text) else { continue };
+                if af.kind != "avail" || af.order != *order {
+                    continue;
+                }
+                let Ok(avail_seq) = af.u64("seq") else { continue };
+                let Ok(rc) = af.hash("result") else { continue };
+                let gw_auth = af.auth;
+                if avail_seq != seq {
+                    continue;
+                }
+                let Ok(bf) = AuthFile::load(&file(conn, order, seq, "batch"), "batch", order) else { continue };
+                let Ok(batch) = bf.batch() else { continue };
+                let prior = best_receipt(conn, &c.chain, order, &e, chain_seq)?
+                    .filter(|r| r.seq < batch.seq && r.cumulative > chain_base && batch.cumulative == r.cumulative.checked_add(batch.price).unwrap_or(Amount::ZERO));
+                let base_ok = prior.is_some() || batch.cumulative == chain_base.checked_add(batch.price).unwrap_or(Amount::ZERO);
+                if !base_ok {
+                    continue;
+                }
+                let bound = prior.as_ref().map(|r| (r.seq, r.cumulative));
+                if let Ok(prov) = c.signer.sign_auth(
+                    &c.chain,
+                    *order,
+                    bombyx_wallet::auth::AuthRequest::Deliver {
+                        seq: batch.seq,
+                        cumulative: batch.cumulative,
+                        price: batch.price,
+                        deliver_by: batch.deliver_by,
+                        input: batch.input_commitment,
+                        result: rc,
+                        receipt: bound,
+                    },
+                ) {
+                    let action = OrderAction::Deliver {
+                        batch,
+                        result_commitment: rc,
+                        gateway: gw_auth,
+                        provider: prov.auth,
+                        receipt: prior,
+                        anchor: st.mining_height,
+                    };
+                    if let Ok((tx, _, _)) = build_action(rpc, &c.chain, dev_fund, order, &action, None)
+                        && let Ok(id) = submit_tx(rpc, &tx)
+                    {
+                        println!("delivered unreceipted batch {seq} on order {order}, txid {id}");
+                        return Ok(Some(id));
+                    }
+                }
+            }
+        }
+    }
+    let Some(close) = e.closing else { return Ok(None) };
+    if st.mining_height > close.deadline {
+        return Ok(None);
+    }
+    let Some(receipt) = best_receipt(conn, &c.chain, order, &e, close.seq)? else { return Ok(None) };
+    if receipt.cumulative <= close.cumulative {
+        return Ok(None);
+    }
+    let seq = receipt.seq;
+    if let Some(p) = e.pending {
         return Err(format!("close of {order} under-reports receipt {seq}, but batch {} is pending on chain", p.seq));
     }
     let cumulative = receipt.cumulative;
@@ -343,29 +498,58 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
 }
 
 pub fn watch(conn: &Conn, rpc: &Rpc, dev_fund: Address) -> Result<Vec<Hash48>> {
-    let rd = match std::fs::read_dir(&conn.dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("read {}: {e}", conn.dir.display())),
-    };
-    let mut orders = Vec::new();
-    for ent in rd {
-        let p = ent.map_err(|e| e.to_string())?.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("accepted") {
-            continue;
+    let mut orders: std::collections::BTreeMap<Hash48, Option<PathBuf>> = std::collections::BTreeMap::new();
+    match std::fs::read_dir(&conn.dir) {
+        Ok(rd) => {
+            for ent in rd {
+                let p = ent.map_err(|e| e.to_string())?.path();
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                // Watch both active `.accepted` and `.accepted.expired` drafts so a customer cannot
+                // blind the watcher by broadcasting a signed open draft after 24h.
+                let stem = name.strip_suffix(".accepted").or_else(|| name.strip_suffix(".accepted.expired"));
+                let Some(o) = stem.and_then(|s| parse_hash(s).ok()) else { continue };
+                if !closed_file(&conn.dir, &o).exists() {
+                    orders.insert(o, Some(p));
+                }
+            }
         }
-        let Some(o) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| parse_hash(s).ok()) else { continue };
-        if !closed_file(&conn.dir, &o).exists() {
-            orders.push((o, p));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", conn.dir.display())),
+    }
+    let c = connect(conn)?;
+    // Periodically discover active orders directly from the gateway in case local draft state was rotated/expired.
+    let discover_due = {
+        static LAST_DISCOVER: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, Instant>>> = std::sync::OnceLock::new();
+        let map = LAST_DISCOVER.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let due = orders.is_empty() || g.get(&conn.dir).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(15));
+        if due {
+            if g.len() >= 128 && !g.contains_key(&conn.dir) {
+                g.clear();
+            }
+            g.insert(conn.dir.clone(), now);
+        }
+        due
+    };
+    if discover_due
+        && let Ok(v) = c.call("GET", "/v1/provider/orders?limit=100", b"").and_then(|r| r.json())
+        && let Some(arr) = v["orders"].as_array()
+    {
+        for item in arr {
+            if let Some(o) = item["order"].as_str().and_then(|s| parse_hash(s).ok())
+                && !closed_file(&conn.dir, &o).exists()
+            {
+                orders.entry(o).or_insert(None);
+            }
         }
     }
     if orders.is_empty() {
         return Ok(Vec::new());
     }
-    let c = connect(conn)?;
     let mut sent = Vec::new();
     for (o, p) in orders {
-        match watch_order(conn, &c, rpc, dev_fund, &o, &p) {
+        match watch_order(conn, &c, rpc, dev_fund, &o, p.as_deref()) {
             Ok(Some(id)) => sent.push(id),
             Ok(None) => {}
             Err(e) => eprintln!("[provider] watch {o}: {e}"),
@@ -619,6 +803,8 @@ mod tests {
             max_bond_ratio_permille: 200,
             max_bond_total: amt(500),
             min_challenge_blocks: 5,
+            max_challenge_blocks: DEFAULT_MAX_CHALLENGE_BLOCKS,
+            min_dispute_deposit: Amount::ZERO,
             max_review_blocks: 10,
             max_arb_blocks: 10,
         }

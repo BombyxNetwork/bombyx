@@ -148,6 +148,10 @@ async fn public_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many requests from this IP");
         }
+        let Ok(_permit) = app.read_slots.clone().try_acquire_owned() else {
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "pool busy");
+        };
+        return next.run(req).await;
     }
     next.run(req).await
 }
@@ -185,7 +189,7 @@ pub fn public_router(app: Arc<App>) -> Router {
 
 pub fn public_mining_router(app: Arc<App>) -> Router {
     read_routes(Router::new())
-        .route("/v1/job", get(job).options(cors_preflight))
+        .route("/v1/job", get(public_job).options(cors_preflight))
         .route("/v1/web-share", post(web_share).options(cors_preflight))
         .route("/metrics", get(metrics))
         .fallback(not_found)
@@ -297,6 +301,35 @@ fn job_params(query: Option<&str>, net: bombyx_crypto::NetClass) -> Result<Optio
         }
     }
     Ok(addr.map(|a| (a, worker.unwrap_or_else(|| WorkerName::parse("web").unwrap_or_default()))))
+}
+
+async fn public_job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
+    let (parts, _) = req.into_parts();
+    if let Some(ip) = web_client_ip(&parts)
+        && !app.job_by_ip.allow(ip)
+    {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many job requests from this IP");
+    }
+    let uri = parts.uri;
+    blocking(move || {
+        // Validate query parameters for API compatibility, but never mutate authenticated native vardiff state.
+        if let Err(e) = job_params(uri.query(), app.pool.net) {
+            return fail(StatusCode::BAD_REQUEST, e);
+        }
+        match app.pool.job_for(None, now()) {
+            Ok((j, shift)) => ok(&json!({
+                "id": j.id().to_string(),
+                "height": j.header.height,
+                "header_hex": hex::encode(j.header.encode()),
+                "reward_atoms": atoms(j.coinbase),
+                "share_target": hex::encode(j.share_target.to_big_endian()),
+                "share_shift": shift,
+            })),
+            Err(e) => fail(StatusCode::BAD_GATEWAY, e),
+        }
+    })
+    .await
 }
 
 async fn job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
@@ -577,14 +610,10 @@ async fn payouts(State(app): State<Arc<App>>, uri: Uri) -> Response {
             Err(r) => return r,
         };
         let net = app.pool.net;
-        let list = match app.pool.store.payouts() {
-            Ok(l) => l,
+        let (page, more) = match app.pool.store.payouts_before(before, limit) {
+            Ok(v) => v,
             Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
-        let mut page: Vec<_> = list.iter().filter(|p| p.id < before).collect();
-        page.sort_by_key(|p| std::cmp::Reverse(p.id));
-        let more = page.len() > limit;
-        page.truncate(limit);
         let out: Vec<Value> = page
             .iter()
             .map(|p| {

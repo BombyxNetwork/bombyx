@@ -27,6 +27,18 @@ pub fn build_action(
     action: &OrderAction,
     funder: Option<&Keypair>,
 ) -> Result<(Transaction, u64, Amount)> {
+    build_action_with_fee(rpc, chain, dev_fund, order, action, funder, Amount::ZERO)
+}
+
+pub fn build_action_with_fee(
+    rpc: &Rpc,
+    chain: &ChainId,
+    dev_fund: Address,
+    order: &Hash48,
+    action: &OrderAction,
+    funder: Option<&Keypair>,
+    extra_fee: Amount,
+) -> Result<(Transaction, u64, Amount)> {
     let s = state(rpc, order)?;
     let (escrow_in, escrow) = s.escrow.ok_or("order has no live escrow (closed or unknown)")?;
     if s.pending_in_mempool {
@@ -43,7 +55,8 @@ pub fn build_action(
     let action = &action;
     let ctx = OrderContext { chain, dev_fund, height };
     let Transition { mut prefix, miner } = transition(&ctx, action, &escrow, bond).map_err(|e| e.to_string())?;
-    let need = Amount::sum(prefix.iter().map(|o| o.value)).and_then(|v| v.checked_add(miner)).map_err(|e| e.to_string())?;
+    let total_miner = miner.checked_add(extra_fee).map_err(|e| e.to_string())?;
+    let need = Amount::sum(prefix.iter().map(|o| o.value)).and_then(|v| v.checked_add(total_miner)).map_err(|e| e.to_string())?;
     let have = Amount::sum([escrow.value, bond.map_or(Amount::ZERO, |b| b.value)]).map_err(|e| e.to_string())?;
     let mut funding = Vec::new();
     let mut funding_spent = Vec::new();
@@ -66,6 +79,6 @@ pub fn build_action(
             sign_input(chain, &mut tx, &funding_spent, i, kp).map_err(|e| e.to_string())?;
         }
     }
-    Ok((tx, height, miner))
+    Ok((tx, height, total_miner))
 }
 

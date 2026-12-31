@@ -341,7 +341,10 @@ fn mine(svc: &Service, stop: &Stop) -> Result<()> {
     Ok(())
 }
 
-pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<()> {
+pub fn run(host: IpAddr, port: u16, data: Option<&Path>, allow: &[rpc::Cidr], json: bool) -> Result<()> {
+    if !host.is_loopback() && allow.is_empty() {
+        return Err(format!("refusing to bind RPC on non-loopback {host} without explicit --allow <CIDR>"));
+    }
     let bind_addr = SocketAddr::from((host, port));
     let mut addr = {
         let probe = TcpListener::bind(bind_addr)
@@ -409,11 +412,7 @@ pub fn run(host: IpAddr, port: u16, data: Option<&Path>, json: bool) -> Result<(
     svc = Arc::new(Service::new(Arc::new(n)));
     let cookie = rpc_path(addr)?;
     let marker = cookie.with_extension("instance");
-    let allow = if host.is_loopback() {
-        vec![]
-    } else {
-        vec!["0.0.0.0/0".parse()?, "::/0".parse()?]
-    };
+    let allow = allow.to_vec();
     let cfg = Arc::new(RpcConfig {
         allow,
         creds: Credentials::cookie(&cookie)?,

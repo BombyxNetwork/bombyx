@@ -136,6 +136,8 @@ enum Cmd {
         port: u16,
         #[arg(long)]
         data: Option<PathBuf>,
+        #[arg(long = "allow", help = "Allow RPC access from this CIDR when --host is non-loopback (repeatable)")]
+        allow: Vec<bombyxd::rpc::Cidr>,
     },
     #[command(about = "List public local test addresses and balances")]
     Accounts,
@@ -240,9 +242,9 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         reject_resume(&resume, "reel init")?;
         return init(&dir, sdk_path).map(Some);
     }
-    if let Cmd::Node { host, port, data } = cmd {
+    if let Cmd::Node { host, port, data, allow } = cmd {
         reject_resume(&resume, "reel node")?;
-        node::run(host, port, data.as_deref(), cli.json)?;
+        node::run(host, port, data.as_deref(), &allow, cli.json)?;
         return Ok(None);
     }
     if matches!(cmd, Cmd::Accounts) && !cwd.ancestors().any(|p| p.join("reel.toml").is_file()) {

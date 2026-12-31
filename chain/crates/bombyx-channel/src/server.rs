@@ -34,8 +34,8 @@ impl ServerConfig {
     pub fn with_identity(identity: Arc<Keypair>) -> Self {
         Self {
             identity,
-            max_conns: 256,
-            handshake_timeout: Duration::from_secs(10),
+            max_conns: 1024,
+            handshake_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(120),
             max_lifetime: Duration::from_secs(600),
             handshake_rate: 4,
@@ -166,8 +166,15 @@ impl HandshakeLimiter {
     }
 }
 
-async fn connection(mut tcp: TcpStream, router: Router, cfg: ServerConfig, handshakes: Arc<Semaphore>) -> Result<(), ChannelError> {
+async fn connection(
+    mut tcp: TcpStream,
+    router: Router,
+    cfg: ServerConfig,
+    handshakes: Arc<Semaphore>,
+    pre_handshake: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), ChannelError> {
     let (tx, rx) = timed(cfg.handshake_timeout, handshake(&mut tcp, cfg.identity.clone(), handshakes)).await?;
+    drop(pre_handshake);
     let (app, ours) = tokio::io::duplex(2 * MAX_CHUNK);
     let (ours_r, ours_w) = tokio::io::split(ours);
     let (tr, tw) = tcp.into_split();
@@ -186,7 +193,7 @@ async fn connection(mut tcp: TcpStream, router: Router, cfg: ServerConfig, hands
     r.map_err(|e| ChannelError::Io(e.to_string()))
 }
 
-const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 8;
 
 struct PerIpGuard {
     key: u128,
@@ -221,14 +228,20 @@ fn try_acquire_ip(counts: &Arc<Mutex<HashMap<u128, usize>>>, ip: IpAddr, max_per
 }
 
 pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> std::io::Result<()> {
-    let slots = Arc::new(Semaphore::new(cfg.max_conns.max(1)));
+    let max_conns = cfg.max_conns.max(1);
+    let slots = Arc::new(Semaphore::new(max_conns));
+    let pre_handshakes = Arc::new(Semaphore::new((max_conns / 4).max(16).min(max_conns)));
     let handshakes = Arc::new(Semaphore::new(cfg.max_handshakes.max(1)));
     let limiter = HandshakeLimiter::new(cfg.handshake_rate, cfg.handshake_burst);
     let per_ip: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let max_per_ip = DEFAULT_MAX_CONNS_PER_IP.min(cfg.max_conns.max(1));
+    let max_per_ip = DEFAULT_MAX_CONNS_PER_IP.min(max_conns);
     loop {
         let (tcp, peer) = listener.accept().await?;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let Ok(pre_permit) = pre_handshakes.clone().try_acquire_owned() else {
             drop(tcp);
             continue;
         };
@@ -254,7 +267,7 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
             let _ip_guard = ip_guard;
             let _ = tcp.set_nodelay(true);
             let life = cfg.max_lifetime;
-            let _ = tokio::time::timeout(life, connection(tcp, router, cfg, hs)).await;
+            let _ = tokio::time::timeout(life, connection(tcp, router, cfg, hs, pre_permit)).await;
         });
     }
 }

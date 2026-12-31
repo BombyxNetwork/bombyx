@@ -327,11 +327,120 @@ impl Chain {
         Ok(get(txn, VOIDED, &key)?.is_none().then_some(key))
     }
 
-    fn slashed_ever_r(&self, txn: &ReadTransaction, key: &Hash48) -> Result<bool, ChainError> {
+    fn latest_slash_r(&self, txn: &ReadTransaction, key: &Hash48) -> Result<Option<u64>, ChainError> {
         let t = txn.open_table(SLASHED).map_err(st)?;
         let lo = slashed_key(key, 0);
         let hi = slashed_key(key, u64::MAX);
-        Ok(t.range(lo.as_slice()..=hi.as_slice()).map_err(st)?.next().is_some())
+        let Some(item) = t.range(lo.as_slice()..=hi.as_slice()).map_err(st)?.next_back() else {
+            return Ok(None);
+        };
+        let (k, _) = item.map_err(st)?;
+        let bytes: [u8; 8] = k.value().get(48..56).ok_or_else(|| st("slashed key len"))?.try_into().map_err(st)?;
+        Ok(Some(u64::from_be_bytes(bytes)))
+    }
+
+    fn latest_slash_w(&self, txn: &WriteTransaction, key: &Hash48) -> Result<Option<u64>, ChainError> {
+        let t = txn.open_table(SLASHED).map_err(st)?;
+        let lo = slashed_key(key, 0);
+        let hi = slashed_key(key, u64::MAX);
+        let Some(item) = t.range(lo.as_slice()..=hi.as_slice()).map_err(st)?.next_back() else {
+            return Ok(None);
+        };
+        let (k, _) = item.map_err(st)?;
+        let bytes: [u8; 8] = k.value().get(48..56).ok_or_else(|| st("slashed key len"))?.try_into().map_err(st)?;
+        Ok(Some(u64::from_be_bytes(bytes)))
+    }
+
+    fn slot_at_mh_r(&self, txn: &ReadTransaction, mh: u64) -> Result<Option<u64>, ChainError> {
+        let mactive = txn.open_table(MACTIVE).map_err(st)?;
+        let Some(v) = mactive.get(mh).map_err(st)? else {
+            return Ok(None);
+        };
+        let lh = u64::from_be_bytes(v.value().get(48..56).ok_or_else(|| st("mactive len"))?.try_into().map_err(st)?);
+        let active = txn.open_table(ACTIVE).map_err(st)?;
+        let Some(fid) = active.get(lh).map_err(st)? else {
+            return Ok(None);
+        };
+        let id = to_hash(fid.value())?;
+        let raw = rget(txn, TINDEX, id.as_bytes())?.ok_or_else(|| st("tblock not indexed"))?;
+        Ok(Some(TIndexEntry::decode(&raw).map_err(st)?.slot))
+    }
+
+    fn slot_at_mh_w(&self, txn: &WriteTransaction, mh: u64) -> Result<Option<u64>, ChainError> {
+        let Some((_, lh)) = mactive_w(txn, mh)? else {
+            return Ok(None);
+        };
+        let Some(id) = active_w(txn, lh)? else {
+            return Ok(None);
+        };
+        Ok(Some(tindex_of(txn, &id)?.slot))
+    }
+
+    fn needs_slash_r(&self, txn: &ReadTransaction, ev: &Evidence, tip_mh: u64) -> Result<bool, ChainError> {
+        let key = ev.offender();
+        if let Evidence::Blocks((h, _), _) = ev
+            && rget(txn, VOIDED, &voided_key(h.slot, &h.leader_key))?.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(last_mh) = self.latest_slash_r(txn, &key)? else {
+            return Ok(true);
+        };
+        let newer_offence = match ev {
+            Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
+            Evidence::Blocks((h, _), _) => self.slot_at_mh_r(txn, last_mh)?.is_some_and(|s| h.slot > s),
+        };
+        if !newer_offence {
+            return Ok(false);
+        }
+        let mat = self.params.coinbase_maturity;
+        let lo = tip_mh.saturating_sub(mat).saturating_add(1).max(last_mh.saturating_add(1));
+        let mactive = txn.open_table(MACTIVE).map_err(st)?;
+        for m in lo..=tip_mh {
+            let Some(v) = mactive.get(m).map_err(st)? else { continue };
+            let mid = to_hash(v.value().get(..48).ok_or_else(|| st("mactive len"))?)?;
+            let Some(mb) = rget(txn, MBLOCKS, mid.as_bytes())? else { continue };
+            if Header::read(&mut Reader::new(&mb)).map_err(st)?.vote_key == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn needs_slash(&self, txn: &WriteTransaction, ev: &Evidence, tip_mh: u64) -> Result<bool, ChainError> {
+        let key = ev.offender();
+        if let Evidence::Blocks((h, _), _) = ev
+            && get(txn, VOIDED, &voided_key(h.slot, &h.leader_key))?.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(last_mh) = self.latest_slash_w(txn, &key)? else {
+            return Ok(true);
+        };
+        let newer_offence = match ev {
+            Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
+            Evidence::Blocks((h, _), _) => self.slot_at_mh_w(txn, last_mh)?.is_some_and(|s| h.slot > s),
+        };
+        if !newer_offence {
+            return Ok(false);
+        }
+        let mat = self.params.coinbase_maturity;
+        let lo = tip_mh.saturating_sub(mat).saturating_add(1).max(last_mh.saturating_add(1));
+        for m in lo..=tip_mh {
+            let Some((mid, _)) = mactive_w(txn, m)? else { continue };
+            if mblock_header(txn, &mid)?.vote_key == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn voidable_r(&self, txn: &ReadTransaction, tip: &TIndexEntry, h: &TBlockHeader) -> Result<bool, ChainError> {
+        if self.void_floor_r(txn, tip.mining_height / self.params.ledger.epoch_len)?.is_none_or(|lo| h.slot < lo) {
+            return Ok(false);
+        }
+        let key = voided_key(h.slot, &h.leader_key);
+        Ok(rget(txn, VOIDED, &key)?.is_none())
     }
 
     fn void_floor_r(&self, txn: &ReadTransaction, epoch: u64) -> Result<Option<u64>, ChainError> {
@@ -348,21 +457,41 @@ impl Chain {
 
     pub fn evidence_useful(&self, ev: &Evidence) -> Result<bool, ChainError> {
         let txn = self.db.begin_read().map_err(st)?;
-        if !self.slashed_ever_r(&txn, &ev.offender())? {
-            return Ok(true);
-        }
+        let tip_id = {
+            let t = txn.open_table(META).map_err(st)?;
+            let v = t.get(META_TIP).map_err(st)?.ok_or_else(|| st("meta key missing"))?;
+            to_hash(v.value())?
+        };
+        let raw = rget(&txn, TINDEX, tip_id.as_bytes())?.ok_or_else(|| st("tblock not indexed"))?;
+        let tip = TIndexEntry::decode(&raw).map_err(st)?;
+        let lp = self.params.ledger;
+        let mat = self.params.coinbase_maturity;
         match ev {
-            Evidence::Blocks((h, _), _) => {
-                let tip_id = {
-                    let t = txn.open_table(META).map_err(st)?;
-                    let v = t.get(META_TIP).map_err(st)?.ok_or_else(|| st("meta key missing"))?;
-                    to_hash(v.value())?
-                };
-                let raw = rget(&txn, TINDEX, tip_id.as_bytes())?.ok_or_else(|| st("tblock not indexed"))?;
-                let tip = TIndexEntry::decode(&raw).map_err(st)?;
-                Ok(self.void_floor_r(&txn, tip.mining_height / self.params.ledger.epoch_len)?.is_some_and(|lo| h.slot >= lo))
+            Evidence::Votes(a, _) => {
+                let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
+                if epoch_end.saturating_add(mat) <= tip.mining_height {
+                    return Ok(false);
+                }
+                self.needs_slash_r(&txn, ev, tip.mining_height)
             }
-            Evidence::Votes(..) => Ok(false),
+            Evidence::Blocks((h, _), _) => {
+                if h.slot > tip.slot.saturating_add(1) {
+                    return Ok(false);
+                }
+                if self.voidable_r(&txn, &tip, h)? {
+                    return Ok(true);
+                }
+                if !self.needs_slash_r(&txn, ev, tip.mining_height)? {
+                    return Ok(false);
+                }
+                let floor_mh = tip.mining_height.saturating_sub(mat);
+                if let Some(floor_slot) = self.slot_at_mh_r(&txn, floor_mh)?
+                    && h.slot < floor_slot
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -454,10 +583,6 @@ impl Chain {
         }
         put(txn, SLASHED, &key, &[])?;
         Ok(Some(key))
-    }
-
-    pub(super) fn slashed_ever(&self, txn: &WriteTransaction, key: &Hash48) -> Result<bool, ChainError> {
-        self.slashed_since(txn, key, 0)
     }
 
     pub(super) fn epoch_summary(&self, txn: &WriteTransaction, b: &TBlockHeader, p: &TIndexEntry, mining_height: u64) -> Result<Option<EpochSummary>, ChainError> {

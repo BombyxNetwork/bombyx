@@ -181,7 +181,7 @@ fn pplns_credits_match_window_and_conserve() {
     assert_eq!((s.shares, s.work, s.matured), (2, w * 2, Amount::ZERO));
     assert_eq!(s.pending, got.iter().find(|c| c.0 == miner(3)).unwrap().1);
 
-    for _ in 0..MAT - 1 {
+    for _ in 0..MAT + FINAL_DEPTH - 1 {
         external_block(&t.node, miner(9));
     }
     assert!(t.pool.settle().unwrap().is_empty());
@@ -255,7 +255,7 @@ fn stale_jobs_and_orphaned_block() {
     assert!(t.pool.submit_share(miner(1), Default::default(), &encode_share(&hs3, &cs3), 1010).unwrap().is_ok(), "same height as the new tip: accepted within grace");
     let (hs4, cs4) = find(&old, &mut start, false);
     assert_eq!(t.pool.submit_share(miner(1), Default::default(), &encode_share(&hs4, &cs4), 1010).unwrap(), Err(Reject::Stale));
-    for _ in 0..MAT {
+    for _ in 0..MAT + FINAL_DEPTH {
         external_block(&t.node, miner(9));
     }
     let done = t.pool.settle().unwrap();
@@ -389,7 +389,7 @@ fn funded(t: &Net) -> Vec<(Address, Amount)> {
     let (h, c) = find(&job, &mut start, true);
     let Accepted::Block { id, .. } = t.pool.submit_share(miner(3), Default::default(), &encode_share(&h, &c), 1000).unwrap().unwrap() else { panic!() };
     wait_mined(&t.node, 1);
-    for _ in 0..MAT {
+    for _ in 0..MAT + FINAL_DEPTH {
         external_block(&t.node, miner(9));
     }
     assert_eq!(t.pool.settle().unwrap()[0].status, BlockStatus::Matured);

@@ -677,7 +677,7 @@ fn git(dir: &Path, args: &[&str], protocol: &str, max_out: usize) -> Result<Vec<
             return Err(format!("git {}: timed out after {}s", args[0], GIT_TIMEOUT.as_secs()));
         }
         ticks = ticks.wrapping_add(1);
-        if ticks % 10 == 0 && dir_bytes(dir) > MAX_GIT_WORK_BYTES {
+        if ticks.is_multiple_of(10) && dir_bytes(dir) > MAX_GIT_WORK_BYTES {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("git: repository data exceeds {MAX_GIT_WORK_BYTES} bytes limit"));

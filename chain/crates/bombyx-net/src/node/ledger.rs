@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use bombyx_chain::votes::{JustifyOutcome, VOTE_WINDOW_SLOTS, VoteError, VoteOutcome, current_slot, evidence_scope};
+use bombyx_chain::votes::{JustifyOutcome, VOTE_WINDOW_SLOTS, VoteError, VoteOutcome, current_slot};
 use bombyx_chain::{AcceptOutcome, ChainError, MinedOutcome};
 use bombyx_consensus::{Certificate, CompactTBlock, Evidence, FinalProof, MEntry, Rebuilt, SignedTBlock, Vote, block_vote};
 use bombyx_primitives::Hash48;
@@ -30,6 +30,8 @@ pub const EVIDENCE_TOKENS_PER_SEC: u64 = 4;
 pub const EVIDENCE_TOKENS_MAX: u64 = 16;
 pub const SYNC_LAG_SLOTS: u64 = 15;
 pub const FRESH_SLOTS: u64 = 15;
+pub const GOSSIP_VOTES_MAX: usize = 4_096;
+pub const EVIDENCE_SENT_MAX: usize = 256;
 pub const FRONTIER_BACK: u64 = 60;
 pub const FRONTIER_KEEP: u64 = 720;
 pub const PARTICIPATION_EPOCHS: u64 = 3;
@@ -132,6 +134,7 @@ pub(super) struct Parked {
     at: Instant,
     asked: bool,
     fallback: bool,
+    verified: bool,
     txs: HashMap<Hash48, Transaction>,
     votes: HashMap<Hash48, Vote>,
 }
@@ -381,13 +384,13 @@ impl Core {
                     self.log(|| format!("vote pool: {e}"));
                 }
                 let key = (b.header.leader_key, b.header.slot);
-                if b.header.slot.saturating_add(FRESH_SLOTS) < self.slot_now() {
-                    if matches!(o, AcceptOutcome::NewTip { .. }) {
+                if matches!(o, AcceptOutcome::NewTip { .. }) {
+                    if b.header.slot.saturating_add(FRESH_SLOTS) < self.slot_now() {
                         self.announce(InvItem { kind: InvKind::Block, id }, from);
+                    } else if let std::collections::hash_map::Entry::Vacant(v) = self.gossip.seen_leaders.entry(key) {
+                        v.insert(id);
+                        self.push_all(&Message::Compact(CompactTBlock::of(&b).encode()), from);
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(v) = self.gossip.seen_leaders.entry(key) {
-                    v.insert(id);
-                    self.push_all(&Message::Compact(CompactTBlock::of(&b).encode()), from);
                 }
                 self.settle(old);
             }
@@ -587,21 +590,35 @@ impl Core {
             return;
         }
         // Validate header/leader before inserting into or evicting from the parked cache.
-        match self.chain.relay_check(&c.header, &c.leader_sig, &c.mined, now()) {
-            Ok(()) | Err(ChainError::MinedUnknown(_)) => {}
+        let verified = match self.chain.relay_check(&c.header, &c.leader_sig, &c.mined, now()) {
+            Ok(()) => true,
+            Err(ChainError::MinedUnknown(_)) => {
+                // Only count as verified if the leader's vote key was already known (and sig checked).
+                self.chain.vote_pk(&c.header.leader_key).ok().flatten().is_some()
+            }
             Err(ChainError::UnknownParent) => {
                 self.get_blocks(peer);
                 return;
             }
-            Err(ChainError::TimeTooNew | ChainError::InvalidParent) => return,
+            Err(ChainError::TimeTooNew | ChainError::InvalidParent | ChainError::NotAfterFinal) => return,
             Err(e @ ChainError::Store(_)) => {
                 self.log(|| format!("storage error: {e}"));
                 return;
             }
             Err(e) => return self.ban(peer, &format!("bad compact block: {e}")),
+        };
+        if !verified && self.gossip.parked.iter().any(|((_, pid), v)| *pid == peer && !v.verified) {
+            return;
         }
         if self.gossip.parked.len() >= PARKED_MAX {
-            let Some(old) = self.gossip.parked.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| *k) else { return };
+            let old = self
+                .gossip
+                .parked
+                .iter()
+                .filter(|(_, v)| verified || !v.verified)
+                .min_by_key(|(_, v)| (v.verified, v.at))
+                .map(|(k, _)| *k);
+            let Some(old) = old else { return };
             self.gossip.parked.remove(&old);
         }
         let parked = Parked {
@@ -609,6 +626,7 @@ impl Core {
             at: Instant::now(),
             asked: false,
             fallback: false,
+            verified,
             txs: HashMap::new(),
             votes: HashMap::new(),
         };
@@ -677,11 +695,6 @@ impl Core {
             }
             Ok(Rebuilt::Block(b)) => {
                 self.gossip.parked.retain(|(bid, _), _| *bid != id);
-                let lkey = (b.header.leader_key, b.header.slot);
-                if !self.gossip.seen_leaders.contains_key(&lkey) && b.header.slot.saturating_add(FRESH_SLOTS) >= self.slot_now() {
-                    self.gossip.seen_leaders.insert(lkey, id);
-                    self.push_all(&Message::Compact(c.encode()), Some(from));
-                }
                 let _ = self.accept_t(b, Some(from));
             }
         }
@@ -744,8 +757,8 @@ impl Core {
     pub(super) fn on_vote_msg(&mut self, peer: u64, bytes: &[u8]) {
         let Some(v) = decode_vote(bytes) else { return self.ban(peer, "malformed vote") };
         let id = v.id();
-        let solicited = self.take_inflight(peer, InvKind::Vote, &id);
-        if !solicited {
+        let _ = self.take_inflight(peer, InvKind::Vote, &id);
+        {
             let Some(p) = self.peers.get_mut(&peer) else { return };
             let ms = u64::try_from(p.vote_refill.elapsed().as_millis()).unwrap_or(u64::MAX);
             let refill = ms.saturating_mul(VOTE_TOKENS_PER_SEC) / 1000;
@@ -774,12 +787,12 @@ impl Core {
             let old = self.tip_id();
             let r = self.pool.add_vote(&self.chain, v.clone(), now());
             match r {
-                Ok(out @ (VoteOutcome::Counted | VoteOutcome::Pending)) => {
-                    if out == VoteOutcome::Counted {
-                        self.sh.metrics.votes_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                Ok(VoteOutcome::Counted) => {
+                    self.sh.metrics.votes_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ts = v.link.target_slot;
-                    self.gossip.votes.insert(id, (v.clone(), ts));
+                    if self.gossip.votes.len() < GOSSIP_VOTES_MAX {
+                        self.gossip.votes.insert(id, (v.clone(), ts));
+                    }
                     if let Some(f) = from {
                         self.announce(InvItem { kind: InvKind::Vote, id }, from);
                         if let Ok(Some((epoch, block, slot))) = self.pool.missing_source(&self.chain, &v.link) {
@@ -788,7 +801,7 @@ impl Core {
                     }
                     self.on_participation(v, None);
                 }
-                Ok(VoteOutcome::Duplicate | VoteOutcome::Equivocation) => {}
+                Ok(VoteOutcome::Pending | VoteOutcome::Duplicate | VoteOutcome::Equivocation) => {}
                 Err(VoteError::Signature | VoteError::Link | VoteError::NotMember) => {
                     if let Some(f) = from {
                         self.ban(f, "invalid vote");
@@ -834,6 +847,9 @@ impl Core {
         if self.gossip.parts.contains_key(&(k, v.key)) {
             return;
         }
+        if self.chain.participation_counted(k, &v.key).unwrap_or(false) {
+            return;
+        }
         if v.link.source_slot >= v.link.target_slot {
             if let Some(f) = from {
                 self.ban(f, "malformed participation vote");
@@ -861,6 +877,15 @@ impl Core {
             if let Some(f) = from {
                 self.ban(f, "invalid participation vote");
             }
+            return;
+        }
+        let Ok((tip_id, _)) = self.chain.tip() else { return };
+        let Ok(Some(target)) = self.chain.tindex(&v.link.target) else { return };
+        if v.link.target_slot < target.slot || !self.chain.is_descendant(&v.link.target, &tip_id).unwrap_or(false) {
+            return;
+        }
+        let lp = self.chain.params().ledger;
+        if self.chain.mined_ancestor_at(&v.link.target, v.link.epoch.saturating_mul(lp.epoch_len)).ok().flatten() != Some(v.link.committee) {
             return;
         }
         let id = v.id();
@@ -1008,7 +1033,15 @@ impl Core {
             _ => return self.ban(peer, "malformed evidence"),
         };
         let offender = ev.offender();
-        let scope = evidence_scope(&ev);
+        if let Evidence::Blocks((h, _), _) = &ev
+            && h.slot > self.slot_now().saturating_add(1)
+        {
+            return;
+        }
+        let scope = match &ev {
+            Evidence::Votes(a, _) => (offender, Some(a.link.epoch)),
+            Evidence::Blocks((h, _), _) => (offender, Some(h.slot)),
+        };
         if self.gossip.evidence_sent.contains(&scope) || !self.chain.evidence_useful(&ev).unwrap_or(false) {
             return;
         }
@@ -1026,6 +1059,9 @@ impl Core {
         if let Err(e) = self.pool.add_evidence(ev.clone()) {
             self.log(|| format!("evidence pool: {e}"));
         }
+        if self.gossip.evidence_sent.len() >= EVIDENCE_SENT_MAX {
+            self.gossip.evidence_sent.clear();
+        }
         self.gossip.evidence_sent.insert(scope);
         self.push_all(&Message::Evidence(ev.encode()), Some(peer));
     }
@@ -1033,7 +1069,14 @@ impl Core {
     fn relay_evidence(&mut self) {
         let Ok(all) = self.pool.evidence() else { return };
         for ev in all {
-            if self.gossip.evidence_sent.insert(evidence_scope(&ev)) {
+            let scope = match &ev {
+                Evidence::Votes(a, _) => (ev.offender(), Some(a.link.epoch)),
+                Evidence::Blocks((h, _), _) => (ev.offender(), Some(h.slot)),
+            };
+            if self.gossip.evidence_sent.len() >= EVIDENCE_SENT_MAX {
+                self.gossip.evidence_sent.clear();
+            }
+            if self.gossip.evidence_sent.insert(scope) {
                 self.push_all(&Message::Evidence(ev.encode()), None);
             }
         }

@@ -619,7 +619,20 @@ async fn chat_completions(State(b): State<Arc<Bridge>>, Extension(api_key): Exte
                         Ok(Ok(full)) => {
                             let full_text = full["choices"][0]["message"]["content"].as_str().unwrap_or("");
                             let finish_reason = full["choices"][0]["finish_reason"].as_str().unwrap_or("stop");
-                            let suffix = full_text.strip_prefix(&streamed).unwrap_or(if streamed.is_empty() { full_text } else { "" });
+                            if !streamed.is_empty() && !full_text.starts_with(&streamed) {
+                                let _ = send_sse(
+                                    &tx,
+                                    sse_event(&json!({
+                                        "error": {
+                                            "message": "provider streamed text diverged from committed billed result",
+                                            "type": "provider_mismatch",
+                                        }
+                                    })),
+                                )
+                                .await;
+                                return;
+                            }
+                            let suffix = full_text.strip_prefix(&streamed).unwrap_or(full_text);
                             if !suffix.is_empty() {
                                 let c = json!({
                                     "id": cmpl_id,

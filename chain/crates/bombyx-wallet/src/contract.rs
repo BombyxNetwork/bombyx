@@ -37,7 +37,13 @@ pub fn build_deploy(
     validate_code(&code).map_err(|e| format!("code rejected: {e}"))?;
     let locked = deploy_deposit(code.len());
     let gas_fee = deploy_gas(code.len()).checked_mul(MIN_GAS_PRICE).ok_or("gas fee overflow")?;
-    fund(chain, coins, &[], registered, change, locked, gas_fee, fee, |funding, outputs| Transaction::Deploy { funding, code: code.clone(), salt: salt.map(|salt| Salt { authority: change, salt }), outputs })
+    let authority = coins.first().and_then(|(_, o, _)| o.lock.signer()).unwrap_or(change);
+    fund(chain, coins, &[], registered, change, locked, gas_fee, fee, |funding, outputs| Transaction::Deploy {
+        funding,
+        code: code.clone(),
+        salt: salt.map(|salt| Salt { authority, salt }),
+        outputs,
+    })
 }
 
 pub fn build_call(

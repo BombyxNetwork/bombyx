@@ -212,7 +212,7 @@ pub fn spawn_driver(b: Arc<Bridge>, poll_ms: u64) {
 
 fn serve(a: &ServeArgs) -> Result<()> {
     let ip = a.listen.ip();
-    if !ip.is_loopback() && !(a.allow_private_listen && bombyx_channel::server::is_private(ip)) {
+    if !(ip.is_loopback() || (a.allow_private_listen && bombyx_channel::server::is_private(ip))) {
         return Err(format!("{}: the client bridge only binds a loopback address (pass --allow-private-listen for private networks)", a.listen));
     }
     let b = Arc::new(Bridge::new(config(a)?)?);

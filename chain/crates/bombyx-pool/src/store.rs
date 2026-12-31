@@ -359,6 +359,41 @@ impl Payout {
         }
         Ok(Self { id, status, created, scan_from, fee, txid, seen_height, conflict_since, entries, raw: raw.to_vec() })
     }
+    fn decode_meta(b: &[u8]) -> Result<Self> {
+        if b.first() != Some(&V1) {
+            return Err(corrupt());
+        }
+        let status = PayoutStatus::from_u8(*b.get(1).ok_or_else(corrupt)?)?;
+        let amt = |x: u64| Amount::from_atoms(x).map_err(|_| corrupt());
+        let mut at = 2;
+        let mut next = || -> Result<u64> {
+            let x = u64_at(b, at)?;
+            at += 8;
+            Ok(x)
+        };
+        let (id, created, scan_from, fee, seen_height, conflict_since) = (next()?, next()?, next()?, amt(next()?)?, next()?, next()?);
+        let txid = hash_at(b, at)?;
+        at += 48;
+        let u32_at = |at: usize| -> Result<usize> {
+            Ok(u32::from_le_bytes(b.get(at..at + 4).ok_or_else(corrupt)?.try_into().map_err(|_| corrupt())?) as usize)
+        };
+        let n = u32_at(at)?;
+        at += 4;
+        if n == 0 || n > MAX_PAYOUT_ENTRIES {
+            return Err(corrupt());
+        }
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            entries.push((addr_at(b, at)?, amt(u64_at(b, at + ID_LEN)?)?));
+            at += ID_LEN + 8;
+        }
+        let len = u32_at(at)?;
+        at += 4;
+        if b.len().saturating_sub(at) != len || len > bombyx_tx::tx::MAX_TX_BYTES {
+            return Err(corrupt());
+        }
+        Ok(Self { id, status, created, scan_from, fee, txid, seen_height, conflict_since, entries, raw: Vec::new() })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +757,21 @@ impl Store {
         Ok(out)
     }
 
+    pub fn payouts_before(&self, before: u64, limit: usize) -> Result<(Vec<Payout>, bool)> {
+        let txn = self.db.begin_read().map_err(se)?;
+        let t = txn.open_table(PAYOUTS).map_err(se)?;
+        let mut out = Vec::with_capacity(limit.min(256));
+        let mut more = false;
+        for item in t.range(..before).map_err(se)?.rev() {
+            if out.len() >= limit {
+                more = true;
+                break;
+            }
+            out.push(Payout::decode_meta(item.map_err(se)?.1.value())?);
+        }
+        Ok((out, more))
+    }
+
     pub fn prune_seen(&self, below: u64) -> Result<u64> {
         self.write(|txn| {
             let mut seen = txn.open_table(SEEN).map_err(se)?;
@@ -791,7 +841,7 @@ impl Store {
             let payouts = txn.open_table(PAYOUTS).map_err(se)?;
             for item in payouts.iter().map_err(se)? {
                 let (_, v) = item.map_err(se)?;
-                let p = Payout::decode(v.value())?;
+                let p = Payout::decode_meta(v.value())?;
                 let slot = match p.status {
                     PayoutStatus::Confirmed => &mut st.paid,
                     PayoutStatus::Prepared | PayoutStatus::Broadcast => &mut st.in_flight,
