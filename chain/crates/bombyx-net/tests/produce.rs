@@ -154,3 +154,110 @@ fn vote_larger_than_window_room_does_not_stall_the_ledger() {
     }
     assert!(a.info().unwrap().height >= 12, "ledger stalled at height {}", a.info().unwrap().height);
 }
+
+#[test]
+fn expiring_order_tx_in_mempool_does_not_stall_block_production() {
+    use bombyx_primitives::{ATOMS_PER_BOMX, Amount, Hash48};
+    use bombyx_tx::order::{avail_msg, batch_msg, deliver_msg, order_id};
+    use bombyx_tx::{
+        BatchAuth, BondLock, EscrowLock, Lock, OrderAction, OrderTerms, OutPoint, Pending, Transaction, TxOut, authorize,
+        build_signed_transfer,
+    };
+
+    let p = testkit::params();
+    let c = testkit::chain_with(p.clone());
+    let cust = Keypair::from_seed(&[21; 32]);
+    let prov = Keypair::from_seed(&[22; 32]);
+    let gw = Keypair::from_seed(&[23; 32]);
+    let arb = Keypair::from_seed(&[24; 32]);
+    let addr_of = |k: &Keypair| SpendPolicy::MlDsa65(k.public_key().clone()).address();
+    let bomx = |n: u64| Amount::from_atoms(n * ATOMS_PER_BOMX).unwrap();
+
+    // Fund customer and provider, then mature their coinbases.
+    testkit::extend(&c, &addr_of(&cust), vec![]);
+    testkit::extend(&c, &addr_of(&prov), vec![]);
+    for _ in 0..p.coinbase_maturity + 1 {
+        testkit::extend(&c, &payee(), vec![]);
+    }
+    let mh = c.tip().unwrap().1.mining_height;
+    let (cop, cout) = c.spendable(&addr_of(&cust), mh).unwrap().into_iter().map(|(op, e)| (op, e.out)).next().unwrap();
+    let (pop, pout) = c.spendable(&addr_of(&prov), mh).unwrap().into_iter().map(|(op, e)| (op, e.out)).next().unwrap();
+    let terms = OrderTerms {
+        customer: addr_of(&cust),
+        provider: addr_of(&prov),
+        gateway: addr_of(&gw),
+        arbitrator: addr_of(&arb),
+        budget: bomx(5),
+        bond_required: bomx(2),
+        dispute_deposit: bomx(1),
+        max_penalty: bomx(1),
+        challenge_blocks: 5,
+        review_blocks: 3,
+        arb_blocks: 4,
+    };
+    let oid = order_id(&terms, &cop);
+    let esc = EscrowLock {
+        order_id: oid,
+        terms,
+        settled: Amount::ZERO,
+        seq: 0,
+        penalty: Amount::ZERO,
+        closing: None,
+        pending: None,
+    };
+    let chain_id = c.params().chain_id;
+    let open = build_signed_transfer(
+        &chain_id,
+        &[(cop, cout.clone(), &cust), (pop, pout.clone(), &prov)],
+        vec![
+            TxOut { value: terms.budget, lock: Lock::escrow(esc) },
+            TxOut { value: bomx(2), lock: Lock::Bond(BondLock { provider: terms.provider, order: Some(oid) }) },
+            TxOut::pay(cout.value.checked_sub(bomx(5)).unwrap(), addr_of(&cust)),
+            TxOut::pay(pout.value.checked_sub(bomx(2)).unwrap(), addr_of(&prov)),
+        ],
+    )
+    .unwrap();
+    let escrow_in = OutPoint { txid: open.txid(), index: 0 };
+    testkit::extend(&c, &payee(), vec![open]);
+
+    let mh0 = c.tip().unwrap().1.mining_height;
+    let a = node(c, vec![], Some(voter(&p, 0x43)));
+    // Submit a 0-fee Deliver order tx valid at mh0, expired at mh0 + 1, together with a new mined block at mh0 + 1.
+    let (seq, price, input, result) = (1, bomx(1), Hash48([1; 48]), Hash48([0xEE; 48]));
+    let batch = BatchAuth {
+        seq,
+        cumulative: price,
+        price,
+        deliver_by: mh0,
+        input_commitment: input,
+        auth: authorize(&cust, &batch_msg(&chain_id, &oid, seq, price, price, mh0, &input)).unwrap(),
+    };
+    let gateway = authorize(&gw, &avail_msg(&chain_id, &oid, seq, &result)).unwrap();
+    let provider = authorize(&prov, &deliver_msg(&chain_id, &oid, seq, price, price, mh0, &input, &result, None)).unwrap();
+    let pending = Pending {
+        seq,
+        cumulative: price,
+        price,
+        input_commitment: input,
+        result_commitment: result,
+        review_deadline: mh0 + bombyx_orders::ANCHOR_WINDOW_BLOCKS + 3,
+        arb_deadline: None,
+    };
+    let deliver = Transaction::Order {
+        escrow_in,
+        bond_in: None,
+        action: OrderAction::Deliver { batch, result_commitment: result, gateway, provider, receipt: None, anchor: mh0 },
+        funding: vec![],
+        outputs: vec![TxOut { value: terms.budget, lock: Lock::escrow(EscrowLock { pending: Some(pending), ..esc }) }],
+    };
+    a.submit_tx(deliver).unwrap();
+    assert_eq!(a.info().unwrap().mempool_txs, 1);
+
+    // Queue a mined block advancing mining_height to mh0 + 1; the producer must drop the expired Deliver tx
+    // instead of stalling block production.
+    mine(&a);
+    wait("producer advances mining_height and drops expired order tx", 30, || {
+        let info = a.info().unwrap();
+        info.mining_height == mh0 + 1 && info.mempool_txs == 0
+    });
+}

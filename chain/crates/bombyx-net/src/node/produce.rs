@@ -200,20 +200,22 @@ impl Core {
             let kept: Vec<(u64, u64)> = aux.votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();
             format!("pack slot {c} epoch {eb}: offered {offered:?} kept {kept:?}")
         });
-        let mut txs = self.mempool.select(limit.saturating_sub(pay_bytes(&[], &aux.votes)), room_gas);
-        self.chain.canonicalize(&mut txs)?;
-        while !txs.is_empty() && pay_bytes(&txs, &aux.votes) > limit {
-            txs.pop();
-        }
+        let mut raw_txs = self.mempool.select(limit.saturating_sub(pay_bytes(&[], &aux.votes)), room_gas);
 
         // Retry without offending transactions if a mempool tx became invalid at the candidate block's
         // mining height (e.g. an expiring Order action when new mined blocks advance mh), so one bad
         // mempool tx can never stall block production.
         let tpl = loop {
+            let mut txs = raw_txs.clone();
+            self.chain.canonicalize(&mut txs)?;
+            while !txs.is_empty() && pay_bytes(&txs, &aux.votes) > limit {
+                txs.pop();
+            }
             match self.chain.tblock_template(kp.public_key().key_id(), c, mined.clone(), txs.clone(), aux.clone()) {
                 Ok(tpl) => break tpl,
                 Err(e) => {
-                    let bad_idx = match &e {
+                    // execute() numbers block transactions as `pos = mined.len() + i`.
+                    let bad_pos = match &e {
                         ChainError::MissingInput { tx, .. }
                         | ChainError::Immature { tx }
                         | ChainError::SaltAuthority { tx }
@@ -229,11 +231,12 @@ impl Core {
                         | ChainError::BadCode { tx, .. } => Some(*tx),
                         _ => None,
                     };
-                    if let Some(idx) = bad_idx
-                        && idx < txs.len()
+                    if let Some(pos) = bad_pos
+                        && let Some(idx) = pos.checked_sub(mined.len())
+                        && idx < raw_txs.len()
                     {
-                        self.log(|| format!("produce slot {c}: dropping invalid mempool tx #{idx}: {e}"));
-                        txs.remove(idx);
+                        self.log(|| format!("produce slot {c}: dropping invalid mempool tx #{idx} (pos {pos}): {e}"));
+                        raw_txs.remove(idx);
                         continue;
                     }
                     return Err(e);
