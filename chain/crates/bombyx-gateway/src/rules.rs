@@ -482,8 +482,8 @@ pub fn admit_receipt(gw: &Gateway, escrow: &EscrowLock, batch: &BatchAuth, usage
     let r = f.receipt()?;
     signed_by(&r.auth, escrow.terms.customer, &receipt_msg(&gw.chain, &escrow.order_id, r.seq, r.cumulative))?;
     let want = settled_cumulative(batch, usage)?;
-    if r.seq < batch.seq || r.cumulative != want {
-        return Err(format!("receipt must cover batch {} with metered cumulative {want}", batch.seq));
+    if r.seq != batch.seq || r.cumulative != want {
+        return Err(format!("receipt must have seq {} and metered cumulative {want}", batch.seq));
     }
     Ok(r)
 }
@@ -846,7 +846,8 @@ pub(crate) mod tests {
         assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.prov, 1, M)).unwrap_err().contains("expected party"));
         let start = sign(&t.gw.chain, &t.cust, t.e.order_id, AuthRequest::Dispute { seq: 1 }).unwrap();
         assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &start).is_err());
-        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 2, M)).is_ok());
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, 2, M)).is_err());
+        assert!(admit_receipt(&t.gw, &t.e, &b1, &u, &t.receipt(&t.cust, u64::MAX, M)).is_err());
         let over = Usage { cost: amt(Q + 1), ..u };
         assert!(settled_cumulative(&b1, &over).unwrap_err().contains("exceeds"));
     }

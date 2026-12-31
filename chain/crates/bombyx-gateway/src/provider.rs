@@ -16,7 +16,7 @@ use bombyx_wallet::{Result, parse_hash};
 use serde_json::json;
 
 use crate::client::Client;
-use crate::cli::{Conn, Task, connect, fetch_task, file, latest_receipt, meter, model_manifest, order_view, poll, run_model_streaming, submit_result};
+use crate::cli::{Conn, Task, connect, fetch_task, file, meter, model_manifest, order_view, poll, run_model_streaming, submit_result};
 use crate::pricing::Pricer;
 
 pub const DEFAULT_MIN_CHALLENGE_BLOCKS: u32 = 120;
@@ -233,19 +233,63 @@ fn sync_receipts(conn: &Conn, c: &Client, order: &Hash48, e: &EscrowLock) -> Res
         if p.exists() {
             continue;
         }
-        let f = AuthFile::decode(&c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/receipt"), b"")?.text()?)?;
-        let r = f.receipt()?;
+        let body = match c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/receipt"), b"").and_then(|r| r.text()) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("watch {order}: fetch receipt {seq}: {err}");
+                continue;
+            }
+        };
+        let Ok(f) = AuthFile::decode(&body) else {
+            eprintln!("watch {order}: gateway receipt {seq} is malformed");
+            continue;
+        };
+        let Ok(r) = f.receipt() else {
+            eprintln!("watch {order}: gateway receipt {seq} failed decode");
+            continue;
+        };
         let ok = f.kind == "receipt"
             && f.order == *order
-            && r.seq == seq
+            && r.seq >= seq
             && r.auth.policy.address() == e.terms.customer
             && r.auth.policy.authorizes(&receipt_msg(&c.chain, order, r.seq, r.cumulative), &r.auth.signature) == Ok(true);
         if !ok {
-            return Err(format!("gateway receipt {order} {seq} is not signed by the order's customer"));
+            eprintln!("watch {order}: ignoring invalid gateway receipt for batch {seq} (receipt seq {})", r.seq);
+            continue;
         }
         bombyx_wallet::write_new(&p, &f.encode())?;
     }
     Ok(())
+}
+
+fn best_receipt(conn: &Conn, chain: &bombyx_tx::ChainId, order: &Hash48, e: &EscrowLock, min_seq: u64) -> Result<Option<bombyx_tx::Receipt>> {
+    let prefix = format!("{order}-");
+    let rd = match std::fs::read_dir(&conn.dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {}: {err}", conn.dir.display())),
+    };
+    let mut best: Option<bombyx_tx::Receipt> = None;
+    for ent in rd {
+        let path = ent.map_err(|err| err.to_string())?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.starts_with(&prefix) || !name.ends_with(".receipt") {
+            continue;
+        }
+        let Ok(f) = AuthFile::load(&path, "receipt", order) else { continue };
+        let Ok(r) = f.receipt() else { continue };
+        if r.seq <= min_seq
+            || r.cumulative > e.terms.budget
+            || r.auth.policy.address() != e.terms.customer
+            || r.auth.policy.authorizes(&receipt_msg(chain, order, r.seq, r.cumulative), &r.auth.signature) != Ok(true)
+        {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| (r.cumulative, r.seq) > (b.cumulative, b.seq)) {
+            best = Some(r);
+        }
+    }
+    Ok(best)
 }
 
 fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Hash48, accepted: &Path) -> Result<Option<Hash48>> {
@@ -261,16 +305,18 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
     if e.terms.provider != c.signer.address() {
         return Ok(None);
     }
-    sync_receipts(conn, c, order, &e)?;
+    if let Err(err) = sync_receipts(conn, c, order, &e) {
+        eprintln!("watch {order}: receipt sync: {err}");
+    }
     let Some(close) = e.closing else { return Ok(None) };
     if st.mining_height > close.deadline || st.pending_in_mempool {
         return Ok(None);
     }
-    let Some((seq, path)) = latest_receipt(conn, order)? else { return Ok(None) };
-    let receipt = AuthFile::load(&path, "receipt", order)?.receipt()?;
-    if seq <= close.seq || receipt.cumulative <= close.cumulative {
+    let Some(receipt) = best_receipt(conn, &c.chain, order, &e, close.seq)? else { return Ok(None) };
+    if receipt.cumulative <= close.cumulative {
         return Ok(None);
     }
+    let seq = receipt.seq;
     if let Some(p) = e.pending {
         let expirable = match p.arb_deadline {
             None => st.mining_height >= p.review_deadline,
@@ -600,5 +646,46 @@ mod tests {
         let big = Amount::from_atoms(bombyx_primitives::amount::MAX_AMOUNT).unwrap();
         let p2 = Policy { max_budget: big, max_bond_total: big, max_bond_ratio_permille: 1000, ..policy() };
         check_policy(&p2, &me, &gw, &OrderTerms { budget: big, bond_required: big, ..t }, Amount::ZERO).unwrap();
+    }
+
+    #[test]
+    fn best_receipt_picks_highest_cumulative_and_uses_receipt_seq() {
+        let cust = Keypair::from_seed(&[1; 32]);
+        let chain = bombyx_tx::ChainId::from_network("devnet");
+        let order = Hash48([9; 48]);
+        let e = EscrowLock {
+            order_id: order,
+            terms: terms(),
+            settled: Amount::ZERO,
+            seq: 0,
+            penalty: Amount::ZERO,
+            closing: None,
+            pending: None,
+        };
+        let dir = std::env::temp_dir().join(format!("bombyx-gw-best-rc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Conn {
+            gateway: "127.0.0.1:18470".parse().unwrap(),
+            key: dir.join("unused.key"),
+            network: "devnet".into(),
+            dir: dir.clone(),
+            unlocked: None,
+            wallet: None,
+            service: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+        // High-paying receipt for batch 1 (saved as seq 1)
+        let r_high = bombyx_wallet::auth::sign(&chain, &cust, order, bombyx_wallet::auth::AuthRequest::Receipt { seq: 1, cumulative: amt(500) }).unwrap();
+        std::fs::write(file(&conn, &order, 1, "receipt"), r_high.encode()).unwrap();
+        // Mismatched higher-seq low-cumulative receipt (saved under batch 2 filename with receipt.seq = 99)
+        let r_low = bombyx_wallet::auth::sign(&chain, &cust, order, bombyx_wallet::auth::AuthRequest::Receipt { seq: 99, cumulative: amt(100) }).unwrap();
+        std::fs::write(file(&conn, &order, 2, "receipt"), r_low.encode()).unwrap();
+        // Must pick cumulative=500 (seq=1), NOT cumulative=100 (seq=99).
+        let picked = best_receipt(&conn, &chain, &order, &e, 0).unwrap().unwrap();
+        assert_eq!((picked.seq, picked.cumulative), (1, amt(500)));
+        // When close already has seq=1, must still pick receipt.seq=99 (not filename 2).
+        let picked2 = best_receipt(&conn, &chain, &order, &e, 1).unwrap().unwrap();
+        assert_eq!((picked2.seq, picked2.cumulative), (99, amt(100)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
