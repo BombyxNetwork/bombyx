@@ -51,6 +51,8 @@ impl AuthPreview {
         let amt = |v: Option<Amount>, k: &str| v.ok_or_else(|| format!("preview has no {k}"));
         Ok(match self.kind {
             "receipt" => AuthRequest::Receipt { seq: need(self.seq, "seq")?, cumulative: amt(self.cumulative, "cumulative")? },
+            "checkpoint" => AuthRequest::Checkpoint { seq: need(self.seq, "seq")?, cumulative: amt(self.cumulative, "cumulative")? },
+            "challenge" => AuthRequest::Challenge { seq: need(self.seq, "seq")?, cumulative: amt(self.cumulative, "cumulative")? },
             "batch" => AuthRequest::Batch {
                 seq: need(self.seq, "seq")?,
                 cumulative: amt(self.cumulative, "cumulative")?,
@@ -59,7 +61,14 @@ impl AuthPreview {
                 input: self.input.ok_or("preview has no input")?,
             },
             "close" => AuthRequest::Close { cumulative: amt(self.cumulative, "cumulative")? },
-            "start" => AuthRequest::Start { party: self.role },
+            "start" => AuthRequest::Start {
+                party: self.role,
+                receipt: match (self.seq, self.cumulative) {
+                    (Some(seq), Some(c)) => Some((seq, c)),
+                    (None, None) => None,
+                    _ => return Err("start preview must have both seq and cumulative or neither".into()),
+                },
+            },
             "dispute" => AuthRequest::Dispute { seq: need(self.seq, "seq")? },
             k => return Err(format!("unknown authorization kind {k}")),
         })
@@ -94,6 +103,9 @@ pub fn preview(order: Hash48, escrow: &EscrowLock, signer: Address, req: &AuthRe
     let counterparty = if role == Party::Customer { t.provider } else { t.customer };
     let customer_only = |k: &str| -> Result<()> {
         if role == Party::Customer { Ok(()) } else { Err(format!("only the customer signs a {k}")) }
+    };
+    let provider_only = |k: &str| -> Result<()> {
+        if role == Party::Provider { Ok(()) } else { Err(format!("only the provider signs a {k}")) }
     };
     let in_budget = |c: Amount| -> Result<()> {
         if c < escrow.settled {
@@ -135,6 +147,32 @@ pub fn preview(order: Hash48, escrow: &EscrowLock, signer: Address, req: &AuthRe
             }
             (p.kind, p.seq, p.cumulative, p.delta) = ("receipt", Some(seq), Some(cumulative), delta(cumulative));
         }
+        AuthRequest::Checkpoint { seq, cumulative } => {
+            provider_only("checkpoint")?;
+            if escrow.closing.is_some() {
+                return Err("order is closing".into());
+            }
+            if seq <= escrow.seq {
+                return Err(format!("checkpoint seq {seq} is not after the settled seq {}", escrow.seq));
+            }
+            if cumulative <= escrow.settled || cumulative >= t.budget {
+                return Err("checkpoint cumulative must be strictly between settled and budget".into());
+            }
+            (p.kind, p.seq, p.cumulative, p.delta) = ("checkpoint", Some(seq), Some(cumulative), delta(cumulative));
+        }
+        AuthRequest::Challenge { seq, cumulative } => {
+            provider_only("challenge")?;
+            let Some(c) = escrow.closing else {
+                return Err("order is not closing".into());
+            };
+            if seq <= c.seq {
+                return Err(format!("challenge seq {seq} is not after closing seq {}", c.seq));
+            }
+            if cumulative <= c.cumulative || cumulative > t.budget {
+                return Err("challenge cumulative must exceed closing cumulative and not exceed budget".into());
+            }
+            (p.kind, p.seq, p.cumulative, p.delta) = ("challenge", Some(seq), Some(cumulative), delta(cumulative));
+        }
         AuthRequest::Batch { seq, cumulative, price, deliver_by, input } => {
             customer_only("batch authorization")?;
             in_budget(cumulative)?;
@@ -156,9 +194,21 @@ pub fn preview(order: Hash48, escrow: &EscrowLock, signer: Address, req: &AuthRe
             in_budget(cumulative)?;
             (p.kind, p.cumulative, p.delta) = ("close", Some(cumulative), delta(cumulative));
         }
-        AuthRequest::Start { party } => {
+        AuthRequest::Start { party, receipt } => {
             if party != role {
                 return Err("a unilateral close is started in the signer's own role".into());
+            }
+            if let Some((seq, cumulative)) = receipt {
+                if party != Party::Provider {
+                    return Err("only the provider may attach a receipt to start_close".into());
+                }
+                if seq <= escrow.seq {
+                    return Err(format!("receipt seq {seq} is not after the settled seq {}", escrow.seq));
+                }
+                if cumulative <= escrow.settled || cumulative > t.budget {
+                    return Err("start_close receipt cumulative must exceed settled and not exceed budget".into());
+                }
+                (p.seq, p.cumulative, p.delta) = (Some(seq), Some(cumulative), delta(cumulative));
             }
             p.kind = "start";
         }
@@ -170,8 +220,8 @@ pub fn preview(order: Hash48, escrow: &EscrowLock, signer: Address, req: &AuthRe
             }
             (p.kind, p.seq) = ("dispute", Some(seq));
         }
-        AuthRequest::Avail { .. } | AuthRequest::Ruling { .. } => {
-            return Err("the wallet signs only receipts, batch authorizations, closes, unilateral closes and disputes".into());
+        AuthRequest::Avail { .. } | AuthRequest::Deliver { .. } | AuthRequest::Ruling { .. } => {
+            return Err("the wallet signs only receipts, checkpoints, challenges, batch authorizations, closes, unilateral closes and disputes".into());
         }
     }
     Ok(p)
@@ -243,7 +293,7 @@ impl AuthLog {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use bombyx_tx::order::{batch_msg, close_msg, dispute_msg, receipt_msg, start_msg};
+    use bombyx_tx::order::{batch_msg, challenge_msg, checkpoint_msg, close_msg, dispute_msg, receipt_msg, start_msg};
     use bombyx_tx::{OrderTerms, Pending};
 
     fn kp(i: u8) -> Keypair {
@@ -288,9 +338,11 @@ mod tests {
         let o = e.order_id;
         let reqs = [
             (&cust, AuthRequest::Receipt { seq: 4, cumulative: a(450) }),
+            (&prov, AuthRequest::Checkpoint { seq: 4, cumulative: a(450) }),
             (&cust, AuthRequest::Batch { seq: 5, cumulative: a(600), price: a(150), deliver_by: 90, input: Hash48([9; 48]) }),
             (&prov, AuthRequest::Close { cumulative: a(450) }),
-            (&prov, AuthRequest::Start { party: Party::Provider }),
+            (&prov, AuthRequest::Start { party: Party::Provider, receipt: None }),
+            (&prov, AuthRequest::Start { party: Party::Provider, receipt: Some((4, a(450))) }),
         ];
         for (k, r) in reqs {
             let p = preview(o, &e, crate::address_of(k), &r, Signed::default(), 50).unwrap();
@@ -300,9 +352,11 @@ mod tests {
             let m = |k: &str| a(j[k].as_str().unwrap().parse().unwrap());
             let msg = match j["kind"].as_str().unwrap() {
                 "receipt" => receipt_msg(&chain, &o, n("seq"), m("cumulative")),
+                "checkpoint" => checkpoint_msg(&chain, &o, n("seq"), m("cumulative")),
+                "challenge" => challenge_msg(&chain, &o, n("seq"), m("cumulative")),
                 "batch" => batch_msg(&chain, &o, n("seq"), m("cumulative"), m("price"), n("deliver_by"), &crate::parse_hash(j["input"].as_str().unwrap()).unwrap()),
                 "close" => close_msg(&chain, &o, m("cumulative")),
-                "start" => start_msg(&chain, &o),
+                "start" => start_msg(&chain, &o, j["seq"].as_u64().map(|s| (s, m("cumulative")))),
                 k => panic!("{k}"),
             };
             assert!(verifies(&f, &msg, &p.signer), "{j}");
@@ -333,7 +387,10 @@ mod tests {
             (cust, r(4, 500), Signed { receipt: Some((5, a(400))), batch: None }, 0),
             (cust, AuthRequest::Batch { seq: 4, cumulative: a(300), price: a(150), deliver_by: 90, input: Hash48::ZERO }, none, 0),
             (cust, AuthRequest::Batch { seq: 4, cumulative: a(400), price: a(150), deliver_by: 90, input: Hash48::ZERO }, none, 90),
-            (cust, AuthRequest::Start { party: Party::Provider }, none, 0),
+            (cust, AuthRequest::Start { party: Party::Provider, receipt: None }, none, 0),
+            (cust, AuthRequest::Start { party: Party::Customer, receipt: Some((4, a(300))) }, none, 0),
+            (cust, AuthRequest::Checkpoint { seq: 4, cumulative: a(300) }, none, 0),
+            (cust, AuthRequest::Challenge { seq: 4, cumulative: a(300) }, none, 0),
             (cust, AuthRequest::Avail { seq: 4, result: Hash48::ZERO }, none, 0),
         ] {
             assert!(preview(o, &e, who, &req, signed, tip).is_err(), "{req:?}");

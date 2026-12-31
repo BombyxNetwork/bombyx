@@ -125,13 +125,18 @@ pub fn auth_request_json(order: Hash48, req: AuthRequest) -> Result<Value> {
     let a = |x: bombyx_primitives::Amount| Value::String(x.atoms().to_string());
     Ok(match req {
         AuthRequest::Receipt { seq, cumulative } => json!({ "order": order.to_string(), "kind": "receipt", "seq": seq, "cumulative": a(cumulative) }),
+        AuthRequest::Checkpoint { seq, cumulative } => json!({ "order": order.to_string(), "kind": "checkpoint", "seq": seq, "cumulative": a(cumulative) }),
+        AuthRequest::Challenge { seq, cumulative } => json!({ "order": order.to_string(), "kind": "challenge", "seq": seq, "cumulative": a(cumulative) }),
         AuthRequest::Batch { seq, cumulative, price, deliver_by, input } => json!({
             "order": order.to_string(), "kind": "batch", "seq": seq, "cumulative": a(cumulative), "price": a(price),
             "deliver_by": deliver_by, "input": input.to_string() }),
         AuthRequest::Close { cumulative } => json!({ "order": order.to_string(), "kind": "close", "cumulative": a(cumulative) }),
         AuthRequest::Dispute { seq } => json!({ "order": order.to_string(), "kind": "dispute", "seq": seq }),
-        AuthRequest::Start { party } => json!({ "order": order.to_string(), "kind": "start", "role": crate::authorize::role_name(party) }),
-        AuthRequest::Avail { .. } | AuthRequest::Ruling { .. } => return Err("the wallet does not sign gateway or arbitrator authorizations".into()),
+        AuthRequest::Start { party, receipt } => match receipt {
+            None => json!({ "order": order.to_string(), "kind": "start", "role": crate::authorize::role_name(party) }),
+            Some((seq, cumulative)) => json!({ "order": order.to_string(), "kind": "start", "role": crate::authorize::role_name(party), "seq": seq, "cumulative": a(cumulative) }),
+        },
+        AuthRequest::Avail { .. } | AuthRequest::Deliver { .. } | AuthRequest::Ruling { .. } => return Err("the wallet does not sign gateway, deliver, or arbitrator authorizations".into()),
     })
 }
 

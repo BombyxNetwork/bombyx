@@ -70,6 +70,13 @@ pub enum Cmd {
         #[arg(long)]
         allow_provider_manifests: bool,
     },
+    /// Operator: remove a community-registered manifest from the gateway store
+    RemoveManifest {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        manifest: String,
+    },
     /// Show the gateway's view of an order (progress, batches, events; open to all three parties)
     View {
         #[command(flatten)]
@@ -241,6 +248,15 @@ pub struct AcceptArgs {
     /// Maximum of bonds already committed plus this order's bond (BOMX)
     #[arg(long, value_name = "BOMX")]
     pub max_bond_total: Option<String>,
+    /// Minimum unilateral-close challenge window (blocks)
+    #[arg(long, default_value_t = crate::provider::DEFAULT_MIN_CHALLENGE_BLOCKS)]
+    pub min_challenge_blocks: u32,
+    /// Maximum delivery review window (blocks)
+    #[arg(long, default_value_t = crate::provider::DEFAULT_MAX_REVIEW_BLOCKS)]
+    pub max_review_blocks: u32,
+    /// Maximum dispute arbitration window (blocks)
+    #[arg(long, default_value_t = crate::provider::DEFAULT_MAX_ARB_BLOCKS)]
+    pub max_arb_blocks: u32,
     #[command(flatten)]
     pub rpc: RpcArgs,
 }
@@ -264,6 +280,9 @@ impl AcceptArgs {
             max_budget: need(&self.max_budget, "--max-budget")?,
             max_bond_ratio_permille: ratio,
             max_bond_total: need(&self.max_bond_total, "--max-bond-total")?,
+            min_challenge_blocks: self.min_challenge_blocks,
+            max_review_blocks: self.max_review_blocks,
+            max_arb_blocks: self.max_arb_blocks,
         };
         Ok(Some((self.rpc.require()?, p)))
     }
@@ -384,6 +403,14 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::Serve { data, key, rpc, listen, network, manifest, tokenizer, tool_manifest, tool_weights, plaintext, public_listen, retain_days, allow_provider_manifests } => {
             let models = load_models(&manifest, &tokenizer, &tool_manifest, &tool_weights)?;
             serve_cmd(&data, &key, rpc.require()?, listen, &network, models, plaintext, public_listen, retain_days, allow_provider_manifests)
+        }
+        Cmd::RemoveManifest { data, manifest } => {
+            let h = parse_hash(&manifest)?;
+            let gw = Gateway::new(ChainId::from_network(DEFAULT_NETWORK), bombyx_crypto::Keypair::from_seed(&[0u8; 32]), Vec::new(), Limits::default())?;
+            let store = Store::open(&data, gw)?;
+            let removed = store.remove_manifest(&h)?;
+            println!("{}", if removed { format!("removed {h}") } else { format!("not found: {h}") });
+            Ok(())
         }
         Cmd::View { conn, order } => {
             let v = connect(&conn)?.call("GET", &opath(&parse_hash(&order)?, ""), b"")?.json()?;
@@ -656,6 +683,11 @@ fn serve_cmd(
         if let Err(e) = sweeper.store.sweep_proposals(now) {
             eprintln!("[gateway] proposals sweep: {e}");
         }
+        match sweeper.store.prune_community_manifests(now, crate::rules::COMMUNITY_MANIFEST_TTL_SECS) {
+            Ok(n) if n > 0 => eprintln!("[gateway] manifests sweep: expired {n} unused community manifests"),
+            Err(e) => eprintln!("[gateway] manifests sweep: {e}"),
+            _ => {}
+        }
         match retain.map(|secs| sweeper.store.prune(now, secs)) {
             Some(Ok(n)) if n > 0 => eprintln!("[gateway] retention: deleted {n} blobs"),
             Some(Err(e)) => eprintln!("[gateway] retention: {e}"),
@@ -693,7 +725,7 @@ pub fn connect(conn: &Conn) -> Result<Client> {
         (None, Some(k)) => Signer::Local(k()),
         (None, None) => Signer::Local(load_key(&conn.key)?),
     };
-    Ok(Client { addr: conn.gateway, chain, service, signer })
+    Ok(Client { addr: conn.gateway.expecting(service), chain, service, signer })
 }
 
 pub fn file(conn: &Conn, order: &Hash48, seq: u64, ext: &str) -> PathBuf {
@@ -777,7 +809,11 @@ fn cached(conn: &Conn, name: &str, path: &str, build: &dyn Fn(&[u8]) -> Result<(
     {
         return Ok(b);
     }
-    let b = bombyx_wallet::http::http(conn.gateway, "GET", path, &[], b"")?.ok()?;
+    let ep = match conn.service.get() {
+        Some(a) => conn.gateway.expecting(*a),
+        None => conn.gateway,
+    };
+    let b = bombyx_wallet::http::http(ep, "GET", path, &[], b"")?.ok()?;
     build(&b)?;
     std::fs::create_dir_all(&conn.dir).map_err(|e| format!("create {}: {e}", conn.dir.display()))?;
     let tmp = cache.with_extension("tmp");

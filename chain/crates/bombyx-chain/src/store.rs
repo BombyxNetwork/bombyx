@@ -517,7 +517,7 @@ pub fn receipt_error(f: &bombyx_vm::Failure) -> String {
     s[..end].to_string()
 }
 
-const MAX_APPENDED: usize = bombyx_vm::MAX_WITHDRAWALS;
+const MAX_APPENDED: usize = bombyx_vm::MAX_WITHDRAWALS + 1;
 
 pub fn encode_receipts(rs: &[ContractReceipt]) -> Vec<u8> {
     let mut w = Writer::new();
@@ -598,4 +598,28 @@ pub fn decode_seat(b: &[u8]) -> Result<(bool, u64), DecodeError> {
         _ => return Err(DecodeError::Invalid("seat paid flag")),
     };
     Ok((paid, u64::from_be_bytes(b[1..].try_into().map_err(|_| DecodeError::Invalid("seat fees"))?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bombyx_crypto::Address;
+    use bombyx_primitives::{Amount, Hash32};
+
+    #[test]
+    fn receipt_roundtrip_allows_max_withdrawals_plus_refund() {
+        let appended = vec![TxOut::pay(Amount::from_atoms(1).unwrap(), Address(Hash32([7; 32]))); bombyx_vm::MAX_WITHDRAWALS + 1];
+        let r = ContractReceipt {
+            tx: 0,
+            ok: true,
+            gas_used: 123_456,
+            exit_code: 0,
+            error: None,
+            return_data: vec![1, 2, 3],
+            appended,
+            logs: vec![],
+        };
+        let enc = encode_receipts(&[r.clone()]);
+        assert_eq!(decode_receipts(&enc).unwrap(), vec![r]);
+    }
 }

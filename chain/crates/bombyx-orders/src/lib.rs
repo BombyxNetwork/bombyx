@@ -2,7 +2,10 @@
 
 use bombyx_crypto::{Address, SpendPolicy};
 use bombyx_primitives::{Amount, AmountError, Hash48};
-use bombyx_tx::order::{avail_msg, batch_msg, close_msg, dispute_msg, order_id, receipt_msg, ruling_msg, start_msg};
+use bombyx_tx::order::{
+    avail_msg, batch_msg, challenge_msg, checkpoint_msg, close_msg, deliver_msg, dispute_msg, order_id, receipt_msg,
+    ruling_msg, start_msg,
+};
 use bombyx_tx::{
     Authorization, BondLock, ChainId, Closing, EscrowLock, Lock, OrderAction, Party, Pending,
     Receipt, Transaction, TxOut,
@@ -53,6 +56,8 @@ pub enum OrderError {
     Signature,
     #[error("receipt sequence must increase")]
     ReceiptSeq,
+    #[error("customer cannot attach a receipt to start_close")]
+    CustomerReceipt,
     #[error("cumulative amount out of range")]
     Cumulative,
     #[error("order is closing")]
@@ -318,7 +323,9 @@ fn challenge(ctx: &OrderContext<'_>, e: &EscrowLock, r: &Receipt) -> Result<Escr
     if r.seq <= c.seq {
         return Err(OrderError::ReceiptSeq);
     }
-    in_range(e, r.cumulative)?;
+    if r.cumulative <= c.cumulative || r.cumulative > e.terms.budget {
+        return Err(OrderError::Cumulative);
+    }
     Ok(EscrowLock { closing: Some(Closing { cumulative: r.cumulative, seq: r.seq, deadline: c.deadline }), ..*e })
 }
 
@@ -378,10 +385,12 @@ pub fn transition(
     let no_bond = |b: Option<&TxOut>| if b.is_some() { Err(OrderError::Bond) } else { Ok(()) };
 
     let (prefix, miner) = match action {
-        OrderAction::Checkpoint { receipt } => {
+        OrderAction::Checkpoint { receipt, provider } => {
             no_bond(bond)?;
             idle()?;
             let r = checkpoint(ctx, &e, receipt)?;
+            let msg = checkpoint_msg(ctx.chain, &e.order_id, receipt.seq, receipt.cumulative);
+            check_auth(provider, e.terms.provider, Role::Provider, &msg)?;
             let mut out = vec![escrow_out(r.escrow.terms.budget.checked_sub(r.escrow.settled)?, r.escrow)];
             out.extend(r.pays);
             (out, r.miner)
@@ -400,11 +409,15 @@ pub fn transition(
             if e.closing.is_some() {
                 return Err(OrderError::Closing);
             }
+            if *initiator == Party::Customer && receipt.is_some() {
+                return Err(OrderError::CustomerReceipt);
+            }
             let who = match initiator {
                 Party::Customer => e.terms.customer,
                 Party::Provider => e.terms.provider,
             };
-            check_auth(auth, who, (*initiator).into(), &start_msg(ctx.chain, &e.order_id))?;
+            let bound = receipt.as_ref().map(|r| (r.seq, r.cumulative));
+            check_auth(auth, who, (*initiator).into(), &start_msg(ctx.chain, &e.order_id, bound))?;
             let (cumulative, seq) = match receipt {
                 None => (e.settled, e.seq),
                 Some(r) => {
@@ -412,17 +425,22 @@ pub fn transition(
                     if r.seq <= e.seq {
                         return Err(OrderError::ReceiptSeq);
                     }
-                    in_range(&e, r.cumulative)?;
+                    if r.cumulative <= e.settled || r.cumulative > e.terms.budget {
+                        return Err(OrderError::Cumulative);
+                    }
                     (r.cumulative, r.seq)
                 }
             };
             let closing = Some(Closing { cumulative, seq, deadline: anchored_deadline(ctx, *anchor, e.terms.challenge_blocks)? });
             (vec![escrow_out(escrow.value, EscrowLock { closing, ..e })], Amount::ZERO)
         }
-        OrderAction::Challenge { receipt } => {
+        OrderAction::Challenge { receipt, provider } => {
             no_bond(bond)?;
             idle()?;
-            (vec![escrow_out(escrow.value, challenge(ctx, &e, receipt)?)], Amount::ZERO)
+            let next = challenge(ctx, &e, receipt)?;
+            let msg = challenge_msg(ctx.chain, &e.order_id, receipt.seq, receipt.cumulative);
+            check_auth(provider, e.terms.provider, Role::Provider, &msg)?;
+            (vec![escrow_out(escrow.value, next)], Amount::ZERO)
         }
         OrderAction::Finalize => {
             let b = bound_bond(bond)?;
@@ -433,9 +451,22 @@ pub fn transition(
             }
             settle_all(ctx, &e, c.cumulative, &b)?
         }
-        OrderAction::Deliver { batch, result_commitment, gateway, receipt, anchor } => {
+        OrderAction::Deliver { batch, result_commitment, gateway, provider, receipt, anchor } => {
             no_bond(bond)?;
             idle()?;
+            let bound = receipt.as_ref().map(|r| (r.seq, r.cumulative));
+            let pmsg = deliver_msg(
+                ctx.chain,
+                &e.order_id,
+                batch.seq,
+                batch.cumulative,
+                batch.price,
+                batch.deliver_by,
+                &batch.input_commitment,
+                result_commitment,
+                bound,
+            );
+            check_auth(provider, e.terms.provider, Role::Provider, &pmsg)?;
             let applied = match receipt {
                 None => Applied { escrow: e, pays: Vec::new(), miner: Amount::ZERO },
                 Some(r) if e.closing.is_some() => Applied { escrow: challenge(ctx, &e, r)?, pays: Vec::new(), miner: Amount::ZERO },
@@ -472,16 +503,24 @@ pub fn transition(
             if !cap_ok {
                 return Err(OrderError::Cumulative);
             }
+            let review_deadline = anchored_deadline(ctx, *anchor, e.terms.review_blocks)?;
+            let closing = match e.closing {
+                Some(c) => {
+                    let floor = review_deadline.checked_add(u64::from(e.terms.challenge_blocks)).ok_or(OrderError::Height)?;
+                    Some(Closing { deadline: c.deadline.max(floor), ..c })
+                }
+                None => None,
+            };
             let pending = Pending {
                 seq: batch.seq,
                 cumulative: batch.cumulative,
                 price: batch.price,
                 input_commitment: batch.input_commitment,
                 result_commitment: *result_commitment,
-                review_deadline: anchored_deadline(ctx, *anchor, e.terms.review_blocks)?,
+                review_deadline,
                 arb_deadline: None,
             };
-            let mut out = vec![escrow_out(e.terms.budget.checked_sub(e.settled)?, EscrowLock { pending: Some(pending), ..e })];
+            let mut out = vec![escrow_out(e.terms.budget.checked_sub(e.settled)?, EscrowLock { closing, pending: Some(pending), ..e })];
             out.extend(applied.pays);
             (out, applied.miner)
         }
@@ -495,9 +534,17 @@ pub fn transition(
                 return Err(OrderError::ReviewEnded);
             }
             check_auth(auth, e.terms.customer, Role::Customer, &dispute_msg(ctx.chain, &e.order_id, p.seq))?;
-            let p = Pending { arb_deadline: Some(anchored_deadline(ctx, *anchor, e.terms.arb_blocks)?), ..p };
+            let arb_deadline = anchored_deadline(ctx, *anchor, e.terms.arb_blocks)?;
+            let closing = match e.closing {
+                Some(c) => {
+                    let floor = arb_deadline.checked_add(u64::from(e.terms.challenge_blocks)).ok_or(OrderError::Height)?;
+                    Some(Closing { deadline: c.deadline.max(floor), ..c })
+                }
+                None => None,
+            };
+            let p = Pending { arb_deadline: Some(arb_deadline), ..p };
             let value = escrow.value.checked_add(e.terms.dispute_deposit)?;
-            (vec![escrow_out(value, EscrowLock { pending: Some(p), ..e })], Amount::ZERO)
+            (vec![escrow_out(value, EscrowLock { closing, pending: Some(p), ..e })], Amount::ZERO)
         }
         OrderAction::Ruling { for_provider, penalty, auth } => {
             no_bond(bond)?;

@@ -702,7 +702,12 @@ pub(crate) mod tests {
             let signers: Vec<Address> = std::iter::once(payer).chain(cos.iter().copied()).map(addr).collect();
             let sim = fit_gas(&net.rpc, &mut body, &signers, max).unwrap();
             let used = sim["gas_used"].as_u64().unwrap();
-            assert_eq!(body.gas_limit, (used * 3).div_ceil(2) + 10_000);
+            let expected_limit = if sim["ok"].as_bool() == Some(true) {
+                (used * 3).div_ceil(2) + 10_000
+            } else {
+                max.min(1_000_000)
+            };
+            assert_eq!(body.gas_limit, expected_limit);
             let (tx, _) = call_tx(&net.rpc, &net.chain, payer, cos, body, None).unwrap();
             let r = net.confirm(&tx);
             assert_eq!(r.len(), 1);

@@ -36,6 +36,8 @@ pub(super) fn auth_request(body: &Value) -> std::result::Result<AuthRequest, Str
     let need = |k: &str| opt_atoms(body, k)?.ok_or(format!("{k} required"));
     Ok(match body.get("kind").and_then(Value::as_str) {
         Some("receipt") => AuthRequest::Receipt { seq: req_u64(body, "seq")?, cumulative: need("cumulative")? },
+        Some("checkpoint") => AuthRequest::Checkpoint { seq: req_u64(body, "seq")?, cumulative: need("cumulative")? },
+        Some("challenge") => AuthRequest::Challenge { seq: req_u64(body, "seq")?, cumulative: need("cumulative")? },
         Some("batch") => AuthRequest::Batch {
             seq: req_u64(body, "seq")?,
             cumulative: need("cumulative")?,
@@ -50,10 +52,20 @@ pub(super) fn auth_request(body: &Value) -> std::result::Result<AuthRequest, Str
                 Some("provider") => bombyx_tx::Party::Provider,
                 _ => return Err("role (customer|provider) required".into()),
             };
-            AuthRequest::Start { party }
+            let seq = match body.get("seq") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or("seq (integer) required")?),
+            };
+            let cum = opt_atoms(body, "cumulative")?;
+            let receipt = match (seq, cum) {
+                (None, None) => None,
+                (Some(s), Some(c)) => Some((s, c)),
+                _ => return Err("start receipt requires both seq and cumulative".into()),
+            };
+            AuthRequest::Start { party, receipt }
         }
         Some("dispute") => AuthRequest::Dispute { seq: req_u64(body, "seq")? },
-        _ => return Err("kind must be receipt, batch, close, start or dispute".into()),
+        _ => return Err("kind must be receipt, checkpoint, challenge, batch, close, start or dispute".into()),
     })
 }
 

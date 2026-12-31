@@ -13,4 +13,4 @@ pub use bombyx_channel::transport;
 pub use mempool::{Checked, Mempool, MempoolError};
 #[cfg(feature = "faults")]
 pub use node::Faults;
-pub use node::{BlockRaw, BlockRef, ChainTx, Config, EVENT_BACKLOG, NODE_STOPPED, Info, NodeEvent, NodeHandle, OrderList, MinedTemplate, OrderState, PeerInfo, PeerKind, PeersInfo, TxCheck, Voter, start, start_with};
+pub use node::{BlockRaw, BlockRef, ChainTx, Config, EVENT_BACKLOG, NODE_STOPPED, Info, Metrics, NodeEvent, NodeHandle, OrderList, MinedTemplate, OrderState, PeerInfo, PeerKind, PeersInfo, TxCheck, Voter, start, start_with};

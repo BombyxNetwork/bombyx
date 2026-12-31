@@ -19,12 +19,19 @@ use crate::client::Client;
 use crate::cli::{Conn, Task, connect, fetch_task, file, latest_receipt, meter, model_manifest, order_view, poll, run_model_streaming, submit_result};
 use crate::pricing::Pricer;
 
+pub const DEFAULT_MIN_CHALLENGE_BLOCKS: u32 = 120;
+pub const DEFAULT_MAX_REVIEW_BLOCKS: u32 = 1_440;
+pub const DEFAULT_MAX_ARB_BLOCKS: u32 = 2_880;
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub arbitrators: Vec<Address>,
     pub max_budget: Amount,
     pub max_bond_ratio_permille: u32,
     pub max_bond_total: Amount,
+    pub min_challenge_blocks: u32,
+    pub max_review_blocks: u32,
+    pub max_arb_blocks: u32,
 }
 
 pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms, committed: Amount) -> Result<()> {
@@ -37,8 +44,14 @@ pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms,
     if !p.arbitrators.contains(&t.arbitrator) {
         return Err(format!("arbitrator {} is not on the --arbitrator list", t.arbitrator.0));
     }
+    if t.budget == Amount::ZERO {
+        return Err("budget must be positive".into());
+    }
     if t.budget > p.max_budget {
         return Err(format!("budget {} exceeds --max-budget {}", t.budget.atoms(), p.max_budget.atoms()));
+    }
+    if t.max_penalty > t.bond_required {
+        return Err(format!("max_penalty {} exceeds bond_required {}", t.max_penalty.atoms(), t.bond_required.atoms()));
     }
     if u128::from(t.bond_required.atoms()) * 1000 > u128::from(t.budget.atoms()) * u128::from(p.max_bond_ratio_permille) {
         return Err(format!("bond {} is more than {}‰ of budget {}", t.bond_required.atoms(), p.max_bond_ratio_permille, t.budget.atoms()));
@@ -46,6 +59,15 @@ pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms,
     let total = committed.checked_add(t.bond_required).map_err(|e| e.to_string())?;
     if total > p.max_bond_total {
         return Err(format!("committed bonds {} + {} would exceed --max-bond-total {}", committed.atoms(), t.bond_required.atoms(), p.max_bond_total.atoms()));
+    }
+    if t.challenge_blocks < p.min_challenge_blocks {
+        return Err(format!("challenge_blocks {} is below --min-challenge-blocks {}", t.challenge_blocks, p.min_challenge_blocks));
+    }
+    if t.review_blocks > p.max_review_blocks {
+        return Err(format!("review_blocks {} exceeds --max-review-blocks {}", t.review_blocks, p.max_review_blocks));
+    }
+    if t.arb_blocks > p.max_arb_blocks {
+        return Err(format!("arb_blocks {} exceeds --max-arb-blocks {}", t.arb_blocks, p.max_arb_blocks));
     }
     Ok(())
 }
@@ -84,9 +106,21 @@ pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
                 std::fs::rename(&p, &done).map_err(|e| format!("rename {}: {e}", p.display()))?;
             }
             TxCheck::Missing => {
-                add(&mut c.bonds, e.terms.bond_required)?;
-                let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
-                c.reserved.extend(mine);
+                // Expire unbroadcast .accepted drafts older than PROPOSAL_TTL_SECS so a non-broadcasting customer
+                // cannot permanently exhaust --max-bond-total or lock the provider's spendable UTXOs.
+                let stale = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() >= crate::store::PROPOSAL_TTL_SECS);
+                if stale {
+                    let expired = p.with_extension("accepted.expired");
+                    std::fs::rename(&p, &expired).map_err(|e| format!("rename {}: {e}", p.display()))?;
+                } else {
+                    add(&mut c.bonds, e.terms.bond_required)?;
+                    let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
+                    c.reserved.extend(mine);
+                }
             }
             TxCheck::Mempool => add(&mut c.bonds, e.terms.bond_required)?,
             TxCheck::Confirmed { .. } => {
@@ -116,8 +150,22 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
         }
         let terms = d.escrow()?.terms;
         let held = committed(rpc, &conn.dir, &me)?;
+        let in_sum = d.spent.iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
+        let out_sum = d.tx.outputs().iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
+        let funded_ok = matches!((in_sum, out_sum), (Ok(i), Ok(o)) if i >= o);
+        if !funded_ok {
+            eprintln!("[provider] skip proposal {o}: customer inputs do not cover outputs");
+            let _ = c.call("DELETE", &format!("/v1/proposals/{o}"), b"");
+            rejected.insert(o);
+            continue;
+        }
         if let Err(why) = check_policy(p, &me, &c.service, &terms, held.bonds) {
             eprintln!("[provider] skip proposal {o}: {why}");
+            // Delete permanently invalid proposals from the inbox so spam cannot wedge it for 24h;
+            // keep proposals that only hit the transient --max-bond-total capacity cap.
+            if !why.contains("--max-bond-total") {
+                let _ = c.call("DELETE", &format!("/v1/proposals/{o}"), b"");
+            }
             rejected.insert(o);
             continue;
         }
@@ -223,11 +271,26 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
     if seq <= close.seq || receipt.cumulative <= close.cumulative {
         return Ok(None);
     }
-    if e.pending.is_some() {
-        return Err(format!("close of {order} under-reports receipt {seq}, but batch {} is pending on chain", e.pending.map_or(0, |p| p.seq)));
+    if let Some(p) = e.pending {
+        let expirable = match p.arb_deadline {
+            None => st.mining_height >= p.review_deadline,
+            Some(d) => st.mining_height >= d,
+        };
+        if expirable {
+            let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &OrderAction::Expire, None)?;
+            let id = submit_tx(rpc, &tx)?;
+            println!("expired pending batch {} on closing order {order}, txid {id}", p.seq);
+            return Ok(Some(id));
+        }
+        return Err(format!("close of {order} under-reports receipt {seq}, but batch {} is pending on chain", p.seq));
     }
     let cumulative = receipt.cumulative;
-    let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &OrderAction::Challenge { receipt }, None)?;
+    let prov = c.signer.sign_auth(
+        &c.chain,
+        *order,
+        bombyx_wallet::auth::AuthRequest::Challenge { seq, cumulative },
+    )?;
+    let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &OrderAction::Challenge { receipt, provider: prov.auth }, None)?;
     let id = submit_tx(rpc, &tx)?;
     println!("challenged {order}: close at {} (seq {}) raised to {} with receipt {seq}, txid {id}", close.cumulative.atoms(), close.seq, cumulative.atoms());
     Ok(Some(id))
@@ -504,7 +567,15 @@ mod tests {
         }
     }
     fn policy() -> Policy {
-        Policy { arbitrators: vec![a(5)], max_budget: amt(1_000), max_bond_ratio_permille: 200, max_bond_total: amt(500) }
+        Policy {
+            arbitrators: vec![a(5)],
+            max_budget: amt(1_000),
+            max_bond_ratio_permille: 200,
+            max_bond_total: amt(500),
+            min_challenge_blocks: 5,
+            max_review_blocks: 10,
+            max_arb_blocks: 10,
+        }
     }
 
     #[test]
@@ -520,6 +591,12 @@ mod tests {
         assert!(check_policy(&p, &me, &gw, &t2, Amount::ZERO).unwrap_err().contains("max-budget"));
         let t2 = OrderTerms { bond_required: amt(201), ..t };
         assert!(check_policy(&p, &me, &gw, &t2, Amount::ZERO).unwrap_err().contains("‰"));
+        let t2 = OrderTerms { challenge_blocks: 4, ..t };
+        assert!(check_policy(&p, &me, &gw, &t2, Amount::ZERO).unwrap_err().contains("min-challenge-blocks"));
+        let t2 = OrderTerms { review_blocks: 11, ..t };
+        assert!(check_policy(&p, &me, &gw, &t2, Amount::ZERO).unwrap_err().contains("max-review-blocks"));
+        let t2 = OrderTerms { arb_blocks: 11, ..t };
+        assert!(check_policy(&p, &me, &gw, &t2, Amount::ZERO).unwrap_err().contains("max-arb-blocks"));
         let big = Amount::from_atoms(bombyx_primitives::amount::MAX_AMOUNT).unwrap();
         let p2 = Policy { max_budget: big, max_bond_total: big, max_bond_ratio_permille: 1000, ..policy() };
         check_policy(&p2, &me, &gw, &OrderTerms { budget: big, bond_required: big, ..t }, Amount::ZERO).unwrap();

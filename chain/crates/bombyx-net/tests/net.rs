@@ -497,3 +497,107 @@ fn operator_ban_disconnects_and_unban_allows_reconnect() {
     assert!(!a.unban("127.0.0.1".parse().unwrap()));
     wait("reconnect after unban", || a.info().unwrap().peers == 1);
 }
+
+#[test]
+fn non_member_participation_vote_bans_peer() {
+    let p = ConsensusParams { genesis_timestamp: unix() - 2_000, ..testkit::committee_params() };
+    let epoch_len = p.ledger.epoch_len;
+    let committee_epoch = (p.ledger.committee_size - 1).div_ceil(epoch_len);
+    let src = Src::new(p);
+    while src.c.tip().unwrap().1.mining_height < (committee_epoch + 1) * epoch_len + 1 {
+        src.extend(&addr(&kp(9)), vec![]);
+    }
+    src.fresh(false, vec![]);
+    let sample_epoch = committee_epoch;
+    let sample_slot = src.c.sample_slot(sample_epoch).unwrap().expect("sampled participation slot");
+    let (committee, _) = src.c.mined_at(committee_epoch * epoch_len).unwrap().expect("committee");
+    assert!(src.c.committee_seats(&committee, committee_epoch).unwrap().is_some());
+    let (tip_id, _) = src.c.tip().unwrap();
+    let n = node(src.replay(), vec![]);
+    let mut r = Raw::to(&n);
+    wait("connected", || n.info().unwrap().peers == 1);
+    assert!(n.info().unwrap().synced);
+
+    // Non-member key (not in committee) sends a vote targeting the sampled participation slot.
+    let stranger = bombyx_crypto::VoteKeypair::from_seed(&[0xAB; 32]);
+    let link = bombyx_consensus::Link {
+        epoch: committee_epoch,
+        committee,
+        source: tip_id,
+        source_slot: sample_slot.saturating_sub(1),
+        target: tip_id,
+        target_slot: sample_slot,
+    };
+    let v = Vote {
+        link,
+        key: stranger.public_key().key_id(),
+        sig: stranger.sign_deterministic(&link.vote_msg(&src.c.params().chain_id)),
+    };
+    r.send(&Message::Vote(v.encode())).unwrap();
+    wait("non-member peer banned", || !n.banned().is_empty());
+    assert_eq!(n.info().unwrap().peers, 0);
+}
+
+#[test]
+fn non_member_vote_evidence_bans_peer() {
+    let p = ConsensusParams { genesis_timestamp: unix() - 2_000, ..testkit::committee_params() };
+    let epoch_len = p.ledger.epoch_len;
+    let src = Src::new(p);
+    // Mine block 1 with a distinct vote key so it is known in VOTEPK, then mine enough blocks with voter()
+    // so that epoch 3's committee (heights 3..=6) excludes the distinct key.
+    let outsider = bombyx_crypto::VoteKeypair::from_seed(&[0xCD; 32]);
+    let tip0 = testkit::tip_pos(&src.c);
+    let m1 = testkit::mine_m_at(&src.c, &tip0.id, &tip0.last_m, &addr(&kp(9)), 0, &outsider);
+    let slot1 = testkit::slot_after(&tip0, std::slice::from_ref(&m1));
+    let b1 = src.at_slot(slot1, vec![m1], vec![], &outsider);
+    src.c.accept_tblock(&b1, NOW).unwrap();
+    let committee_epoch = 3u64;
+    while src.c.tip().unwrap().1.mining_height < committee_epoch * epoch_len {
+        src.extend(&addr(&kp(9)), vec![]);
+    }
+    src.fresh(false, vec![]);
+    let (committee, _) = src.c.mined_at(committee_epoch * epoch_len).unwrap().expect("committee");
+    let seats = src.c.committee_seats(&committee, committee_epoch).unwrap().expect("committee seats");
+    assert!(!seats.contains_key(&outsider.public_key().key_id()));
+    assert!(src.c.vote_pk(&outsider.public_key().key_id()).unwrap().is_some());
+
+    let (tip_id, _) = src.c.tip().unwrap();
+    let n = node(src.replay(), vec![]);
+    let mut r = Raw::to(&n);
+    wait("connected", || n.info().unwrap().peers == 1);
+
+    let l1 = bombyx_consensus::Link { epoch: committee_epoch, committee, source: tip_id, source_slot: 1, target: tip_id, target_slot: 2 };
+    let l2 = bombyx_consensus::Link { epoch: committee_epoch, committee, source: tip_id, source_slot: 1, target: Hash48([0x42; 48]), target_slot: 2 };
+    let v1 = Vote { link: l1, key: outsider.public_key().key_id(), sig: outsider.sign_deterministic(&l1.vote_msg(&src.c.params().chain_id)) };
+    let v2 = Vote { link: l2, key: outsider.public_key().key_id(), sig: outsider.sign_deterministic(&l2.vote_msg(&src.c.params().chain_id)) };
+    let ev = if v1.encode() < v2.encode() { bombyx_consensus::Evidence::Votes(v1, v2) } else { bombyx_consensus::Evidence::Votes(v2, v1) };
+    r.send(&Message::Evidence(ev.encode())).unwrap();
+    wait("non-member evidence peer banned", || !n.banned().is_empty());
+    assert_eq!(n.info().unwrap().peers, 0);
+}
+
+#[test]
+fn fake_compact_block_does_not_block_honest_compact() {
+    let p = ConsensusParams { genesis_timestamp: unix() - 2_000, ..params() };
+    let src = Src::new(p);
+    src.extend(&addr(&kp(9)), vec![]);
+    let n = node(src.replay(), vec![]);
+    let mut evil = Raw::to(&n);
+    let mut honest = Raw::to(&n);
+    wait("two peers connected", || n.info().unwrap().peers == 2);
+
+    // Produce a fresh honest block.
+    let b = src.empty_t();
+    let id = b.id();
+    let honest_compact = bombyx_consensus::CompactTBlock::of(&b);
+
+    // Attacker sends a fake compact copy first with one made-up tx id, stalling GetBlockTxn.
+    let mut fake = honest_compact.clone();
+    fake.txs.push(Hash48([0xFE; 48]));
+    evil.send(&Message::Compact(fake.encode())).unwrap();
+    evil.recv_until(|m| matches!(m, Message::GetBlockTxn { id: got, .. } if *got == id)).unwrap();
+
+    // Honest peer sends the real compact block immediately after; victim must accept it without waiting for evil's timeout.
+    honest.send(&Message::Compact(honest_compact.encode())).unwrap();
+    wait("victim accepted honest compact despite evil parked copy", || n.info().unwrap().tip == id);
+}

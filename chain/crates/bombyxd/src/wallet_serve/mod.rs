@@ -662,8 +662,12 @@ fn read_request(s: &TcpStream) -> Result<Request> {
     if len > if LARGE_BODY_PATHS.contains(&path.as_str()) { MAX_DEPLOY_BODY } else { MAX_BODY } {
         return Err("body too large".into());
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).map_err(|e| e.to_string())?;
+    // Read incrementally instead of pre-allocating full Content-Length before bytes arrive.
+    let mut body = Vec::with_capacity(len.min(4096));
+    r.take(len as u64).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    if body.len() != len {
+        return Err("truncated request body".into());
+    }
     Ok(Request { method, path, host, origin, auth, content_type: ctype, body })
 }
 
@@ -695,6 +699,9 @@ fn write_response(mut s: &TcpStream, r: &Response) {
 }
 
 pub fn serve(l: TcpListener, srv: Arc<WalletServer>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MAX_CONNS: usize = 32;
+    let active = Arc::new(AtomicUsize::new(0));
     let w = Arc::downgrade(&srv);
     std::thread::spawn(move || {
         while let Some(s) = w.upgrade() {
@@ -704,13 +711,21 @@ pub fn serve(l: TcpListener, srv: Arc<WalletServer>) {
         }
     });
     for s in l.incoming().flatten() {
-        let srv = srv.clone();
+        let cur = active.fetch_add(1, Ordering::AcqRel);
+        if cur >= MAX_CONNS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            write_response(&s, &err(503, "wallet server busy"));
+            continue;
+        }
+        let (srv, active) = (srv.clone(), active.clone());
         std::thread::spawn(move || {
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
             match read_request(&s) {
                 Ok(req) => write_response(&s, &srv.handle(&req)),
                 Err(e) => write_response(&s, &err(400, e)),
             }
+            active.fetch_sub(1, Ordering::AcqRel);
         });
     }
 }
@@ -965,7 +980,8 @@ mod tests {
         assert_eq!(t.call("POST", &path("prepare"), Some(json!({"kind": "receipt", "seq": 3, "cumulative": 5}))).0, 400);
         let (_, cl) = t.call("POST", &path("prepare"), Some(json!({"kind": "close", "cumulative": "1500"})));
         let ra = bombyx_wallet::auth::AuthFile::decode(&bombyx_wallet::auth::sign(&chain, &cust, oid, bombyx_wallet::auth::AuthRequest::Receipt { seq: 2, cumulative: Amount::from_atoms(1500).unwrap() }).unwrap().encode()).unwrap();
-        let ck = bombyx_tx::OrderAction::Checkpoint { receipt: ra.receipt().unwrap() };
+        let pa_cp = bombyx_wallet::auth::sign(&chain, &prov, oid, bombyx_wallet::auth::AuthRequest::Checkpoint { seq: 2, cumulative: Amount::from_atoms(1500).unwrap() }).unwrap();
+        let ck = bombyx_tx::OrderAction::Checkpoint { receipt: ra.receipt().unwrap(), provider: pa_cp.auth };
         let (tx, _, _) = bombyx_wallet::action::build_action(&t.rpc, &chain, t.srv.params.dev_fund, &oid, &ck, None).unwrap();
         submit_tx(&t.rpc, &tx).unwrap();
         t.mine_to(pa);

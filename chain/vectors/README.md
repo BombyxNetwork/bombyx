@@ -41,10 +41,10 @@ Terms    = {customer, provider, gateway, arbitrator, budget, bond_required, disp
             challenge_blocks, review_blocks, arb_blocks}
 Auth     = {policy:hex, signature:hex}
 Receipt  = {seq, cumulative, auth:Auth}
-Action   = {type:"checkpoint", receipt}
+Action   = {type:"checkpoint", receipt, provider:Auth}
          | {type:"coop_close", cumulative, customer:Auth, provider:Auth}
          | {type:"start_close", initiator:"customer"|"provider", auth, receipt:Receipt|null, anchor}
-         | {type:"challenge", receipt}
+         | {type:"challenge", receipt, provider:Auth}
          | {type:"finalize"}
          | {type:"deliver", batch:{seq, cumulative, price, deliver_by, input_commitment, auth},
             result_commitment, gateway:Auth, receipt:Receipt|null, anchor}

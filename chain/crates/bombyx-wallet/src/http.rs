@@ -86,37 +86,54 @@ impl std::str::FromStr for Endpoint {
     type Err = String;
     fn from_str(s: &str) -> Result<Self> {
         let parse = |a: &str| resolve(a).map_err(|e| format!("endpoint {e}"));
-        Ok(match s.strip_prefix(PLAIN_PREFIX) {
-            Some(a) => Self::Plain(parse(a)?),
-            None => parse(s)?.into(),
-        })
+        if let Some(a) = s.strip_prefix(PLAIN_PREFIX) {
+            return Ok(Self::Plain(parse(a)?));
+        }
+        // Support explicit identity pinning via `<64-hex-address>@<host:port>`.
+        if let Some((id_hex, hostport)) = s.split_once('@') {
+            let expect = crate::parse_address_hex(id_hex).map_err(|e| format!("endpoint identity {e}"))?;
+            return Ok(Self::Secure { addr: parse(hostport)?, expect: Some(expect) });
+        }
+        Ok(parse(s)?.into())
     }
 }
 
 impl std::fmt::Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Secure { addr, .. } => write!(f, "{addr}"),
+            Self::Secure { addr, expect: Some(a) } => write!(f, "{}@{addr}", a.0),
+            Self::Secure { addr, expect: None } => write!(f, "{addr}"),
             Self::Plain(addr) => write!(f, "{PLAIN_PREFIX}{addr}"),
         }
     }
 }
 
-pub fn http(ep: impl Into<Endpoint>, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Response> {
+pub fn http_peer(
+    ep: impl Into<Endpoint>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Result<(Response, Option<Address>)> {
     let ep = ep.into();
     let addr = ep.addr();
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("connect {addr}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
     tcp.set_write_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
     match ep {
-        Endpoint::Plain(_) => exchange(tcp, addr, method, path, headers, body),
+        Endpoint::Plain(_) => Ok((exchange(tcp, addr, method, path, headers, body)?, None)),
         Endpoint::Secure { expect, .. } => {
             let mut s = SecureStream::connect(tcp, expect).map_err(|e| format!("secure channel {addr}: {e}"))?;
+            let peer = s.peer;
             let r = exchange(&mut s, addr, method, path, headers, body)?;
             let _ = s.close();
-            Ok(r)
+            Ok((r, Some(peer)))
         }
     }
+}
+
+pub fn http(ep: impl Into<Endpoint>, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Response> {
+    http_peer(ep, method, path, headers, body).map(|(r, _)| r)
 }
 
 fn exchange(mut s: impl Read + Write, addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Response> {
@@ -225,6 +242,10 @@ mod tests {
         for bad in ["localhost", "name.invalid:1", "plain://", ":1"] {
             assert!(bad.parse::<Endpoint>().is_err(), "{bad}");
         }
+        let svc = Address(bombyx_primitives::Hash32([0x5a; 32]));
+        let pinned = format!("{}@127.0.0.1:18470", hex::encode(svc.0.as_bytes())).parse::<Endpoint>().unwrap();
+        assert_eq!(pinned, Endpoint::Secure { addr: local, expect: Some(svc) });
+        assert!("nothex@127.0.0.1:18470".parse::<Endpoint>().is_err());
     }
 
     #[test]

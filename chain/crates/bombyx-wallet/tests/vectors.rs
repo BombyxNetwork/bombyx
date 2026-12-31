@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use bombyx_crypto::{Address, Keypair, NetClass, SpendPolicy};
 use bombyx_primitives::{Amount, Hash32, Hash48, domain, tagged_hash, tagged_hash32};
-use bombyx_tx::order::{self, avail_msg, batch_msg, close_msg, dispute_msg, receipt_msg, ruling_msg, start_msg};
+use bombyx_tx::order::{
+    self, avail_msg, batch_msg, challenge_msg, checkpoint_msg, close_msg, deliver_msg, dispute_msg, receipt_msg,
+    ruling_msg, start_msg,
+};
 use bombyx_tx::{
     AccountMeta, Authorization, BatchAuth, BondLock, CallBody, ChainId, Closing, Deposit, EscrowLock, Lock, OrderAction,
     OrderTerms, OutPoint, Party, Pending, Receipt, TimedLock, Transaction, TxIn, TxOut, Witness, sighash,
@@ -117,7 +120,9 @@ fn party(p: Party) -> &'static str {
 }
 fn action_json(a: &OrderAction) -> Value {
     match a {
-        OrderAction::Checkpoint { receipt } => json!({"type": "checkpoint", "receipt": receipt_json(receipt)}),
+        OrderAction::Checkpoint { receipt, provider } => {
+            json!({"type": "checkpoint", "receipt": receipt_json(receipt), "provider": auth_json(provider)})
+        }
         OrderAction::CoopClose { cumulative, customer, provider } => json!({
             "type": "coop_close", "cumulative": am(*cumulative), "customer": auth_json(customer), "provider": auth_json(provider),
         }),
@@ -125,15 +130,17 @@ fn action_json(a: &OrderAction) -> Value {
             "type": "start_close", "initiator": party(*initiator), "auth": auth_json(auth),
             "receipt": receipt.as_ref().map(receipt_json), "anchor": n64(*anchor),
         }),
-        OrderAction::Challenge { receipt } => json!({"type": "challenge", "receipt": receipt_json(receipt)}),
+        OrderAction::Challenge { receipt, provider } => {
+            json!({"type": "challenge", "receipt": receipt_json(receipt), "provider": auth_json(provider)})
+        }
         OrderAction::Finalize => json!({"type": "finalize"}),
-        OrderAction::Deliver { batch, result_commitment, gateway, receipt, anchor } => json!({
+        OrderAction::Deliver { batch, result_commitment, gateway, provider, receipt, anchor } => json!({
             "type": "deliver",
             "batch": {
                 "seq": n64(batch.seq), "cumulative": am(batch.cumulative), "price": am(batch.price),
                 "deliver_by": n64(batch.deliver_by), "input_commitment": hs(&batch.input_commitment), "auth": auth_json(&batch.auth),
             },
-            "result_commitment": hs(result_commitment), "gateway": auth_json(gateway),
+            "result_commitment": hs(result_commitment), "gateway": auth_json(gateway), "provider": auth_json(provider),
             "receipt": receipt.as_ref().map(receipt_json), "anchor": n64(*anchor),
         }),
         OrderAction::Dispute { auth, anchor } => json!({"type": "dispute", "auth": auth_json(auth), "anchor": n64(*anchor)}),
@@ -320,7 +327,14 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
         auth: det_auth(a, &batch_msg(&chain, &oid, 6, amt(400_000_000), amt(100_000_000), 10_050, &h(0x61))),
     };
     let actions: Vec<(&'static str, &'static str, OrderAction)> = vec![
-        ("order_checkpoint", "Checkpoint with a customer receipt, one funding input", OrderAction::Checkpoint { receipt: rc(5, 300_000_000) }),
+        (
+            "order_checkpoint",
+            "Checkpoint with a customer receipt and provider authorization, one funding input",
+            OrderAction::Checkpoint {
+                receipt: rc(5, 300_000_000),
+                provider: det_auth(b, &checkpoint_msg(&chain, &oid, 5, amt(300_000_000))),
+            },
+        ),
         (
             "order_coop_close",
             "CoopClose signed by both parties",
@@ -333,14 +347,31 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
         (
             "order_start_close",
             "StartClose by the provider with its latest receipt",
-            OrderAction::StartClose { initiator: Party::Provider, auth: det_auth(b, &start_msg(&chain, &oid)), receipt: Some(rc(5, 300_000_000)), anchor: 10_000 },
+            OrderAction::StartClose {
+                initiator: Party::Provider,
+                auth: det_auth(b, &start_msg(&chain, &oid, Some((5, amt(300_000_000))))),
+                receipt: Some(rc(5, 300_000_000)),
+                anchor: 10_000,
+            },
         ),
         (
             "order_start_close_no_receipt",
             "StartClose by the customer without a receipt",
-            OrderAction::StartClose { initiator: Party::Customer, auth: det_auth(a, &start_msg(&chain, &oid)), receipt: None, anchor: 10_001 },
+            OrderAction::StartClose {
+                initiator: Party::Customer,
+                auth: det_auth(a, &start_msg(&chain, &oid, None)),
+                receipt: None,
+                anchor: 10_001,
+            },
         ),
-        ("order_challenge", "Challenge with a higher receipt", OrderAction::Challenge { receipt: rc(7, 350_000_000) }),
+        (
+            "order_challenge",
+            "Challenge with a higher receipt and provider authorization",
+            OrderAction::Challenge {
+                receipt: rc(7, 350_000_000),
+                provider: det_auth(b, &challenge_msg(&chain, &oid, 7, amt(350_000_000))),
+            },
+        ),
         ("order_finalize", "Finalize after the challenge period", OrderAction::Finalize),
         (
             "order_deliver",
@@ -349,6 +380,10 @@ fn tx_cases(k: &Keys) -> Vec<Case> {
                 batch: batch.clone(),
                 result_commitment: h(0x62),
                 gateway: det_auth(&k.gateway, &avail_msg(&chain, &oid, 6, &h(0x62))),
+                provider: det_auth(
+                    b,
+                    &deliver_msg(&chain, &oid, 6, amt(400_000_000), amt(100_000_000), 10_050, &h(0x61), &h(0x62), Some((5, amt(300_000_000)))),
+                ),
                 receipt: Some(rc(5, 300_000_000)),
                 anchor: 10_000,
             },
@@ -650,11 +685,16 @@ fn auth_file(k: &Keys) -> Value {
     let reqs = vec![
         AuthRequest::Receipt { seq: 5, cumulative: amt(300_000_000) },
         AuthRequest::Receipt { seq: u64::MAX, cumulative: amt(1_000_000_000) },
+        AuthRequest::Checkpoint { seq: 5, cumulative: amt(300_000_000) },
+        AuthRequest::Challenge { seq: 7, cumulative: amt(350_000_000) },
         AuthRequest::Batch { seq: 6, cumulative: amt(400_000_000), price: amt(100_000_000), deliver_by: 10_050, input: h(0x61) },
         AuthRequest::Close { cumulative: amt(320_000_000) },
-        AuthRequest::Start { party: Party::Customer },
-        AuthRequest::Start { party: Party::Provider },
+        AuthRequest::Start { party: Party::Customer, receipt: None },
+        AuthRequest::Start { party: Party::Provider, receipt: None },
+        AuthRequest::Start { party: Party::Provider, receipt: Some((5, amt(300_000_000))) },
         AuthRequest::Avail { seq: 6, result: h(0x62) },
+        AuthRequest::Deliver { seq: 6, cumulative: amt(400_000_000), price: amt(100_000_000), deliver_by: 10_050, input: h(0x61), result: h(0x62), receipt: None },
+        AuthRequest::Deliver { seq: 6, cumulative: amt(400_000_000), price: amt(100_000_000), deliver_by: 10_050, input: h(0x61), result: h(0x62), receipt: Some((5, amt(300_000_000))) },
         AuthRequest::Dispute { seq: 6 },
         AuthRequest::Ruling { seq: 6, for_provider: false, penalty: amt(50_000_000) },
         AuthRequest::Ruling { seq: 6, for_provider: true, penalty: Amount::ZERO },

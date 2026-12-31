@@ -1,13 +1,16 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
 use axum::http::Uri;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use bombyx_channel::server::{IpRateLimiter, forwarded_client_ip, rate_limit_ip};
 use bombyx_crypto::Address;
 use bombyx_primitives::{Amount, U256};
 use bombyx_prover::Outcome;
@@ -55,7 +58,15 @@ pub struct App {
     replay: ReplayGuard,
     by_ip: Limiter<IpAddr>,
     web_by_ip: Limiter<IpAddr>,
+    job_by_ip: IpRateLimiter,
+    read_by_ip: IpRateLimiter,
+    read_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
+    web_by_miner: Limiter<Address>,
+    shares_accepted: AtomicU64,
+    shares_rejected: AtomicU64,
+    blocks_found: AtomicU64,
+    rate_limited: AtomicU64,
 }
 
 impl App {
@@ -73,7 +84,15 @@ impl App {
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
             by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
             web_by_ip: Limiter::new(wl.rate, wl.burst),
+            job_by_ip: IpRateLimiter::new(120, 60),
+            read_by_ip: IpRateLimiter::new(120, 60),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             by_miner: Limiter::new(l.rate, l.burst),
+            web_by_miner: Limiter::new(wl.rate.saturating_mul(2), wl.burst.saturating_mul(2)),
+            shares_accepted: AtomicU64::new(0),
+            shares_rejected: AtomicU64::new(0),
+            blocks_found: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
         })
     }
 }
@@ -92,6 +111,7 @@ async fn method_not_allowed() -> Response {
 
 pub fn router(app: Arc<App>) -> Router {
     read_routes(Router::new())
+        .layer(middleware::from_fn_with_state(app.clone(), main_read_limit))
         .route("/v1/job", get(job))
         .route("/v1/share", post(share))
         .fallback(not_found)
@@ -100,17 +120,78 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+async fn main_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    if req.method() == Method::GET {
+        let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+        let ip = forwarded_client_ip(req.headers(), peer).or_else(|| peer.map(rate_limit_ip));
+        if let Some(ip) = ip
+            && !ip.is_loopback()
+            && !app.read_by_ip.allow(ip)
+        {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return fail(StatusCode::TOO_MANY_REQUESTS, "too many requests from this IP");
+        }
+        let Ok(_permit) = app.read_slots.clone().try_acquire_owned() else {
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "pool read endpoint busy");
+        };
+        return next.run(req).await;
+    }
+    next.run(req).await
+}
+
+async fn public_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    if req.method() == Method::GET {
+        let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+        if let Some(ip) = forwarded_client_ip(req.headers(), peer)
+            && !app.read_by_ip.allow(ip)
+        {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return fail(StatusCode::TOO_MANY_REQUESTS, "too many requests from this IP");
+        }
+    }
+    next.run(req).await
+}
+
+async fn metrics(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
+    if headers.contains_key("x-bombyx-ip") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    blocking(move || {
+        use std::fmt::Write as _;
+        let (miners, recent) = match app.pool.store.pool_hashrate(now()) {
+            Ok((m, s, _, _)) => (m, s),
+            Err(_) => (0, 0),
+        };
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(out, "bombyx_pool_shares_accepted_total {}", app.shares_accepted.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_pool_shares_rejected_total {}", app.shares_rejected.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_pool_blocks_found_total {}", app.blocks_found.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_pool_rate_limited_total {}", app.rate_limited.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_pool_miners_window {miners}");
+        let _ = writeln!(out, "bombyx_pool_shares_window_native {recent}");
+        ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
+    })
+    .await
+}
+
 pub fn public_router(app: Arc<App>) -> Router {
-    read_routes(Router::new()).fallback(not_found).method_not_allowed_fallback(method_not_allowed).with_state(app)
+    read_routes(Router::new())
+        .route("/metrics", get(metrics))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(app.clone(), public_read_limit))
+        .with_state(app)
 }
 
 pub fn public_mining_router(app: Arc<App>) -> Router {
     read_routes(Router::new())
         .route("/v1/job", get(job).options(cors_preflight))
         .route("/v1/web-share", post(web_share).options(cors_preflight))
+        .route("/metrics", get(metrics))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_SHARE_BODY))
+        .layer(middleware::from_fn_with_state(app.clone(), public_read_limit))
         .with_state(app)
 }
 
@@ -218,7 +299,15 @@ fn job_params(query: Option<&str>, net: bombyx_crypto::NetClass) -> Result<Optio
     Ok(addr.map(|a| (a, worker.unwrap_or_else(|| WorkerName::parse("web").unwrap_or_default()))))
 }
 
-async fn job(State(app): State<Arc<App>>, uri: Uri) -> Response {
+async fn job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
+    let (parts, _) = req.into_parts();
+    if let Some(ip) = web_client_ip(&parts)
+        && !app.job_by_ip.allow(ip)
+    {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many job requests from this IP");
+    }
+    let uri = parts.uri;
     blocking(move || {
         let who = match job_params(uri.query(), app.pool.net) {
             Ok(v) => v,
@@ -250,18 +339,29 @@ fn worker_of(query: Option<&str>) -> Result<WorkerName, String> {
     Ok(w)
 }
 
-fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u64) -> Response {
-    match pool.submit_share(who, worker, body, t) {
+fn share_reply(app: &App, who: Address, worker: WorkerName, body: &[u8], t: u64, is_web: bool) -> Response {
+    let pool = &app.pool;
+    let res = if is_web {
+        pool.submit_web_share(who, worker, body, t)
+    } else {
+        pool.submit_share(who, worker, body, t)
+    };
+    match res {
         Ok(Ok(Accepted::Share { seq })) => {
+            app.shares_accepted.fetch_add(1, Ordering::Relaxed);
             let next_shift = pool.worker_shift(&who, &worker);
             ok(&json!({"result": "share", "seq": seq, "next_share_shift": next_shift}))
         }
         Ok(Ok(Accepted::BlockPending { seq, id })) => {
+            app.shares_accepted.fetch_add(1, Ordering::Relaxed);
+            app.blocks_found.fetch_add(1, Ordering::Relaxed);
             eprintln!("[pool] block candidate {id} from {} ({}) queued for proving (seq {seq})", who.0, worker.as_str());
             let next_shift = pool.worker_shift(&who, &worker);
             ok(&json!({"result": "share", "seq": seq, "proving_block": true, "block_id": id.to_string(), "next_share_shift": next_shift}))
         }
         Ok(Ok(Accepted::Block { seq, id, outcome })) => {
+            app.shares_accepted.fetch_add(1, Ordering::Relaxed);
+            app.blocks_found.fetch_add(1, Ordering::Relaxed);
             eprintln!("[pool] block {id} from {} ({}) -> {outcome:?}", who.0, worker.as_str());
             let next_shift = pool.worker_shift(&who, &worker);
             let mut v = json!({"result": "block", "seq": seq, "block_id": id.to_string(), "next_share_shift": next_shift});
@@ -272,27 +372,33 @@ fn share_reply(pool: &Pool, who: Address, worker: WorkerName, body: &[u8], t: u6
             ok(&v)
         }
         Ok(Ok(Accepted::BlockRejected { seq, reason })) => {
+            app.shares_rejected.fetch_add(1, Ordering::Relaxed);
             eprintln!("[pool] node rejected block from {}: {reason}", who.0);
             let next_shift = pool.worker_shift(&who, &worker);
             ok(&json!({"result": "block_rejected", "seq": seq, "reason": reason, "next_share_shift": next_shift}))
         }
-        Ok(Err(Reject::Invalid(m))) => fail(StatusCode::BAD_REQUEST, m),
-        Ok(Err(Reject::Duplicate)) => fail(StatusCode::CONFLICT, "duplicate share"),
-        Ok(Err(Reject::Stale)) => fail(StatusCode::CONFLICT, "stale job"),
+        Ok(Err(Reject::Invalid(m))) => {
+            app.shares_rejected.fetch_add(1, Ordering::Relaxed);
+            fail(StatusCode::BAD_REQUEST, m)
+        }
+        Ok(Err(Reject::Duplicate)) => {
+            app.shares_rejected.fetch_add(1, Ordering::Relaxed);
+            fail(StatusCode::CONFLICT, "duplicate share")
+        }
+        Ok(Err(Reject::Stale)) => {
+            app.shares_rejected.fetch_add(1, Ordering::Relaxed);
+            fail(StatusCode::CONFLICT, "stale job")
+        }
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
 fn web_client_ip(parts: &axum::http::request::Parts) -> Option<IpAddr> {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let trust_forwarded = peer.is_none_or(bombyx_channel::server::is_private);
-    if trust_forwarded
-        && let Some(raw) = parts.headers.get("x-bombyx-ip").and_then(|v| v.to_str().ok())
-        && let Ok(ip) = raw.trim().parse::<IpAddr>()
-    {
+    if let Some(ip) = forwarded_client_ip(&parts.headers, peer) {
         return Some(ip);
     }
-    peer
+    peer.map(rate_limit_ip)
 }
 
 fn web_params(query: Option<&str>, net: bombyx_crypto::NetClass) -> Result<(Address, WorkerName), String> {
@@ -314,6 +420,7 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
     if let Some(ip) = web_client_ip(&parts)
         && !app.web_by_ip.allow(&ip)
     {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
     }
     let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
@@ -325,9 +432,6 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
             Ok(v) => v,
             Err(e) => return fail(StatusCode::BAD_REQUEST, e),
         };
-        if !app.by_miner.allow(&who) {
-            return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
-        }
         match crate::pool::parse_share(&body) {
             Ok((_, cert)) if cert.version == bombyx_pouw::plain::SHARE_PLAIN => {}
             Ok(_) => return fail(StatusCode::BAD_REQUEST, "web-share requires plain share (0x8005)"),
@@ -335,7 +439,11 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
             Err(Reject::Duplicate) => return fail(StatusCode::CONFLICT, "duplicate share"),
             Err(Reject::Stale) => return fail(StatusCode::CONFLICT, "stale job"),
         }
-        share_reply(&app.pool, who, worker, &body, t)
+        if !app.web_by_miner.allow(&who) {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
+        }
+        share_reply(&app, who, worker, &body, t, true)
     })
     .await
 }
@@ -346,8 +454,9 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
     };
     if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>()
-        && !app.by_ip.allow(&peer.ip())
+        && !app.by_ip.allow(&rate_limit_ip(peer.ip()))
     {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
     }
     blocking(move || {
@@ -365,9 +474,10 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
         };
         if !app.by_miner.allow(&who) {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
         }
-        share_reply(p, who, worker, &body, t)
+        share_reply(&app, who, worker, &body, t, false)
     })
     .await
 }

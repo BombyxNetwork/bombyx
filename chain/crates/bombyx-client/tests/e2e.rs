@@ -118,7 +118,15 @@ impl World {
 
     fn provider_work(&self, cmd: String) {
         let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
-        let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
+        let policy = Policy {
+            arbitrators: vec![address_of(&kp(5))],
+            max_budget: bomx(10_000),
+            max_bond_ratio_permille: 500,
+            max_bond_total: bomx(1_000),
+            min_challenge_blocks: 1,
+            max_review_blocks: 21_600,
+            max_arb_blocks: 21_600,
+        };
         let opts = move || WorkOpts { cmd: cmd.clone(), models: Vec::new(), register_manifests: false, supports_forbid_plain: true, workers: 1, once: true, interval_ms: 10, heartbeat_secs: 30, accept: Some((rpc.clone(), policy.clone())), watch: Some((rpc.clone(), dev_fund)) };
         std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
@@ -134,7 +142,15 @@ impl World {
 
     fn provider_mode(&self, deliver: bool) {
         let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
-        let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
+        let policy = Policy {
+            arbitrators: vec![address_of(&kp(5))],
+            max_budget: bomx(10_000),
+            max_bond_ratio_permille: 500,
+            max_bond_total: bomx(1_000),
+            min_challenge_blocks: 1,
+            max_review_blocks: 21_600,
+            max_arb_blocks: 21_600,
+        };
         let mut rejected = std::collections::HashSet::new();
         let mut round = move || -> bombyx_wallet::Result<()> {
             auto_accept(&prov, &rpc, &policy, &mut rejected)?;
@@ -431,7 +447,15 @@ fn auto_receipt_splits_reuses_order_and_bills() {
         w.client(1).call("POST", "/v1/proposals", d.encode().as_bytes()).unwrap().json().unwrap();
     };
     post(2_000);
-    let policy = Policy { arbitrators: vec![address_of(&kp(5))], max_budget: bomx(10_000), max_bond_ratio_permille: 500, max_bond_total: bomx(1_000) };
+    let policy = Policy {
+        arbitrators: vec![address_of(&kp(5))],
+        max_budget: bomx(10_000),
+        max_bond_ratio_permille: 500,
+        max_bond_total: bomx(1_000),
+        min_challenge_blocks: 1,
+        max_review_blocks: 21_600,
+        max_arb_blocks: 21_600,
+    };
     let mut rejected = std::collections::HashSet::new();
     assert!(auto_accept(&w.prov, &w.rpc, &policy, &mut rejected).unwrap().is_empty());
     assert_eq!(rejected.len(), 1);
@@ -504,7 +528,7 @@ fn provider_timeout_then_unilateral_refund() {
     let st = state(&w.rpc, &oid).unwrap();
     let escrow_value = st.escrow.as_ref().unwrap().1.value.atoms();
     let bond_value = st.bond.as_ref().unwrap().1.value.atoms();
-    let start = bombyx_wallet::auth::sign(&w.p.chain_id, &kp(1), oid, bombyx_wallet::auth::AuthRequest::Start { party: bombyx_tx::Party::Customer }).unwrap();
+    let start = bombyx_wallet::auth::sign(&w.p.chain_id, &kp(1), oid, bombyx_wallet::auth::AuthRequest::Start { party: bombyx_tx::Party::Customer, receipt: None }).unwrap();
     let action = OrderAction::StartClose { initiator: bombyx_tx::Party::Customer, auth: start.auth, receipt: None, anchor: 0 };
     let (c0, p0) = (coins(&w, cust), coins(&w, prov));
     let (tx, _, miner1) = build_action(&w.rpc, &w.p.chain_id, w.p.dev_fund, &oid, &action, None).unwrap();
@@ -628,7 +652,7 @@ fn provider_challenges_an_under_reported_close() {
     let e = escrow(&w, &oid).unwrap();
     assert_eq!((e.settled, e.closing), (Amount::ZERO, None), "the receipt is held off chain");
 
-    let start = bombyx_wallet::auth::sign(&w.p.chain_id, &kp(1), oid, bombyx_wallet::auth::AuthRequest::Start { party: bombyx_tx::Party::Customer }).unwrap();
+    let start = bombyx_wallet::auth::sign(&w.p.chain_id, &kp(1), oid, bombyx_wallet::auth::AuthRequest::Start { party: bombyx_tx::Party::Customer, receipt: None }).unwrap();
     let action = OrderAction::StartClose { initiator: bombyx_tx::Party::Customer, auth: start.auth, receipt: None, anchor: 0 };
     let (tx, _, _) = build_action(&w.rpc, &w.p.chain_id, w.p.dev_fund, &oid, &action, None).unwrap();
     submit_tx(&w.rpc, &tx).unwrap();
@@ -727,11 +751,30 @@ fn manual_accept_then_dispute_goes_on_chain() {
     let rp = gcli::fetch_receipt(&w.prov, &oid, 1).unwrap();
     let load = |p: &Path, kind| AuthFile::load(p, kind, &oid).unwrap();
     let a = load(&avail, "avail");
+    let batch = load(&gcli::file(&w.prov, &oid, 2, "batch"), "batch").batch().unwrap();
+    let result_commitment = a.hash("result").unwrap();
+    let rc = load(&rp, "receipt").receipt().unwrap();
+    let prov_auth = bombyx_wallet::auth::sign(
+        &w.p.chain_id,
+        &kp(2),
+        oid,
+        bombyx_wallet::auth::AuthRequest::Deliver {
+            seq: batch.seq,
+            cumulative: batch.cumulative,
+            price: batch.price,
+            deliver_by: batch.deliver_by,
+            input: batch.input_commitment,
+            result: result_commitment,
+            receipt: Some((rc.seq, rc.cumulative)),
+        },
+    )
+    .unwrap();
     let action = OrderAction::Deliver {
-        batch: load(&gcli::file(&w.prov, &oid, 2, "batch"), "batch").batch().unwrap(),
-        result_commitment: a.hash("result").unwrap(),
+        batch,
+        result_commitment,
         gateway: a.auth,
-        receipt: Some(load(&rp, "receipt").receipt().unwrap()),
+        provider: prov_auth.auth,
+        receipt: Some(rc),
         anchor: 0,
     };
     let (tx, _, _) = build_action(&w.rpc, &w.p.chain_id, w.p.dev_fund, &oid, &action, None).unwrap();

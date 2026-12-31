@@ -77,10 +77,14 @@ fn allow(r: &mut Response, origin: &str) {
     r.headers_mut().append(header::VARY, HeaderValue::from_static("origin"));
 }
 
-async fn guard(State(b): State<Arc<Bridge>>, req: Request, next: Next) -> Response {
+async fn guard(State((b, allowed_host)): State<(Arc<Bridge>, Option<String>)>, req: Request, next: Next) -> Response {
     let h = req.headers();
-    if !text(h, header::HOST).is_some_and(|v| LOOPBACK.contains(&host_name(&v))) {
-        return error(StatusCode::MISDIRECTED_REQUEST, "the client bridge only answers requests addressed to a loopback host");
+    let host_ok = text(h, header::HOST).is_some_and(|v| {
+        let host = host_name(&v);
+        LOOPBACK.contains(&host) || allowed_host.as_deref().is_some_and(|x| x == host)
+    });
+    if !host_ok {
+        return error(StatusCode::MISDIRECTED_REQUEST, "the client bridge only answers requests addressed to its bound host");
     }
     let origin = text(h, header::ORIGIN);
     if let Some(o) = &origin
@@ -223,6 +227,10 @@ async fn auth(State(b): State<Arc<Bridge>>, mut req: Request, next: Next) -> Res
 }
 
 pub fn router(b: Arc<Bridge>) -> Router {
+    router_with_host(b, None)
+}
+
+pub fn router_with_host(b: Arc<Bridge>, allowed_host: Option<String>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model))
@@ -244,7 +252,7 @@ pub fn router(b: Arc<Bridge>) -> Router {
         .route("/v1/orders/{id}/close", post(close))
         .layer(middleware::from_fn_with_state(b.clone(), auth))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD + (1 << 20)))
-        .layer(middleware::from_fn_with_state(b.clone(), guard))
+        .layer(middleware::from_fn_with_state((b.clone(), allowed_host), guard))
         .with_state(b)
 }
 
@@ -328,7 +336,16 @@ async fn model(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResul
     Ok(ok(v))
 }
 
-async fn upload(State(b): State<Arc<Bridge>>, mut mp: Multipart) -> ApiResult {
+fn require_unrestricted(k: &KeyEntry) -> Result<(), Response> {
+    if k.scope.is_unrestricted() {
+        Ok(())
+    } else {
+        Err(error(StatusCode::FORBIDDEN, "scoped API keys may only access inference endpoints"))
+    }
+}
+
+async fn upload(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, mut mp: Multipart) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let (mut purpose, mut name, mut data) = (None, None, None);
     while let Some(field) = mp.next_field().await.map_err(|e| bad(format!("multipart: {e}")))? {
         match field.name() {
@@ -351,17 +368,20 @@ async fn upload(State(b): State<Arc<Bridge>>, mut mp: Multipart) -> ApiResult {
     Ok(ok(file_json(&f)))
 }
 
-async fn files(State(b): State<Arc<Bridge>>) -> ApiResult {
+async fn files(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let fs = blocking(&b, |b| b.store.files()).await?;
     Ok(ok(list(fs.iter().rev().map(file_json).collect(), false)))
 }
 
-async fn file(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn file(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let f = blocking(&b, move |b| b.store.file(&id)?.ok_or_else(|| format!("no such file {id}"))).await?;
     Ok(ok(file_json(&f)))
 }
 
-async fn content(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn content(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let data = blocking(&b, move |b| {
         b.store.file(&id)?.ok_or_else(|| format!("no such file {id}"))?;
         b.store.blob(&id)?.ok_or_else(|| format!("no such file {id}"))
@@ -370,12 +390,14 @@ async fn content(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiRes
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
 }
 
-async fn review(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn review(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let (v, _) = blocking(&b, move |b| b.review_preview(&id)).await?;
     Ok(ok(v))
 }
 
-async fn review_content(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn review_content(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let (_, data) = blocking(&b, move |b| b.review_preview(&id)).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
 }
@@ -705,7 +727,8 @@ async fn chat_completions(State(b): State<Arc<Bridge>>, Extension(api_key): Exte
         .into_response())
 }
 
-async fn batches(State(b): State<Arc<Bridge>>, Query(q): Query<std::collections::HashMap<String, String>>) -> ApiResult {
+async fn batches(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Query(q): Query<std::collections::HashMap<String, String>>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let limit = match q.get("limit") {
         Some(l) => l.parse::<usize>().ok().filter(|l| (1..=100).contains(l)).ok_or_else(|| bad("limit must be in 1..=100".into()))?,
         None => 20,
@@ -721,12 +744,14 @@ async fn batches(State(b): State<Arc<Bridge>>, Query(q): Query<std::collections:
     Ok(ok(list(it.into_iter().take(limit).map(batch_json).collect(), has_more)))
 }
 
-async fn batch(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn batch(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let rec = blocking(&b, move |b| b.store.batch(&id)?.ok_or_else(|| format!("no such batch {id}"))).await?;
     Ok(ok(batch_json(&rec)))
 }
 
-async fn cancel(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn cancel(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     let rec = blocking(&b, move |b| b.cancel(&id)).await?;
     Ok(ok(batch_json(&rec)))
 }
@@ -743,24 +768,38 @@ async fn decide(b: Arc<Bridge>, id: String, body: Bytes, d: Decision) -> ApiResu
     Ok(ok(batch_json(&rec)))
 }
 
-async fn accept(State(b): State<Arc<Bridge>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+async fn accept(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+    require_unrestricted(&api_key)?;
     decide(b, id, body, Decision::Accept).await
 }
 
-async fn dispute(State(b): State<Arc<Bridge>>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+async fn dispute(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>, body: Bytes) -> ApiResult {
+    require_unrestricted(&api_key)?;
     decide(b, id, body, Decision::Dispute).await
 }
 
-async fn close(State(b): State<Arc<Bridge>>, Path(id): Path<String>) -> ApiResult {
+async fn close(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>, Path(id): Path<String>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     Ok(ok(blocking(&b, move |b| b.request_close(&id)).await?))
 }
 
-async fn billing(State(b): State<Arc<Bridge>>) -> ApiResult {
+async fn billing(State(b): State<Arc<Bridge>>, Extension(api_key): Extension<KeyEntry>) -> ApiResult {
+    require_unrestricted(&api_key)?;
     Ok(ok(blocking(&b, |b| b.billing()).await?))
 }
 
 pub async fn serve(l: tokio::net::TcpListener, b: Arc<Bridge>) {
-    if let Err(e) = axum::serve(l, router(b)).await {
+    let bound_host = l.local_addr().ok().and_then(|a| {
+        let ip = a.ip();
+        if ip.is_loopback() {
+            None
+        } else if ip.is_ipv6() {
+            Some(format!("[{ip}]"))
+        } else {
+            Some(ip.to_string())
+        }
+    });
+    if let Err(e) = bombyx_channel::server::serve_http(l, router_with_host(b, bound_host), 128, std::time::Duration::from_secs(15)).await {
         eprintln!("[client] http: {e}");
     }
 }

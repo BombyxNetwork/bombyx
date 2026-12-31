@@ -69,7 +69,12 @@ pub struct GatewayInfo {
 
 impl GatewayInfo {
     pub fn fetch(conn: &Conn) -> Result<Self> {
-        let v = http(conn.gateway, "GET", "/v1/info", &[], b"")?.json()?;
+        let ep = match conn.service.get() {
+            Some(a) => conn.gateway.expecting(*a),
+            None => conn.gateway,
+        };
+        let (resp, peer) = bombyx_wallet::http::http_peer(ep, "GET", "/v1/info", &[], b"")?;
+        let v = resp.json()?;
         let u = |k: &str| v["limits"][k].as_u64().ok_or_else(|| format!("gateway info: bad limits.{k}"));
         let size = |k: &str| u(k).and_then(|x| usize::try_from(x).map_err(|e| e.to_string()));
         let models = v["models"]
@@ -78,8 +83,15 @@ impl GatewayInfo {
             .iter()
             .map(|m| Ok((m["name"].as_str().ok_or("gateway info: bad model name")?.to_string(), parse_hash(m["manifest"].as_str().unwrap_or(""))?)))
             .collect::<Result<_>>()?;
+        let address = parse_address_hex(v["gateway"].as_str().ok_or("gateway info: missing gateway")?)?;
+        if let Some(p) = peer
+            && p != address
+        {
+            return Err(format!("gateway channel identity {} does not match /v1/info gateway {}", p.0, address.0));
+        }
+        let _ = conn.service.set(address);
         Ok(Self {
-            address: parse_address_hex(v["gateway"].as_str().ok_or("gateway info: missing gateway")?)?,
+            address,
             models,
             max_input_bytes: size("max_input_bytes")?,
             max_lines: u("max_lines")?,
@@ -192,12 +204,16 @@ impl Bridge {
         Ok(f)
     }
 
+    fn gateway_ep(&self) -> bombyx_wallet::http::Endpoint {
+        self.cfg.conn.gateway.expecting(self.gw.address)
+    }
+
     fn manifest_bytes(&self, m: &Hash48) -> Result<Vec<u8>> {
         let key = format!("manifest/{m}");
         if let Some(b) = self.store.blob(&key)? {
             return Ok(b);
         }
-        let b = http(self.cfg.conn.gateway, "GET", &format!("/v1/models/{m}/manifest"), &[], b"")?.ok()?;
+        let b = http(self.gateway_ep(), "GET", &format!("/v1/models/{m}/manifest"), &[], b"")?.ok()?;
         if manifest_hash(&b) != *m {
             return Err("gateway returned a manifest that does not match its hash".into());
         }
@@ -210,7 +226,7 @@ impl Bridge {
     }
 
     pub fn provider_info(&self) -> Result<Option<Value>> {
-        let v = http(self.cfg.conn.gateway, "GET", "/v1/providers", &[], b"")?.json()?;
+        let v = http(self.gateway_ep(), "GET", "/v1/providers", &[], b"")?.json()?;
         let me = self.cfg.policy.provider.0.to_string();
         Ok(v.as_array().and_then(|a| a.iter().find(|p| p["provider"].as_str() == Some(me.as_str()))).cloned())
     }
@@ -787,12 +803,12 @@ impl Bridge {
         let p = &self.cfg.params;
         let (action, what) = match e.closing {
             None => {
-                let receipt = match cli::latest_receipt(&self.cfg.conn, &oid)? {
-                    Some((seq, path)) if seq > e.seq => Some(AuthFile::load(&path, "receipt", &oid)?.receipt()?),
-                    _ => None,
-                };
-                let auth = cli::connect(&self.cfg.conn)?.signer.sign_auth(&p.chain_id, oid, AuthRequest::Start { party: Party::Customer })?;
-                (OrderAction::StartClose { initiator: Party::Customer, auth: auth.auth, receipt, anchor: 0 }, "started closing")
+                let auth = cli::connect(&self.cfg.conn)?.signer.sign_auth(
+                    &p.chain_id,
+                    oid,
+                    AuthRequest::Start { party: Party::Customer, receipt: None },
+                )?;
+                (OrderAction::StartClose { initiator: Party::Customer, auth: auth.auth, receipt: None, anchor: 0 }, "started closing")
             }
             Some(c) if st.mining_height > c.deadline => (OrderAction::Finalize, "finalized"),
             Some(_) => return Ok(()),

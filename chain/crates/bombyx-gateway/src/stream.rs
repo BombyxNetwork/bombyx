@@ -176,7 +176,15 @@ impl StreamHub {
 
     pub async fn poll_wait(&self, order: Hash48, seq: u64, after: u64, wait_ms: u64, db_result_ready: bool) -> PollReply {
         let wait_ms = wait_ms.min(MAX_WAIT_MS);
-        let slot = self.slot(order, seq);
+        let slot = if db_result_ready {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(&(order, seq)).cloned() {
+                Some(s) => s,
+                None => return PollReply { chunks: Vec::new(), next: after, done: true, result_ready: true },
+            }
+        } else {
+            self.slot(order, seq)
+        };
         let notified = slot.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();

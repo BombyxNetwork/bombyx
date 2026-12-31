@@ -125,7 +125,7 @@ impl Model {
             loop {
                 match t[i] {
                     Node::Leaf(v) => {
-                        s += i64::from(v);
+                        s = s.saturating_add(i64::from(v));
                         break;
                     }
                     Node::Split {
@@ -173,23 +173,23 @@ pub fn pick_margin(scores: &[i64], bias: i64) -> (Option<usize>, i64) {
     match top {
         None => (None, i64::MAX),
         Some(t) if scores[t] > bias => {
-            let m = scores[t] - bias;
-            (Some(t), second.map_or(m, |x| m.min(scores[t] - x)))
+            let m = scores[t].saturating_sub(bias);
+            (Some(t), second.map_or(m, |x| m.min(scores[t].saturating_sub(x))))
         }
-        Some(t) => (None, bias - scores[t]),
+        Some(t) => (None, bias.saturating_sub(scores[t])),
     }
 }
 
 pub fn span_margin(scores: &[i64], bias: i64, span: Option<(usize, usize)>) -> i64 {
     match span {
-        None => scores.iter().map(|s| bias - s).min().unwrap_or(i64::MAX),
+        None => scores.iter().map(|s| bias.saturating_sub(*s)).min().unwrap_or(i64::MAX),
         Some((s, e)) => {
-            let mut m = (scores[s] - bias).min(scores[e] - bias);
+            let mut m = scores[s].saturating_sub(bias).min(scores[e].saturating_sub(bias));
             if s > 0 {
-                m = m.min(bias - scores[s - 1]);
+                m = m.min(bias.saturating_sub(scores[s - 1]));
             }
             if let Some(x) = scores.get(e + 1) {
-                m = m.min(bias - x);
+                m = m.min(bias.saturating_sub(*x));
             }
             m.max(0)
         }
@@ -204,7 +204,7 @@ pub fn best_span(scores: &[i64], bias: i64) -> Option<(usize, usize, i64)> {
             start = i;
             run = 0;
         }
-        run += s - bias;
+        run = run.saturating_add(s.saturating_sub(bias));
         if run > 0 && best.is_none_or(|(_, _, b)| run > b) {
             best = Some((start, i, run));
         }

@@ -329,8 +329,9 @@ impl WalletServer {
                 pre_signers.push(a);
             }
         }
+        let auto_gas = call.as_ref().is_some_and(|c| c.gas_limit == 0);
         if let Some(c) = call.as_mut()
-            && c.gas_limit == 0
+            && auto_gas
             && let Err(e) = crate::contract::fit_gas(&self.rpc, c, &pre_signers, self.params.max_block_gas)
         {
             return err(400, format!("simulation rejected: {e}"));
@@ -342,31 +343,51 @@ impl WalletServer {
             Ok(r) => r,
             Err(e) => return err(502, e),
         };
-        let built = match &call {
+        let build_once = |call: &Option<CallBody>| match call {
             Some(c) => build_call(&self.params.chain_id, &coins, &cos_coins, &reg, change, c.clone(), fee),
             None => build_deploy(&self.params.chain_id, &coins, &reg, change, code.clone(), salt, fee),
         };
-        let (tx, fee) = match built {
+        let (mut tx, mut fee_atoms) = match build_once(&call) {
             Ok(v) => v,
             Err(e) => return err(400, e),
         };
+        let tx_signers = |tx: &Transaction| -> Vec<Address> {
+            let mut out = Vec::new();
+            for op in tx.spent_outpoints() {
+                if let Some(a) = s.coins.iter().find(|(_, o, _)| *o == op).and_then(|(_, _, t)| t.lock.signer())
+                    && !out.contains(&a)
+                {
+                    out.push(a);
+                }
+            }
+            out
+        };
+        let mut signers = tx_signers(&tx);
+        if auto_gas && signers != pre_signers {
+            if let Some(c) = call.as_mut() {
+                if let Err(e) = crate::contract::fit_gas(&self.rpc, c, &signers, self.params.max_block_gas) {
+                    return err(400, format!("simulation rejected: {e}"));
+                }
+            }
+            match build_once(&call) {
+                Ok((t2, f2)) => {
+                    tx = t2;
+                    fee_atoms = f2;
+                    signers = tx_signers(&tx);
+                }
+                Err(e) => return err(400, e),
+            }
+        }
         let locked = call.as_ref().map_or(deploy_deposit(code.len()), |c| c.deposit_amount().atoms());
         let value_of = |op: &bombyx_tx::OutPoint| s.coins.iter().find(|(_, o, _)| o == op).map(|(_, _, t)| t.value);
         let (inputs, inputs_total, back, real_fee) = match summarize(&tx, change, locked, value_of) {
             Ok(v) => v,
             Err(e) => return err(500, e),
         };
-        if real_fee != fee {
+        if real_fee != fee_atoms {
             return err(500, "internal: built transaction does not match request");
         }
-        let mut signers: Vec<Address> = Vec::new();
-        for op in tx.spent_outpoints() {
-            if let Some(a) = s.coins.iter().find(|(_, o, _)| *o == op).and_then(|(_, _, t)| t.lock.signer())
-                && !signers.contains(&a)
-            {
-                signers.push(a);
-            }
-        }
+        let fee = fee_atoms;
         let Some(spent) = super::spent_hex(&tx, |op| s.coins.iter().find(|(_, o, _)| o == op).map(|(_, _, t)| t)) else {
             return err(500, "internal: spent output missing");
         };

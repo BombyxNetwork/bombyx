@@ -1186,6 +1186,20 @@ impl Chain {
         if self.slot_time(h.slot)? > now.saturating_add(self.params.ledger.max_slot_ahead_secs) {
             return Err(ChainError::TimeTooNew);
         }
+        let primary = self.primary_seat(&txn, &p, h.slot)?.map(|s| s.key).filter(|k| *k != Hash48::ZERO);
+        let allow_backup = primary.is_none() || h.slot - p.slot >= self.params.ledger.backup_after_slots;
+        if !allow_backup && primary != Some(h.leader_key) {
+            return Err(ChainError::Leader);
+        }
+        // Verify leader signature before returning MinedUnknown whenever the leader's vote key is already known.
+        if h.leader_key != Hash48::ZERO
+            && let Some(raw_pk) = get(&txn, VOTEPK, h.leader_key.as_bytes())?
+        {
+            let pk = VotePublicKey::from_bytes(&raw_pk).map_err(st)?;
+            if !h.verify_leader(&pk, leader_sig) {
+                return Err(ChainError::LeaderSig);
+            }
+        }
         let mut backup = Vec::with_capacity(mined.len() + 1);
         for (i, id) in mined.iter().enumerate().rev() {
             if mindex_w(&txn, id)?.is_none() {
@@ -1194,8 +1208,6 @@ impl Chain {
             backup.push(load_mblock(&txn, id, self.params.max_block_bytes)?.header.vote_key);
         }
         backup.push(load_mblock(&txn, &p.last_mined, self.params.max_block_bytes)?.header.vote_key);
-        let primary = self.primary_seat(&txn, &p, h.slot)?.map(|s| s.key).filter(|k| *k != Hash48::ZERO);
-        let allow_backup = primary.is_none() || h.slot - p.slot >= self.params.ledger.backup_after_slots;
         let ok = primary == Some(h.leader_key) || (allow_backup && h.leader_key != Hash48::ZERO && backup.contains(&h.leader_key));
         if !ok {
             return Err(ChainError::Leader);
@@ -1450,6 +1462,17 @@ impl Chain {
         if !h.verify_leader(&pk, &b.leader_sig) {
             return Err(ChainError::LeaderSig);
         }
+        // Cap valid blocks per (parent, slot, seat) at 2 (sufficient to record equivocation) to prevent sidechain flooding.
+        let mut same_slot_seat = 0usize;
+        for cid in children(txn, &h.parent)? {
+            let ce = tindex_of(txn, &cid)?;
+            if ce.status == Status::Valid && ce.slot == h.slot && ce.seat == seat.id {
+                same_slot_seat += 1;
+                if same_slot_seat >= 2 {
+                    return Err(ChainError::Leader);
+                }
+            }
+        }
 
         let pay_bytes = b.payload_bytes();
         let (used_bytes, _) = self.window_used(txn, p)?;
@@ -1676,11 +1699,20 @@ impl Chain {
 
     pub fn reaches_depth(&self, id: &Hash48, depth: u64) -> Result<bool, ChainError> {
         let txn = self.begin_write()?;
-        let need = tindex_w(&txn, id)?.ok_or(ChainError::UnknownBlock)?.mining_height.saturating_add(depth);
+        let root = tindex_w(&txn, id)?.ok_or(ChainError::UnknownBlock)?;
+        if root.status != Status::Valid {
+            txn.abort().map_err(st)?;
+            return Ok(false);
+        }
+        let need = root.mining_height.saturating_add(depth);
         let mut stack = vec![*id];
         let mut found = false;
         while let Some(x) = stack.pop() {
-            if tindex_of(&txn, &x)?.mining_height >= need {
+            let e = tindex_of(&txn, &x)?;
+            if e.status != Status::Valid {
+                continue;
+            }
+            if e.mining_height >= need {
                 found = true;
                 break;
             }

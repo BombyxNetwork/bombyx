@@ -12,8 +12,13 @@ use super::{Core, NodeEvent, now};
 use crate::message::{InvItem, InvKind, MAX_INV, Message};
 
 pub const PENDING_MAX: usize = 64;
+pub const PENDING_PER_PEER: usize = 16;
+pub const PENDING_TTL: Duration = Duration::from_secs(60);
 pub const PENDING_BYTES: usize = 32 * 1024 * 1024;
 pub const PARKED_MAX: usize = 32;
+pub const PARKED_PER_PEER: usize = 8;
+pub const PARKED_PEERS_PER_BLOCK: usize = 4;
+pub const PARKED_FALLBACK: Duration = Duration::from_secs(2);
 pub const PARKED_TIMEOUT: Duration = Duration::from_secs(10);
 pub const COMPACTS_PER_SLOT: u32 = 4;
 pub const JUSTIFIED_PER_SLOT: u32 = 4;
@@ -21,6 +26,8 @@ pub const ASKED_MAX: usize = 64;
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const VOTE_TOKENS_PER_SEC: u64 = 500;
 pub const VOTE_TOKENS_MAX: u64 = 4_000;
+pub const EVIDENCE_TOKENS_PER_SEC: u64 = 4;
+pub const EVIDENCE_TOKENS_MAX: u64 = 16;
 pub const SYNC_LAG_SLOTS: u64 = 15;
 pub const FRESH_SLOTS: u64 = 15;
 pub const FRONTIER_BACK: u64 = 60;
@@ -45,7 +52,7 @@ impl Default for Durability {
 
 #[derive(Default)]
 pub(super) struct Pending {
-    blocks: HashMap<Hash48, (SignedTBlock, Option<u64>, usize)>,
+    blocks: HashMap<Hash48, (SignedTBlock, Option<u64>, usize, Instant)>,
     bytes: usize,
 }
 
@@ -71,6 +78,11 @@ impl Pending {
         if self.blocks.contains_key(&id) {
             return;
         }
+        if let Some(peer) = from
+            && self.blocks.values().filter(|v| v.1 == Some(peer)).count() >= PENDING_PER_PEER
+        {
+            return;
+        }
         let size = b.encode().len();
         let h = b.header.ledger_height;
         while !self.blocks.is_empty() && (self.blocks.len() >= PENDING_MAX || self.bytes + size > PENDING_BYTES) {
@@ -83,21 +95,43 @@ impl Pending {
             }
         }
         self.bytes += size;
-        self.blocks.insert(id, (b, from, size));
+        self.blocks.insert(id, (b, from, size, Instant::now()));
     }
 
     fn take(&mut self, id: &Hash48) -> Option<(SignedTBlock, Option<u64>)> {
-        let (b, f, size) = self.blocks.remove(id)?;
+        let (b, f, size, _) = self.blocks.remove(id)?;
         self.bytes -= size;
         Some((b, f))
+    }
+
+    pub(super) fn drop_peer(&mut self, peer: u64) {
+        self.blocks.retain(|_, v| {
+            if v.1 == Some(peer) {
+                self.bytes = self.bytes.saturating_sub(v.2);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn prune_expired(&mut self) {
+        self.blocks.retain(|_, v| {
+            if v.3.elapsed() > PENDING_TTL {
+                self.bytes = self.bytes.saturating_sub(v.2);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
 pub(super) struct Parked {
     compact: CompactTBlock,
-    from: u64,
     at: Instant,
     asked: bool,
+    fallback: bool,
     txs: HashMap<Hash48, Transaction>,
     votes: HashMap<Hash48, Vote>,
 }
@@ -105,7 +139,7 @@ pub(super) struct Parked {
 #[derive(Default)]
 pub(super) struct Gossip {
     pub pending: Pending,
-    pub parked: HashMap<Hash48, Parked>,
+    pub parked: HashMap<(Hash48, u64), Parked>,
     pub(super) votes: HashMap<Hash48, (Vote, u64)>,
     pub(super) parts: HashMap<(u64, Hash48), Hash48>,
     seen_leaders: HashMap<(Hash48, u64), Hash48>,
@@ -181,6 +215,7 @@ impl Core {
 
     fn request(&mut self, peer: u64, kind: InvKind, ids: &[Hash48]) {
         let t = Instant::now();
+        let cap = super::in_flight_cap(kind);
         let mut req = Vec::new();
         for id in ids {
             let it = InvItem { kind, id: *id };
@@ -188,6 +223,9 @@ impl Core {
                 continue;
             }
             let Some(p) = self.peers.get_mut(&peer) else { return };
+            if p.inflight_of(kind) >= cap {
+                break;
+            }
             p.inflight.insert(it, t);
             self.req.insert(it, peer);
             req.push(it);
@@ -238,6 +276,14 @@ impl Core {
         back.reverse();
         let txs: Vec<Transaction> = back.into_iter().flat_map(|b| b.txs).collect();
         let (removed, readded) = self.mempool.resync(&self.chain, txs);
+        if removed > 0 {
+            self.sh.metrics.mempool_removed.fetch_add(u64::try_from(removed).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+        }
+        if disconnected > 0 {
+            let depth = u64::try_from(disconnected).unwrap_or(u64::MAX);
+            self.sh.metrics.reorgs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.sh.metrics.reorg_max_depth.fetch_max(depth, std::sync::atomic::Ordering::Relaxed);
+        }
         self.rejects.clear();
         if let Ok((tip, e)) = self.chain.tip() {
             self.sh.best_height.store(e.ledger_height, std::sync::atomic::Ordering::Relaxed);
@@ -317,9 +363,15 @@ impl Core {
         self.flush_if_due(matches!(&r, Ok(o) if !matches!(o, AcceptOutcome::AlreadyKnown)));
         let id = b.id();
         match &r {
-            Ok(AcceptOutcome::AlreadyKnown) => {}
+            Ok(AcceptOutcome::AlreadyKnown) => {
+                self.gossip.parked.retain(|(bid, _), _| *bid != id);
+            }
             Ok(o) => {
-                self.log(|| format!("tblock {} slot {} {id} txs {} accept {} us -> {o:?}", b.header.ledger_height, b.header.slot, b.txs.len(), t.elapsed().as_micros()));
+                self.gossip.parked.retain(|(bid, _), _| *bid != id);
+                let elapsed_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.sh.metrics.blocks_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.sh.metrics.last_block_accept_us.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+                self.log(|| format!("tblock {} slot {} {id} txs {} accept {elapsed_us} us -> {o:?}", b.header.ledger_height, b.header.slot, b.txs.len()));
                 if let Some(p) = from.and_then(|f| self.peers.get_mut(&f)) {
                     p.progress = true;
                     p.last_block = Some(Instant::now());
@@ -340,6 +392,16 @@ impl Core {
                 self.settle(old);
             }
             Err(ChainError::UnknownParent | ChainError::MinedUnknown(_)) => {
+                if let Err(e) = b.check_stateless(&self.chain.params().chain_id) {
+                    if let Some(f) = from {
+                        self.ban(f, &format!("malformed orphan tblock: {e}"));
+                    }
+                    return r;
+                }
+                let final_h = self.chain.final_block().map(|(_, e)| e.ledger_height).unwrap_or(0);
+                if b.header.ledger_height <= final_h {
+                    return r;
+                }
                 let missing = self.missing_mined(&b);
                 let orphan = matches!(r, Err(ChainError::UnknownParent));
                 self.gossip.pending.insert(b, from);
@@ -353,6 +415,7 @@ impl Core {
             Err(ChainError::TimeTooNew | ChainError::NotAfterFinal) => {}
             Err(e @ ChainError::Store(_)) => self.log(|| format!("storage error: {e}")),
             Err(e) => {
+                self.sh.metrics.blocks_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(f) = from {
                     self.ban(f, &format!("invalid tblock: {e}"));
                 }
@@ -367,7 +430,7 @@ impl Core {
 
     fn refetch_pending_mined(&mut self) {
         let mut asks: Vec<(u64, Hash48)> = Vec::new();
-        for (b, from, _) in self.gossip.pending.blocks.values() {
+        for (b, from, _, _) in self.gossip.pending.blocks.values() {
             let Some(peer) = from.filter(|f| self.peers.contains_key(f)).or_else(|| self.peers.keys().next().copied()) else { return };
             for m in self.missing_mined(b) {
                 if !self.req.contains_key(&InvItem { kind: InvKind::Mined, id: m }) {
@@ -421,9 +484,9 @@ impl Core {
                     }
                 }
                 self.drain_pending();
-                let waiting: Vec<Hash48> = self.gossip.parked.keys().copied().collect();
-                for c in waiting {
-                    self.try_compact(&c);
+                let waiting: Vec<(Hash48, u64)> = self.gossip.parked.keys().copied().collect();
+                for key in waiting {
+                    self.try_compact(&key);
                 }
             }
             Ok(_) => {}
@@ -480,35 +543,87 @@ impl Core {
         true
     }
 
+    fn fallback_fetch_block(&mut self, id: Hash48, avoid: u64) {
+        if matches!(self.chain.tindex(&id), Ok(Some(_))) || self.gossip.pending.contains(&id) {
+            return;
+        }
+        let other = self
+            .peers
+            .iter()
+            .filter(|(pid, _)| **pid != avoid)
+            .max_by_key(|(_, p)| (p.best_height, p.last_block))
+            .map(|(pid, _)| *pid);
+        if let Some(other) = other {
+            self.request(other, InvKind::Block, &[id]);
+        }
+    }
+
     pub(super) fn on_compact_msg(&mut self, peer: u64, bytes: &[u8]) {
         let Ok(c) = CompactTBlock::decode(bytes) else {
             return self.ban(peer, "malformed compact block");
         };
         let id = c.id();
-        if matches!(self.chain.tindex(&id), Ok(Some(_))) || self.gossip.parked.contains_key(&id) || self.gossip.pending.contains(&id) {
+        let key = (id, peer);
+        if matches!(self.chain.tindex(&id), Ok(Some(_)))
+            || self.gossip.pending.contains(&id)
+            || self.gossip.parked.contains_key(&key)
+        {
             return;
         }
+        let slot_now = self.slot_now();
         let Some(p) = self.peers.get_mut(&peer) else { return };
-        if p.compact_slot.0 == c.header.slot {
+        if p.compact_slot.0 == slot_now {
             p.compact_slot.1 += 1;
         } else {
-            p.compact_slot = (c.header.slot, 1);
+            p.compact_slot = (slot_now, 1);
         }
         if p.compact_slot.1 > COMPACTS_PER_SLOT {
             return;
+        }
+        if self.gossip.parked.keys().filter(|(bid, _)| *bid == id).count() >= PARKED_PEERS_PER_BLOCK {
+            return;
+        }
+        if self.gossip.parked.keys().filter(|(_, pid)| *pid == peer).count() >= PARKED_PER_PEER {
+            return;
+        }
+        // Validate header/leader before inserting into or evicting from the parked cache.
+        match self.chain.relay_check(&c.header, &c.leader_sig, &c.mined, now()) {
+            Ok(()) | Err(ChainError::MinedUnknown(_)) => {}
+            Err(ChainError::UnknownParent) => {
+                self.get_blocks(peer);
+                return;
+            }
+            Err(ChainError::TimeTooNew | ChainError::InvalidParent) => return,
+            Err(e @ ChainError::Store(_)) => {
+                self.log(|| format!("storage error: {e}"));
+                return;
+            }
+            Err(e) => return self.ban(peer, &format!("bad compact block: {e}")),
         }
         if self.gossip.parked.len() >= PARKED_MAX {
             let Some(old) = self.gossip.parked.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| *k) else { return };
             self.gossip.parked.remove(&old);
         }
-        let parked = Parked { compact: c, from: peer, at: Instant::now(), asked: false, txs: HashMap::new(), votes: HashMap::new() };
-        self.gossip.parked.insert(id, parked);
-        self.try_compact(&id);
+        let parked = Parked {
+            compact: c,
+            at: Instant::now(),
+            asked: false,
+            fallback: false,
+            txs: HashMap::new(),
+            votes: HashMap::new(),
+        };
+        self.gossip.parked.insert(key, parked);
+        self.try_compact(&key);
     }
 
-    pub(super) fn try_compact(&mut self, id: &Hash48) {
-        let Some(p) = self.gossip.parked.get(id) else { return };
-        let (from, c) = (p.from, p.compact.clone());
+    pub(super) fn try_compact(&mut self, key: &(Hash48, u64)) {
+        let (id, from) = *key;
+        if matches!(self.chain.tindex(&id), Ok(Some(_))) || self.gossip.pending.contains(&id) {
+            self.gossip.parked.retain(|(bid, _), _| *bid != id);
+            return;
+        }
+        let Some(p) = self.gossip.parked.get(key) else { return };
+        let c = p.compact.clone();
         match self.chain.relay_check(&c.header, &c.leader_sig, &c.mined, now()) {
             Ok(()) => {}
             Err(ChainError::MinedUnknown(_)) => {
@@ -517,26 +632,26 @@ impl Core {
                 return;
             }
             Err(ChainError::UnknownParent) => {
-                self.gossip.parked.remove(id);
+                self.gossip.parked.remove(key);
                 self.get_blocks(from);
                 return;
             }
             Err(ChainError::TimeTooNew | ChainError::InvalidParent) => {
-                self.gossip.parked.remove(id);
+                self.gossip.parked.remove(key);
                 return;
             }
             Err(e @ ChainError::Store(_)) => {
-                self.gossip.parked.remove(id);
+                self.gossip.parked.remove(key);
                 self.log(|| format!("storage error: {e}"));
                 return;
             }
             Err(e) => {
-                self.gossip.parked.remove(id);
+                self.gossip.parked.remove(key);
                 return self.ban(from, &format!("bad compact block: {e}"));
             }
         }
         let rebuilt = {
-            let Some(p) = self.gossip.parked.get(id) else { return };
+            let Some(p) = self.gossip.parked.get(key) else { return };
             let (mempool, cache, chain) = (&self.mempool, &self.gossip.votes, &self.chain);
             c.rebuild(
                 |m| chain.mined(m).ok().flatten().map(|x| x.0),
@@ -546,22 +661,25 @@ impl Core {
         };
         match rebuilt {
             Err(e) => {
-                self.gossip.parked.remove(id);
+                self.gossip.parked.remove(key);
                 self.ban(from, &format!("compact block does not match header: {e}"));
+                if !self.gossip.parked.keys().any(|(bid, _)| *bid == id) {
+                    self.fallback_fetch_block(id, from);
+                }
             }
             Ok(Rebuilt::Missing(m)) => {
-                let Some(p) = self.gossip.parked.get_mut(id) else { return };
+                let Some(p) = self.gossip.parked.get_mut(key) else { return };
                 if p.asked || !m.mined.is_empty() {
                     return;
                 }
                 p.asked = true;
-                self.send(from, &Message::GetBlockTxn { id: *id, txs: m.txs, votes: m.votes });
+                self.send(from, &Message::GetBlockTxn { id, txs: m.txs, votes: m.votes });
             }
             Ok(Rebuilt::Block(b)) => {
-                self.gossip.parked.remove(id);
-                let key = (b.header.leader_key, b.header.slot);
-                if !self.gossip.seen_leaders.contains_key(&key) && b.header.slot.saturating_add(FRESH_SLOTS) >= self.slot_now() {
-                    self.gossip.seen_leaders.insert(key, *id);
+                self.gossip.parked.retain(|(bid, _), _| *bid != id);
+                let lkey = (b.header.leader_key, b.header.slot);
+                if !self.gossip.seen_leaders.contains_key(&lkey) && b.header.slot.saturating_add(FRESH_SLOTS) >= self.slot_now() {
+                    self.gossip.seen_leaders.insert(lkey, id);
                     self.push_all(&Message::Compact(c.encode()), Some(from));
                 }
                 let _ = self.accept_t(b, Some(from));
@@ -570,6 +688,12 @@ impl Core {
     }
 
     pub(super) fn on_get_block_txn(&mut self, peer: u64, id: Hash48, txs: &[u16], votes: &[u16]) {
+        if txs.is_empty() && votes.is_empty() {
+            return;
+        }
+        if !self.peers.get_mut(&peer).is_some_and(|p| p.take_data_tokens(8)) {
+            return;
+        }
         let block = match self.chain.block(&id) {
             Ok(Some(b)) => Some(b),
             _ => self.gossip.pending.get(&id).cloned(),
@@ -589,8 +713,14 @@ impl Core {
     }
 
     pub(super) fn on_block_txn(&mut self, peer: u64, id: Hash48, txs: Vec<Vec<u8>>, votes: Vec<Vec<u8>>) {
-        let Some(p) = self.gossip.parked.get_mut(&id) else { return };
-        if p.from != peer || !p.asked {
+        if matches!(self.chain.tindex(&id), Ok(Some(_))) {
+            return;
+        }
+        let key = (id, peer);
+        let Some(p) = self.gossip.parked.get_mut(&key) else {
+            return self.drop_peer(peer, "unsolicited blocktxn");
+        };
+        if !p.asked {
             return self.drop_peer(peer, "unsolicited blocktxn");
         }
         for raw in &txs {
@@ -602,12 +732,12 @@ impl Core {
             p.votes.insert(v.id(), v);
         }
         p.asked = false;
-        self.try_compact(&id);
-        if let Some(p) = self.gossip.parked.get(&id)
-            && p.from == peer
-        {
-            self.gossip.parked.remove(&id);
+        self.try_compact(&key);
+        if self.gossip.parked.remove(&key).is_some() {
             self.drop_peer(peer, "blocktxn did not complete the block");
+            if !self.gossip.parked.keys().any(|(bid, _)| *bid == id) {
+                self.fallback_fetch_block(id, peer);
+            }
         }
     }
 
@@ -644,7 +774,10 @@ impl Core {
             let old = self.tip_id();
             let r = self.pool.add_vote(&self.chain, v.clone(), now());
             match r {
-                Ok(VoteOutcome::Counted | VoteOutcome::Pending) => {
+                Ok(out @ (VoteOutcome::Counted | VoteOutcome::Pending)) => {
+                    if out == VoteOutcome::Counted {
+                        self.sh.metrics.votes_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let ts = v.link.target_slot;
                     self.gossip.votes.insert(id, (v.clone(), ts));
                     if let Some(f) = from {
@@ -656,7 +789,7 @@ impl Core {
                     self.on_participation(v, None);
                 }
                 Ok(VoteOutcome::Duplicate | VoteOutcome::Equivocation) => {}
-                Err(VoteError::Signature | VoteError::Link) => {
+                Err(VoteError::Signature | VoteError::Link | VoteError::NotMember) => {
                     if let Some(f) = from {
                         self.ban(f, "invalid vote");
                     }
@@ -701,11 +834,29 @@ impl Core {
         if self.gossip.parts.contains_key(&(k, v.key)) {
             return;
         }
-        let member = matches!(self.chain.committee_seats(&v.link.committee, v.link.epoch), Ok(Some(s)) if s.contains_key(&v.key));
-        let Ok(Some(pk)) = self.chain.vote_pk(&v.key) else { return };
-        if !member {
+        if v.link.source_slot >= v.link.target_slot {
+            if let Some(f) = from {
+                self.ban(f, "malformed participation vote");
+            }
             return;
         }
+        let seats = match self.pool.committee_seats(&self.chain, &v.link.committee, v.link.epoch) {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(e) => return self.log(|| format!("participation committee: {e}")),
+        };
+        if !seats.contains_key(&v.key) {
+            if let Some(f) = from {
+                self.ban(f, "non-member participation vote");
+            }
+            return;
+        }
+        let Ok(Some(pk)) = self.chain.vote_pk(&v.key) else {
+            if let Some(f) = from {
+                self.ban(f, "unknown participation vote key");
+            }
+            return;
+        };
         if !v.verify(&self.chain.params().chain_id, &pk) {
             if let Some(f) = from {
                 self.ban(f, "invalid participation vote");
@@ -733,8 +884,11 @@ impl Core {
     }
 
     fn proof_weight(&self, proof: &FinalProof) -> Result<Option<u64>, ChainError> {
+        if proof.sigs.is_empty() || proof.sigs.windows(2).any(|w| w[0].0.as_bytes() >= w[1].0.as_bytes()) {
+            return Ok(Some(0));
+        }
         let l = &proof.link;
-        let Some(seats) = self.chain.committee_seats(&l.committee, l.epoch)? else { return Ok(None) };
+        let Some(seats) = self.pool.committee_seats(&self.chain, &l.committee, l.epoch)? else { return Ok(None) };
         let mut weight = 0u64;
         for (key, sig) in &proof.sigs {
             let (Some(&w), Some(pk)) = (seats.get(key), self.chain.vote_pk(key)?) else { return Ok(Some(0)) };
@@ -748,10 +902,37 @@ impl Core {
 
     fn on_final_proof(&mut self, proof: FinalProof, from: Option<u64>) {
         let id = proof.id();
-        if self.known_proof(&id) || proof.link.source != proof.link.target {
+        let l = &proof.link;
+        if self.known_proof(&id) || l.source != l.target || l.source_slot.checked_add(1) != Some(l.target_slot) {
             return;
         }
         let lp = self.chain.params().ledger;
+        let source = l.source;
+        let Ok(Some(src_entry)) = self.chain.tindex(&source) else {
+            return;
+        };
+        if src_entry.status != bombyx_chain::Status::Valid || l.source_slot < src_entry.slot {
+            if let Some(f) = from {
+                self.ban(f, "final proof for invalid block or slot");
+            }
+            return;
+        }
+        // Verify l.committee matches the epoch committee on source's branch and source is the epoch end block.
+        let epoch_start = l.epoch.saturating_mul(lp.epoch_len);
+        let epoch_end = l.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
+        if self.chain.mined_ancestor_at(&source, epoch_start).ok().flatten() != Some(l.committee) {
+            if let Some(f) = from {
+                self.ban(f, "final proof committee mismatch");
+            }
+            return;
+        }
+        let parent_mh = self.chain.tindex(&src_entry.parent).ok().flatten().map(|p| p.mining_height);
+        if src_entry.mining_height < epoch_end || parent_mh.is_none_or(|pmh| pmh >= epoch_end) {
+            if let Some(f) = from {
+                self.ban(f, "final proof does not point at epoch end block");
+            }
+            return;
+        }
         let weight = match self.proof_weight(&proof) {
             Ok(Some(w)) => w,
             Ok(None) => return,
@@ -763,8 +944,12 @@ impl Core {
             }
             return;
         }
-        let source = proof.link.source;
-        if !matches!(self.chain.tindex(&source), Ok(Some(_))) {
+        // Ignore proofs for epochs already superseded on our finalized chain unless conflicting with our finalized block.
+        if let Ok((fid, fe)) = self.chain.final_block()
+            && fe.mining_height >= epoch_end
+            && self.chain.is_descendant(&source, &fid).unwrap_or(false)
+        {
+            self.gossip.proofs.insert(id, proof.encode());
             return;
         }
         let deep = self.chain.reaches_depth(&source, lp.relaxed_depth).unwrap_or(false);
@@ -804,6 +989,19 @@ impl Core {
     }
 
     pub(super) fn on_evidence_msg(&mut self, peer: u64, bytes: &[u8]) {
+        {
+            let Some(p) = self.peers.get_mut(&peer) else { return };
+            let ms = u64::try_from(p.evidence_refill.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let refill = ms.saturating_mul(EVIDENCE_TOKENS_PER_SEC) / 1000;
+            if refill > 0 {
+                p.evidence_tokens = p.evidence_tokens.saturating_add(refill).min(EVIDENCE_TOKENS_MAX);
+                p.evidence_refill = Instant::now();
+            }
+            if p.evidence_tokens == 0 {
+                return;
+            }
+            p.evidence_tokens -= 1;
+        }
         let mut r = Reader::new(bytes);
         let ev = match Evidence::read(&mut r) {
             Ok(ev) if r.finish().is_ok() && ev.is_canonical() => ev,
@@ -815,10 +1013,12 @@ impl Core {
             return;
         }
         let Ok(Some(pk)) = self.chain.vote_pk(&offender) else { return };
-        if let Evidence::Votes(a, _) = &ev
-            && !matches!(self.chain.committee_seats(&a.link.committee, a.link.epoch), Ok(Some(s)) if s.contains_key(&a.key))
-        {
-            return;
+        if let Evidence::Votes(a, _) = &ev {
+            match self.pool.committee_seats(&self.chain, &a.link.committee, a.link.epoch) {
+                Ok(Some(s)) if s.contains_key(&a.key) => {}
+                Ok(Some(_)) => return self.ban(peer, "non-member vote evidence"),
+                _ => return,
+            }
         }
         if !ev.verify(&self.chain.params().chain_id, &pk) {
             return self.ban(peer, "invalid evidence");
@@ -903,6 +1103,7 @@ impl Core {
     }
 
     pub(super) fn tick_gossip(&mut self) {
+        self.gossip.pending.prune_expired();
         self.gossip.asked.retain(|_, (_, at)| at.elapsed() < ASK_TIMEOUT);
         let old = self.tip_id();
         if let Err(e) = self.pool.tick(&self.chain, now()) {
@@ -923,9 +1124,34 @@ impl Core {
             }
         }
         self.gossip.seen_leaders.retain(|(_, s), _| s.saturating_add(SEEN_LEADERS_SLOTS) >= c);
-        let stale: Vec<Hash48> = self.gossip.parked.iter().filter(|(_, p)| p.at.elapsed() > PARKED_TIMEOUT).map(|(k, _)| *k).collect();
-        for id in stale {
-            self.gossip.parked.remove(&id);
+        let fallback: Vec<(Hash48, u64)> = self
+            .gossip
+            .parked
+            .iter()
+            .filter(|(_, p)| p.asked && !p.fallback && p.at.elapsed() >= PARKED_FALLBACK)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in fallback {
+            if let Some(p) = self.gossip.parked.get_mut(&key) {
+                p.fallback = true;
+            }
+            self.fallback_fetch_block(key.0, key.1);
+        }
+        let stale: Vec<((Hash48, u64), bool)> = self
+            .gossip
+            .parked
+            .iter()
+            .filter(|(_, p)| p.at.elapsed() > PARKED_TIMEOUT)
+            .map(|(k, p)| (*k, p.asked))
+            .collect();
+        for (key, asked) in stale {
+            self.gossip.parked.remove(&key);
+            if asked {
+                self.drop_peer(key.1, "compact block timed out");
+            }
+            if !self.gossip.parked.keys().any(|(bid, _)| *bid == key.0) {
+                self.fallback_fetch_block(key.0, key.1);
+            }
         }
         if self.gossip.proofs.len() > 64 {
             self.gossip.proofs.clear();

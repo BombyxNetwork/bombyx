@@ -1,11 +1,14 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use bombyx_channel::server::{IpRateLimiter, forwarded_client_ip};
 use bombyx_crypto::Address;
 use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::{EscrowLock, Lock};
@@ -64,6 +67,12 @@ pub struct App {
     pub presence: Presence,
     pub streams: StreamHub,
     replay: ReplayGuard,
+    public_read: IpRateLimiter,
+    public_model: IpRateLimiter,
+    rate_limited: AtomicU64,
+    batches_uploaded: AtomicU64,
+    results_delivered: AtomicU64,
+    rulings_submitted: AtomicU64,
 }
 
 impl App {
@@ -74,6 +83,12 @@ impl App {
             presence: Presence::default(),
             streams: StreamHub::default(),
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
+            public_read: IpRateLimiter::new(60, 30),
+            public_model: IpRateLimiter::new(10, 10),
+            rate_limited: AtomicU64::new(0),
+            batches_uploaded: AtomicU64::new(0),
+            results_delivered: AtomicU64::new(0),
+            rulings_submitted: AtomicU64::new(0),
         })
     }
 }
@@ -85,34 +100,97 @@ pub fn body_limit(store: &Store) -> usize {
 
 pub fn router(app: Arc<App>) -> Router {
     let limit = body_limit(&app.store);
-    Router::new()
+    let small_limit = DefaultBodyLimit::max(64 << 10);
+    let proposal_limit = DefaultBodyLimit::max(256 << 10);
+    let manifest_limit = DefaultBodyLimit::max(rules::MAX_TOKENIZER_BYTES + (256 << 10));
+    let small = Router::new()
         .route("/v1/info", get(info))
         .route("/v1/models/{m}/manifest", get(model_manifest))
         .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
         .route("/v1/models/{m}/weights", get(model_weights))
         .route("/v1/providers", get(providers))
-        .route("/v1/provider/manifests", post(register_manifest))
         .route("/v1/provider/batches", get(provider_batches))
         .route("/v1/provider/heartbeat", post(provider_heartbeat))
         .route("/v1/provider/stats", get(get_provider_stats))
         .route("/v1/customer/orders", get(customer_orders))
         .route("/v1/provider/orders", get(provider_orders))
         .route("/v1/arbitrator/disputes", get(arbitrator_disputes))
-        .route("/v1/proposals", post(post_proposal))
         .route("/v1/provider/proposals", get(provider_proposals))
-        .route("/v1/proposals/{oid}", get(get_proposal).put(put_accepted).delete(delete_proposal))
         .route("/v1/orders/{oid}", get(order_view))
-        .route("/v1/orders/{oid}/batches", post(upload_batch))
         .route("/v1/orders/{oid}/receipt", post(upload_receipt))
         .route("/v1/orders/{oid}/batches/{seq}/input", get(get_input))
         .route("/v1/orders/{oid}/batches/{seq}/chunks", get(get_chunks).post(post_chunk))
-        .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
         .route("/v1/orders/{oid}/batches/{seq}/auth", get(get_batch_auth))
         .route("/v1/orders/{oid}/batches/{seq}/avail", get(get_avail))
         .route("/v1/orders/{oid}/batches/{seq}/receipt", get(get_receipt))
         .route("/v1/orders/{oid}/batches/{seq}/ruling", get(get_ruling).post(post_ruling))
-        .layer(DefaultBodyLimit::max(limit))
-        .with_state(app)
+        .layer(small_limit);
+    let proposals = Router::new()
+        .route("/v1/proposals", post(post_proposal))
+        .route("/v1/proposals/{oid}", get(get_proposal).put(put_accepted).delete(delete_proposal))
+        .layer(proposal_limit);
+    let manifests = Router::new()
+        .route("/v1/provider/manifests", post(register_manifest))
+        .layer(manifest_limit);
+    let payloads = Router::new()
+        .route("/v1/orders/{oid}/batches", post(upload_batch))
+        .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
+        .layer(DefaultBodyLimit::max(limit));
+    small.merge(proposals).merge(manifests).merge(payloads).with_state(app)
+}
+
+async fn public_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    let is_model = req.uri().path().starts_with("/v1/models/");
+    let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let ip = forwarded_client_ip(req.headers(), peer).or_else(|| peer.map(bombyx_channel::server::rate_limit_ip));
+    if let Some(ip) = ip
+        && !ip.is_loopback()
+    {
+        let allowed = if is_model { app.public_model.allow(ip) } else { app.public_read.allow(ip) };
+        if !allowed {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return (StatusCode::TOO_MANY_REQUESTS, "err too many requests\n").into_response();
+        }
+    }
+    let mut resp = next.run(req).await;
+    if is_model && resp.status() == StatusCode::OK {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    }
+    resp
+}
+
+async fn metrics(State(app): State<Arc<App>>, headers: HeaderMap, req: Request<Body>) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    if headers.contains_key("x-bombyx-ip")
+        || headers.contains_key("x-forwarded-for")
+        || peer.is_some_and(|ip| !bombyx_channel::server::is_private(ip))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let body = tokio::task::spawn_blocking(move || {
+        use std::fmt::Write as _;
+        let live = app.presence.live(now());
+        let providers = live.len();
+        let workers: u64 = live.iter().map(|(_, b)| u64::from(b.workers)).sum();
+        let idle: u64 = live.iter().map(|(_, b)| u64::from(b.idle)).sum();
+        let models = app.store.gw.model_count();
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(out, "bombyx_gateway_providers_online {providers}");
+        let _ = writeln!(out, "bombyx_gateway_workers_online {workers}");
+        let _ = writeln!(out, "bombyx_gateway_workers_idle {idle}");
+        let _ = writeln!(out, "bombyx_gateway_models {models}");
+        let _ = writeln!(out, "bombyx_gateway_rate_limited_total {}", app.rate_limited.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_gateway_batches_uploaded_total {}", app.batches_uploaded.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_gateway_results_delivered_total {}", app.results_delivered.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bombyx_gateway_rulings_total {}", app.rulings_submitted.load(Ordering::Relaxed));
+        out
+    })
+    .await;
+    match body {
+        Ok(text) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub fn public_router(app: Arc<App>) -> Router {
@@ -122,7 +200,9 @@ pub fn public_router(app: Arc<App>) -> Router {
         .route("/v1/models/{m}/tokenizer", get(model_tokenizer))
         .route("/v1/models/{m}/weights", get(model_weights))
         .route("/v1/providers", get(providers))
+        .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(0))
+        .layer(middleware::from_fn_with_state(app.clone(), public_rate_limit))
         .with_state(app)
 }
 
@@ -433,6 +513,7 @@ async fn upload_batch(
             return Err(bad("the order's provider does not support plain_shares=forbid"));
         }
         let b = app.store.submit_batch(&e, tip, &auth, &manifest, input, forbid_plain, now).map_err(bad)?;
+        app.batches_uploaded.fetch_add(1, Ordering::Relaxed);
         Ok(json_resp(json!({ "seq": b.seq, "cumulative": b.cumulative.atoms(), "input_commitment": b.input_commitment.to_string() })))
     })
     .await
@@ -514,7 +595,8 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
             Some(_) => return Err(bad("supports_forbid_plain must be a boolean")),
         };
         let models = declared_models(app, v.get("manifests"))?;
-        let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty() || !app.store.inbox(&who, now).map_err(bad)?.is_empty();
+        // Only real on-chain order history grants protected `known` status (never unconfirmed proposals).
+        let known = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty();
         app.presence.beat(who, workers, idle, models, supports_forbid_plain, known, now).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
         Ok(json_resp(json!({ "ttl_secs": crate::presence::HEARTBEAT_TTL_SECS })))
     })
@@ -523,6 +605,9 @@ async fn provider_heartbeat(State(app): State<Arc<App>>, m: Method, u: Uri, h: H
 
 async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
     run(app, m, u, h, body, |app, who, body, now| {
+        if !app.store.gw.allow_provider_manifests {
+            return Err(bad("provider manifest registration is disabled on this gateway"));
+        }
         let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
         let manifest = v.get("manifest").and_then(Value::as_str).ok_or_else(|| bad("missing string field manifest"))?;
         let tokenizer = match v.get("tokenizer") {
@@ -530,6 +615,17 @@ async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: He
             Some(Value::String(s)) => Some(s.as_bytes()),
             Some(_) => return Err(bad("tokenizer must be a string")),
         };
+        // Require existing provider order history or a minimum spendable on-chain balance to prevent free-key slot exhaustion.
+        let has_history = !app.store.orders_of(Party::Provider, &who, None, 1).map_err(bad)?.is_empty();
+        if !has_history {
+            let coins = app.chain.coins(&who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+            let bal: u64 = coins.iter().fold(0u64, |acc, (_, o)| acc.saturating_add(o.value.atoms()));
+            if bal < rules::MIN_MANIFEST_BALANCE_ATOMS {
+                return Err(forbidden(
+                    "registering a community manifest requires prior provider order history or at least 10 BOMX on chain",
+                ));
+            }
+        }
         let (hash, name, created) = app.store.register_manifest(who, manifest.as_bytes(), tokenizer, now).map_err(bad)?;
         Ok(json_resp(json!({ "manifest": hash.to_string(), "name": name, "tier": "community", "owner": who.0.to_string(), "created": created })))
     })
@@ -699,6 +795,7 @@ async fn post_ruling(
         let e = e.ok_or_else(|| not_found("order has no live escrow on chain"))?;
         rules::admit_ruling(&app.store.gw, &e, seq, tip, &f).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
         app.store.submit_ruling(&order, seq, &f, now).map_err(bad)?;
+        app.rulings_submitted.fetch_add(1, Ordering::Relaxed);
         Ok(json_resp(json!({ "seq": seq })))
     })
     .await
@@ -906,6 +1003,7 @@ async fn put_result(
         require(&known_order(app, &order)?, &who, &[Role::Provider])?;
         ensure_batch(app, &order, seq)?;
         let r = app.store.submit_result(&order, seq, body, chain_tip(app)?, now).map_err(bad)?;
+        app.results_delivered.fetch_add(1, Ordering::Relaxed);
         app.streams.mark_result_ready(order, seq);
         Ok(json_resp(json!({ "result_commitment": r.commitment.to_string(), "avail_after": r.release_at })))
     })
@@ -1903,6 +2001,13 @@ mod tests {
 
         assert_eq!(plain(pub_listen, "POST", "/v1/provider/manifests").0, 404);
 
+        // Unfunded keys without prior order history must be rejected (Finding 7).
+        assert_eq!(c(9).call("POST", "/v1/provider/manifests", body.as_bytes()).unwrap().status, 403);
+        COINS.lock().unwrap().extend([
+            (bombyx_tx::OutPoint { txid: Hash48([0xa2; 48]), index: 0 }, bombyx_tx::TxOut::pay(amt(crate::rules::MIN_MANIFEST_BALANCE_ATOMS), addr(&kp(2)))),
+            (bombyx_tx::OutPoint { txid: Hash48([0xa3; 48]), index: 0 }, bombyx_tx::TxOut::pay(amt(crate::rules::MIN_MANIFEST_BALANCE_ATOMS), addr(&kp(3)))),
+        ]);
+
         let mut spoof = crate::pricing::dev::manifest(2000, 8000, 16);
         spoof.model_weights_hash = format!("sha256:{}", "f".repeat(64));
         let spoof_body = json!({ "manifest": spoof.encode() }).to_string();
@@ -1954,6 +2059,11 @@ mod tests {
         let store2 = Store::open(&dir, gw2).unwrap();
         assert!(store2.gw.model(&sp_hash).is_ok());
         assert_eq!(store2.gw.model_count(), 1 + crate::rules::MAX_MANIFESTS_PER_PROVIDER);
+        // Operator removal and unused-manifest TTL expiry both work and persist.
+        assert!(store2.remove_manifest(&sp_hash).unwrap());
+        assert!(store2.gw.model(&sp_hash).is_err());
+        assert_eq!(store2.prune_community_manifests(now().saturating_add(crate::rules::COMMUNITY_MANIFEST_TTL_SECS + 1), crate::rules::COMMUNITY_MANIFEST_TTL_SECS).unwrap(), crate::rules::MAX_MANIFESTS_PER_PROVIDER - 1);
+        assert_eq!(store2.gw.model_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

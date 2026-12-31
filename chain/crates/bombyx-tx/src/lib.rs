@@ -388,21 +388,43 @@ mod tests {
             },
             result_commitment: result,
             gateway: auth(4, &order::avail_msg(&chain, &oid, 4, &result)),
+            provider: auth(2, &order::deliver_msg(&chain, &oid, 4, amt(12), amt(3), 100, &input, &result, None)),
             receipt: None,
             anchor: 0x0102_0304_0506_0708,
         };
         let deliver_rc = match deliver.clone() {
-            OrderAction::Deliver { batch, result_commitment, gateway, anchor, .. } => {
-                OrderAction::Deliver { batch, result_commitment, gateway, receipt: Some(rc(3, 9)), anchor }
-            }
+            OrderAction::Deliver { batch, result_commitment, gateway, anchor, .. } => OrderAction::Deliver {
+                batch,
+                result_commitment,
+                gateway,
+                provider: auth(2, &order::deliver_msg(&chain, &oid, 4, amt(12), amt(3), 100, &input, &result, Some((3, amt(9))))),
+                receipt: Some(rc(3, 9)),
+                anchor,
+            },
             _ => unreachable!(),
         };
         let actions = vec![
-            OrderAction::Checkpoint { receipt: rc(1, 5) },
+            OrderAction::Checkpoint {
+                receipt: rc(1, 5),
+                provider: auth(2, &order::checkpoint_msg(&chain, &oid, 1, amt(5))),
+            },
             OrderAction::CoopClose { cumulative: amt(6), customer: auth(1, &oid), provider: auth(2, &oid) },
-            OrderAction::StartClose { initiator: Party::Provider, auth: auth(2, &oid), receipt: Some(rc(2, 7)), anchor: 0x0102_0304_0506_0708 },
-            OrderAction::StartClose { initiator: Party::Customer, auth: auth(1, &oid), receipt: None, anchor: 0x0102_0304_0506_0708 },
-            OrderAction::Challenge { receipt: rc(3, 8) },
+            OrderAction::StartClose {
+                initiator: Party::Provider,
+                auth: auth(2, &order::start_msg(&chain, &oid, Some((2, amt(7))))),
+                receipt: Some(rc(2, 7)),
+                anchor: 0x0102_0304_0506_0708,
+            },
+            OrderAction::StartClose {
+                initiator: Party::Customer,
+                auth: auth(1, &order::start_msg(&chain, &oid, None)),
+                receipt: None,
+                anchor: 0x0102_0304_0506_0708,
+            },
+            OrderAction::Challenge {
+                receipt: rc(3, 8),
+                provider: auth(2, &order::challenge_msg(&chain, &oid, 3, amt(8))),
+            },
             OrderAction::Finalize,
             deliver.clone(),
             deliver_rc.clone(),
@@ -429,9 +451,9 @@ mod tests {
             let tx = mk(a);
             assert_eq!(Transaction::decode(&tx.encode()).unwrap(), tx);
         }
-        assert_eq!(mk(deliver_rc).txid().to_string(), "8d8a9f1287a227e2d58f03908d1031fcd6774695138000e7393550f1ec513fb4c3c29ee1e52db9aa022cec1cd3e8f9b7");
+        assert_eq!(mk(deliver_rc).txid().to_string(), "ef3e381390bd9c619845c9cb006e438f5c23daf23f5893b0003af37c19ac9edb3b0e96a813f6deaa6e15fba42af678fd");
         let tx = mk(deliver);
-        assert_eq!(tx.txid().to_string(), "4ead11d69e7e6aab55145908506494cf7e655d0c5a6ba0ff793795164f28362be3dabdbb6ac27a2a6e5410c2b3fbe52f");
+        assert_eq!(tx.txid().to_string(), "1a839c6dd7e935f317d96920a3bf9a5e88ed7b5d1109dd2fe9fd7500fa1bc091a93cde564962ce48efa9c0e83f8488b9");
     }
 
     fn contract_samples() -> (Transaction, Transaction, Transaction) {

@@ -5,7 +5,7 @@ use bombyx_tx::codec::{Reader, Writer};
 
 use crate::ledger::{
     Aux, Evidence, FinalProof, LedgerError, Link, MAX_EVIDENCE, MAX_MENTRIES, MAX_PARTICIPATION_VOTES, MAX_PROOF_SIGS,
-    MAX_TBLOCK_PAYLOAD, MEntry, SignedTBlock, TBlockHeader, Vote, mined_root, read_sig,
+    MAX_TBLOCK_BYTES, MAX_TBLOCK_PAYLOAD, MEntry, SignedTBlock, TBlockHeader, Vote, mined_root, read_sig,
 };
 
 pub const MAX_COMPACT_TXS: usize = MAX_TBLOCK_PAYLOAD / 64;
@@ -124,6 +124,10 @@ impl CompactTBlock {
                 if ids.is_empty() {
                     return Err(LedgerError::ProofKeys);
                 }
+                let mut uniq = std::collections::HashSet::with_capacity(ids.len());
+                if ids.iter().any(|id| !uniq.insert(*id)) {
+                    return Err(LedgerError::ProofKeys);
+                }
                 Some((link, ids))
             }
             f => return Err(LedgerError::Flag(f)),
@@ -154,17 +158,31 @@ impl CompactTBlock {
         }
         let mined: Vec<MEntry> = entries.into_iter().flatten().collect();
         let txs: Vec<Transaction> = txs.into_iter().flatten().collect();
+        for (i, tx) in txs.iter().enumerate() {
+            if tx.is_coinbase() {
+                return Err(LedgerError::LedgerCoinbase(i));
+            }
+        }
         let mut votes = votes.into_iter().flatten();
         let participation: Vec<Vote> = votes.by_ref().take(self.votes.len()).collect();
         let final_proof = match &self.final_proof {
             None => None,
             Some((link, _)) => {
-                let mut sigs = Vec::new();
+                if link.source_slot.checked_add(1) != Some(link.target_slot) {
+                    return Err(LedgerError::ProofLink);
+                }
+                let mut sigs: Vec<(Hash48, VoteSignature)> = Vec::new();
                 for v in votes {
                     if v.link != *link {
                         return Err(LedgerError::AuxRoot);
                     }
+                    if sigs.last().is_some_and(|(prev, _)| prev.as_bytes() >= v.key.as_bytes()) {
+                        return Err(LedgerError::ProofKeys);
+                    }
                     sigs.push((v.key, v.sig));
+                }
+                if sigs.is_empty() || sigs.len() > MAX_PROOF_SIGS {
+                    return Err(LedgerError::ProofKeys);
                 }
                 Some(FinalProof { link: *link, sigs })
             }
@@ -176,6 +194,14 @@ impl CompactTBlock {
             txs,
             aux: Aux { votes: participation, evidence: self.evidence.clone(), final_proof },
         };
+        let payload = block.payload_bytes();
+        if payload > MAX_TBLOCK_PAYLOAD {
+            return Err(LedgerError::Payload(payload));
+        }
+        let encoded_len = block.encode().len();
+        if encoded_len > MAX_TBLOCK_BYTES {
+            return Err(LedgerError::TooLarge(encoded_len));
+        }
         if mined_root(&block.mined) != self.header.mined_root {
             return Err(LedgerError::MinedRoot);
         }
@@ -235,7 +261,14 @@ mod tests {
     }
 
     fn tx(b: u8) -> Transaction {
-        Transaction::Coinbase { height: u64::from(b), outputs: vec![TxOut::pay(Amount::from_atoms(5).unwrap(), Address(Hash32([b; 32])))] }
+        let kp = bombyx_crypto::Keypair::from_seed(&[b; 32]);
+        Transaction::Transfer {
+            inputs: vec![bombyx_tx::TxIn {
+                prev: bombyx_tx::OutPoint { txid: Hash48([b; 48]), index: 0 },
+                witness: bombyx_tx::placeholder_witness(&kp).unwrap(),
+            }],
+            outputs: vec![TxOut::pay(Amount::from_atoms(5).unwrap(), Address(Hash32([b; 32])))],
+        }
     }
 
     fn mentry(k: &VoteKeypair) -> MEntry {
@@ -368,5 +401,26 @@ mod tests {
         let mut bad = enc.clone();
         bad[flag] = 2;
         assert_eq!(CompactTBlock::decode(&bad), Err(LedgerError::Flag(2)));
+    }
+
+    #[test]
+    fn rejects_coinbase_and_duplicate_final_proof_keys() {
+        let mut b = block();
+        let cb = Transaction::Coinbase { height: 1, outputs: vec![] };
+        b.txs = vec![cb.clone()];
+        b.header.tx_root = crate::tx_root(&b.txs);
+        let c = CompactTBlock::of(&b);
+        let mut p = pool(&b);
+        p.txs.insert(cb.wtxid(), cb);
+        assert_eq!(rebuild(&c, &p), Err(LedgerError::LedgerCoinbase(0)));
+
+        let mut dup = block();
+        let fp = dup.aux.final_proof.as_mut().unwrap();
+        let first = fp.sigs[0].clone();
+        fp.sigs[1] = first;
+        dup.header.aux_root = dup.aux.root();
+        let c_dup = CompactTBlock::of(&dup);
+        let p_dup = pool(&dup);
+        assert_eq!(rebuild(&c_dup, &p_dup), Err(LedgerError::ProofKeys));
     }
 }

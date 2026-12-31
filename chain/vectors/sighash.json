@@ -123,7 +123,7 @@
     },
     {
       "input_index": 0,
-      "sighash": "57341487b43e628f79ee627c5094e5021e91cba170b2256fe9bb84df4b4b7ca27453bd946273930145a0e03b1521aacb",
+      "sighash": "88c100c14225faa21beda42b5c4d290c5e2a971b6ff986866ee6134f8f80714da51b2c3150a41a1e06f3a512230f079b",
       "spent": [
         {
           "lock": {

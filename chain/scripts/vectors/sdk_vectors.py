@@ -81,14 +81,14 @@ RECEIPT = Struct(("seq", U64), ("cumulative", AMT), ("auth", AUTH))
 BATCH = Struct(("seq", U64), ("cumulative", AMT), ("price", AMT), ("deliver_by", U64),
                ("input_commitment", HASH), ("auth", AUTH))
 ACTION = Union("type",
-               ("checkpoint", 0, [("receipt", RECEIPT)]),
+               ("checkpoint", 0, [("receipt", RECEIPT), ("provider", AUTH)]),
                ("coop_close", 1, [("cumulative", AMT), ("customer", AUTH), ("provider", AUTH)]),
                ("start_close", 2, [("initiator", ("enum", ("customer", "provider"))), ("auth", AUTH),
                                    ("receipt", Opt(RECEIPT)), ("anchor", U64)]),
-               ("challenge", 3, [("receipt", RECEIPT)]),
+               ("challenge", 3, [("receipt", RECEIPT), ("provider", AUTH)]),
                ("finalize", 4, []),
                ("deliver", 5, [("batch", BATCH), ("result_commitment", HASH), ("gateway", AUTH),
-                               ("receipt", Opt(RECEIPT)), ("anchor", U64)]),
+                               ("provider", AUTH), ("receipt", Opt(RECEIPT)), ("anchor", U64)]),
                ("dispute", 6, [("auth", AUTH), ("anchor", U64)]),
                ("ruling", 7, [("for_provider", "bool"), ("penalty", AMT), ("auth", AUTH)]),
                ("expire", 8, []))
@@ -438,10 +438,13 @@ def check_sighash(f, ck, files):
 
 AUTH_KINDS = {
     "receipt": (None, [("seq", U64), ("cumulative", AMT)]),
+    "checkpoint": (b"P", [("seq", U64), ("cumulative", AMT)]),
+    "challenge": (b"H", [("seq", U64), ("cumulative", AMT)]),
     "batch": (b"B", [("seq", U64), ("cumulative", AMT), ("price", AMT), ("deliver_by", U64), ("input", HASH)]),
     "close": (b"C", [("cumulative", AMT)]),
     "start": (b"S", [("party", "party")]),
     "avail": (b"A", [("seq", U64), ("result", HASH)]),
+    "deliver": (b"L", [("seq", U64), ("cumulative", AMT), ("price", AMT), ("deliver_by", U64), ("input", HASH), ("result", HASH)]),
     "dispute": (b"D", [("seq", U64)]),
     "ruling": (b"R", [("seq", U64), ("for_provider", "flag"), ("penalty", AMT)]),
 }
@@ -451,6 +454,12 @@ def auth_digest(chain: bytes, order: bytes, kind: str, fields: dict) -> bytes:
     if kind not in AUTH_KINDS:
         raise Fail(f"unknown authorization kind {kind!r}")
     tag, spec = AUTH_KINDS[kind]
+    if kind == "start" and isinstance(fields, dict) and ("seq" in fields or "cumulative" in fields):
+        if fields.get("party") != "provider":
+            raise Fail("start receipt fields are only valid for provider")
+        spec = [("party", "party"), ("seq", U64), ("cumulative", AMT)]
+    elif kind == "deliver" and isinstance(fields, dict) and ("receipt_seq" in fields or "receipt_cumulative" in fields):
+        spec = [("seq", U64), ("cumulative", AMT), ("price", AMT), ("deliver_by", U64), ("input", HASH), ("result", HASH), ("receipt_seq", U64), ("receipt_cumulative", AMT)]
     keys_exact(fields, [n for n, _ in spec], f"{kind} fields")
     body = b""
     for n, t in spec:

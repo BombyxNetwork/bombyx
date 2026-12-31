@@ -140,6 +140,7 @@ pub struct Pool {
     hold_lock: Option<PathBuf>,
     prover_tx: Mutex<Option<SyncSender<PendingBlock>>>,
     jobs: Mutex<Jobs>,
+    refresh_lock: Mutex<()>,
     vardiff: Mutex<Vardiff>,
     tips: TipWatch,
 }
@@ -217,6 +218,7 @@ impl Pool {
             hold_lock: None,
             prover_tx: Mutex::new(None),
             jobs: Mutex::new(jobs),
+            refresh_lock: Mutex::new(()),
             vardiff,
             tips,
         })
@@ -276,43 +278,84 @@ impl Pool {
     }
 
     pub fn job(&self, now: u64) -> Result<Job> {
-        let mut j = self.lock()?;
-        let mut fresh = std::mem::take(&mut j.refetch);
-        if j.checked_at.is_none_or(|t| t.elapsed() >= TIP_CHECK) || self.tips.stale(&j.tip) {
+        // Fast path under short lock: return cached fresh job without blocking on RPC.
+        let (need_check, mut fresh, current, prev_mined) = {
+            let mut j = self.lock()?;
+            let fresh = std::mem::take(&mut j.refetch);
+            let need_check = j.checked_at.is_none_or(|t| t.elapsed() >= TIP_CHECK) || self.tips.stale(&j.tip);
+            let current = j.list.back().copied();
+            if !need_check
+                && !fresh
+                && let Some(c) = current
+                && now < c.issued.saturating_add(JOB_REFRESH_SECS)
+            {
+                return Ok(c);
+            }
+            (need_check, fresh, current, j.mined)
+        };
+        // Serialize RPC refreshes with a dedicated lock so submit_share never blocks on node RPC latency.
+        let _refresh = self.refresh_lock.lock().map_err(|_| "pool refresh lock poisoned".to_string())?;
+        let (need_check, current, prev_mined) = {
+            let mut j = self.lock()?;
+            if std::mem::take(&mut j.refetch) {
+                fresh = true;
+            }
+            let nc = need_check && (j.checked_at.is_none_or(|t| t.elapsed() >= TIP_CHECK) || self.tips.stale(&j.tip));
+            let cur = j.list.back().copied();
+            if !nc
+                && !fresh
+                && let Some(c) = cur
+                && now < c.issued.saturating_add(JOB_REFRESH_SECS)
+            {
+                return Ok(c);
+            }
+            (nc, cur.or(current), j.mined.max(prev_mined))
+        };
+        if need_check {
             let i = node_info(&self.cfg.rpc)?;
+            let mut j = self.lock()?;
             j.checked_at = Some(std::time::Instant::now());
             j.tip = i.tip;
-            if i.mining_height != j.mined {
+            if i.mining_height != prev_mined {
                 j.mined = i.mining_height;
                 fresh = true;
             }
         }
-        let current = j.list.back().copied();
-        match current {
-            Some(c) if !fresh && now < c.issued.saturating_add(JOB_REFRESH_SECS) => Ok(c),
-            _ => {
-                let t: Template = get_template(&self.cfg.rpc, &self.cfg.address.0.to_string())?;
-                let coinbase = Amount::from_atoms(t.reward).map_err(|e| e.to_string())?;
-                let job = Job { header: t.header, share_target: share_target(t.header.target, self.cfg.share_shift), coinbase, issued: now };
-                if job.header.height != j.best {
-                    j.best = job.header.height;
-                    j.best_changed_at = now;
-                }
-                if let Some(pos) = j.list.iter().position(|x| x.id() == job.id()) {
-                    j.list.remove(pos);
-                    j.list.push_back(job);
-                } else {
-                    if j.list.len() >= MAX_JOBS {
-                        j.list.pop_front();
-                    }
-                    j.list.push_back(job);
-                }
-                Ok(job)
-            }
+        if !fresh
+            && let Some(c) = current
+            && now < c.issued.saturating_add(JOB_REFRESH_SECS)
+        {
+            return Ok(c);
         }
+        let t: Template = get_template(&self.cfg.rpc, &self.cfg.address.0.to_string())?;
+        let coinbase = Amount::from_atoms(t.reward).map_err(|e| e.to_string())?;
+        let job = Job { header: t.header, share_target: share_target(t.header.target, self.cfg.share_shift), coinbase, issued: now };
+        let mut j = self.lock()?;
+        if job.header.height != j.best {
+            j.best = job.header.height;
+            j.best_changed_at = now;
+        }
+        if let Some(pos) = j.list.iter().position(|x| x.id() == job.id()) {
+            j.list.remove(pos);
+            j.list.push_back(job);
+        } else {
+            if j.list.len() >= MAX_JOBS {
+                j.list.pop_front();
+            }
+            j.list.push_back(job);
+        }
+        Ok(job)
     }
 
     pub fn submit_share(&self, miner: Address, worker: WorkerName, body: &[u8], now: u64) -> Result<std::result::Result<Accepted, Reject>> {
+        self.submit_share_inner(miner, worker, body, now, false)
+    }
+
+    pub fn submit_web_share(&self, miner: Address, worker: WorkerName, body: &[u8], now: u64) -> Result<std::result::Result<Accepted, Reject>> {
+        self.submit_share_inner(miner, worker, body, now, true)
+    }
+
+    fn submit_share_inner(&self, miner: Address, worker: WorkerName, body: &[u8], now: u64, is_web: bool) -> Result<std::result::Result<Accepted, Reject>> {
         let (header, cert) = match parse_share(body) {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
@@ -332,8 +375,33 @@ impl Pool {
             }
             job
         };
-        let (cur_shift, grace_shift) = self.vardiff_lock()?.accepted_shifts(&miner, &worker, self.cfg.share_shift, now);
+        // Fast deduplication check before running expensive PoUW verification.
+        let mut dedup = [0u8; 96];
+        dedup[..48].copy_from_slice(id.as_bytes());
+        dedup[48..].copy_from_slice(header.statement_commitment.as_bytes());
+        if self.store.is_seen(&dedup)? {
+            return Ok(Err(Reject::Duplicate));
+        }
+        // Unauthenticated web shares must never read or mutate authenticated native workers' vardiff state.
+        let (cur_shift, grace_shift) = if is_web {
+            (self.cfg.share_shift, None)
+        } else {
+            self.vardiff_lock()?.accepted_shifts(&miner, &worker, self.cfg.share_shift, now)
+        };
         let cur_target = share_target(job.header.target, cur_shift);
+        // If vardiff eased a worker past base_shift (e.g. due to idle/unauthenticated /v1/job polls),
+        // still credit base_target work when the share genuinely meets the harder base_shift target.
+        let base_target = share_target(job.header.target, self.cfg.share_shift);
+        let credit_target = |matched: U256, statement: &Hash48| -> U256 {
+            if cur_shift > self.cfg.share_shift && matched == cur_target {
+                let mut v = [0u8; 32];
+                v.copy_from_slice(&statement.as_bytes()[..32]);
+                if U256::from_big_endian(&v) <= base_target {
+                    return base_target;
+                }
+            }
+            matched
+        };
         let (is_block, plain, matched_target) = if cert.version == SHARE_PLAIN {
             let Some(backend) = self.plain.as_deref() else {
                 return Ok(Err(Reject::Invalid("plain shares not accepted by this pool".into())));
@@ -375,15 +443,15 @@ impl Pool {
                 Err(e) => return Ok(Err(Reject::Invalid(format!("certificate: {e}")))),
             }
         };
-        let mut dedup = [0u8; 96];
-        dedup[..48].copy_from_slice(id.as_bytes());
-        dedup[48..].copy_from_slice(header.statement_commitment.as_bytes());
-        let share = Share { miner, work: block_work(matched_target), time: now, height: header.height, worker };
+        let credited_target = credit_target(matched_target, &header.statement_commitment);
+        let share = Share { miner, work: block_work(credited_target), time: now, height: header.height, worker };
         let seq = match self.store.record_share(&dedup, &share)? {
             Recorded::Accepted { seq } => seq,
             Recorded::Duplicate => return Ok(Err(Reject::Duplicate)),
         };
-        let _ = self.vardiff_lock()?.record_share(&miner, &worker, self.cfg.share_shift, now);
+        if !is_web {
+            let _ = self.vardiff_lock()?.record_share(&miner, &worker, self.cfg.share_shift, now);
+        }
         if !is_block {
             return Ok(Ok(Accepted::Share { seq }));
         }

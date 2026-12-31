@@ -53,6 +53,9 @@ pub struct ServeArgs {
     pub rpc: RpcArgs,
     #[arg(long, default_value = "127.0.0.1:8090")]
     pub listen: SocketAddr,
+    /// Allow binding to a private (RFC1918/ULA) IP address for isolated container networks
+    #[arg(long)]
+    pub allow_private_listen: bool,
     /// Web origin allowed to call the bridge from a browser, e.g. `https://console.devnet.bombyx.network`
     /// (repeat for more; giving any replaces the default)
     #[arg(long = "allow-origin", default_value = "https://console.devnet.bombyx.network")]
@@ -208,8 +211,9 @@ pub fn spawn_driver(b: Arc<Bridge>, poll_ms: u64) {
 }
 
 fn serve(a: &ServeArgs) -> Result<()> {
-    if !a.listen.ip().is_loopback() {
-        return Err(format!("{}: the client bridge only binds a loopback address", a.listen));
+    let ip = a.listen.ip();
+    if !ip.is_loopback() && !(a.allow_private_listen && bombyx_channel::server::is_private(ip)) {
+        return Err(format!("{}: the client bridge only binds a loopback address (pass --allow-private-listen for private networks)", a.listen));
     }
     let b = Arc::new(Bridge::new(config(a)?)?);
     if keys::load(&a.data)?.is_empty() {

@@ -135,9 +135,78 @@ fn is_commit(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(a) => {
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || a.is_broadcast()
+                || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(a) => {
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || (a.segments()[0] & 0xfe00) == 0xfc00
+                || (a.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn repo_host_port(url: &str) -> Result<(&str, u16)> {
+    let rest = url.strip_prefix("https://").ok_or("code: repo must start with https://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("code: repo URL must not contain credentials or an empty host".into());
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']').ok_or("code: malformed IPv6 host in repo URL")?;
+        let port = match tail {
+            "" => 443,
+            t => t.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).ok_or("code: invalid port in repo URL")?,
+        };
+        Ok((host, port))
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| "code: invalid port in repo URL")?;
+        Ok((host, port))
+    } else {
+        Ok((authority, 443))
+    }
+}
+
 fn check_repo(s: &str) -> Result<()> {
     if !s.starts_with("https://") || s.len() > MAX_REPO || !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(format!("code: repo must be an https:// URL of at most {MAX_REPO} visible ASCII characters"));
+    }
+    let (host, _) = repo_host_port(s)?;
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return Err("code: repo host must be a public address".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_forbidden_ip(ip)
+    {
+        return Err("code: repo host must be a public address".into());
+    }
+    Ok(())
+}
+
+fn check_repo_public(s: &str) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    check_repo(s)?;
+    let (host, port) = repo_host_port(s)?;
+    let addrs = (host, port).to_socket_addrs().map_err(|_| "code: failed to resolve repo host".to_string())?;
+    let mut any = false;
+    for sa in addrs {
+        any = true;
+        if is_forbidden_ip(sa.ip()) {
+            return Err("code: repo host resolves to a non-public IP address".into());
+        }
+    }
+    if !any {
+        return Err("code: repo host did not resolve".into());
     }
     Ok(())
 }
@@ -497,10 +566,18 @@ impl Live {
     }
 
     fn fetch_commit(&self, repo: &str, commit: &str) -> Result<PathBuf> {
+        if self.protocol == "https" {
+            check_repo_public(repo)?;
+        }
         let dir = self.repo(commit)?;
         let key = format!("{repo} {commit}");
         if !self.fetched.borrow().contains(&key) {
-            git(&dir, &["fetch", "-q", "--depth=1", "--no-tags", "--", repo, commit], self.protocol, usize::MAX)?;
+            git(
+                &dir,
+                &["-c", "http.followRedirects=false", "fetch", "-q", "--depth=1", "--no-tags", "--", repo, commit],
+                self.protocol,
+                usize::MAX,
+            )?;
             let got = git(&dir, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"], self.protocol, 1024)?;
             if String::from_utf8_lossy(&got).trim() != commit {
                 return Err(format!("code: {repo} returned a different commit than {commit}"));
@@ -553,6 +630,22 @@ impl Fetch for Live {
     }
 }
 
+const MAX_GIT_WORK_BYTES: u64 = 64 << 20;
+
+fn dir_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = std::fs::read_dir(path) else { return 0 };
+    for ent in rd.flatten() {
+        let Ok(meta) = ent.metadata() else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_bytes(&ent.path()));
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
 fn git(dir: &Path, args: &[&str], protocol: &str, max_out: usize) -> Result<Vec<u8>> {
     let out_path = dir.join(".tool-out");
     let err_path = dir.join(".tool-err");
@@ -573,6 +666,7 @@ fn git(dir: &Path, args: &[&str], protocol: &str, max_out: usize) -> Result<Vec<
         .stderr(file(&err_path)?);
     let mut child = cmd.spawn().map_err(|e| format!("git: cannot run git: {e}"))?;
     let start = Instant::now();
+    let mut ticks = 0u32;
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| format!("git: {e}"))? {
             break s;
@@ -582,12 +676,17 @@ fn git(dir: &Path, args: &[&str], protocol: &str, max_out: usize) -> Result<Vec<
             let _ = child.wait();
             return Err(format!("git {}: timed out after {}s", args[0], GIT_TIMEOUT.as_secs()));
         }
+        ticks = ticks.wrapping_add(1);
+        if ticks % 10 == 0 && dir_bytes(dir) > MAX_GIT_WORK_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("git: repository data exceeds {MAX_GIT_WORK_BYTES} bytes limit"));
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
     if !status.success() {
-        let err = std::fs::read(&err_path).unwrap_or_default();
-        let msg: String = String::from_utf8_lossy(&err).chars().filter(|c| !c.is_control() || *c == ' ').take(300).collect();
-        return Err(format!("git {}: {}", args[0], msg.trim()));
+        let sub = args.iter().copied().find(|a| !a.starts_with('-') && *a != "http.followRedirects=false").unwrap_or("command");
+        return Err(format!("git {sub}: command failed"));
     }
     let len = std::fs::metadata(&out_path).map_err(|e| format!("git: {e}"))?.len();
     if len > max_out as u64 {

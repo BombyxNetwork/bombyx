@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -8,7 +9,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, reject
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use http_body_util::{BodyExt, Limited};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -89,6 +90,7 @@ impl RpcConfig {
 struct Ctx {
     cfg: Arc<RpcConfig>,
     svc: Arc<Service>,
+    rpc_requests: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -96,7 +98,11 @@ struct Slot(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
 
 pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(cfg.limits.max_conns.max(1)));
-    let router = Router::new().route("/", post(http_rpc).get(ws_rpc)).with_state(Ctx { cfg: cfg.clone(), svc });
+    let ctx = Ctx { cfg: cfg.clone(), svc, rpc_requests: Arc::new(AtomicU64::new(0)) };
+    let router = Router::new()
+        .route("/", post(http_rpc).get(ws_rpc))
+        .route("/metrics", get(http_metrics))
+        .with_state(ctx);
     loop {
         let (mut tcp, peer) = listener.accept().await?;
         if !cfg.allows(peer.ip()) {
@@ -131,6 +137,54 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"bombyxd\"")]).into_response()
 }
 
+async fn http_metrics(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx.cfg, &headers) {
+        return unauthorized();
+    }
+    let rpc_requests = ctx.rpc_requests.load(Ordering::Relaxed);
+    let svc = ctx.svc.clone();
+    let body = tokio::task::spawn_blocking(move || render_metrics(&svc, rpc_requests)).await;
+    match body {
+        Ok(Ok(text)) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn render_metrics(svc: &Service, rpc_requests: u64) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let info = svc.node.info()?;
+    let peers = svc.node.peers()?;
+    let banned = svc.node.banned().len();
+    let m = svc.node.metrics();
+    let inbound = peers.peers.iter().filter(|p| p.kind == bombyx_net::PeerKind::Inbound).count();
+    let outbound = peers.peers.len().saturating_sub(inbound);
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "bombyx_node_height {}", info.height);
+    let _ = writeln!(out, "bombyx_node_mining_height {}", info.mining_height);
+    let _ = writeln!(out, "bombyx_node_final_height {}", info.final_height);
+    let _ = writeln!(out, "bombyx_node_synced {}", u8::from(info.synced));
+    let _ = writeln!(out, "bombyx_node_peers {}", info.peers);
+    let _ = writeln!(out, "bombyx_node_peers_inbound {inbound}");
+    let _ = writeln!(out, "bombyx_node_peers_outbound {outbound}");
+    let _ = writeln!(out, "bombyx_node_addrbook_new {}", peers.book_new);
+    let _ = writeln!(out, "bombyx_node_addrbook_tried {}", peers.book_tried);
+    let _ = writeln!(out, "bombyx_node_banned_active {banned}");
+    let _ = writeln!(out, "bombyx_node_mempool_txs {}", info.mempool_txs);
+    let _ = writeln!(out, "bombyx_node_mempool_bytes {}", info.mempool_bytes);
+    let _ = writeln!(out, "bombyx_node_orphans {}", info.orphans);
+    let _ = writeln!(out, "bombyx_node_blocks_accepted_total {}", m.blocks_accepted);
+    let _ = writeln!(out, "bombyx_node_blocks_rejected_total {}", m.blocks_rejected);
+    let _ = writeln!(out, "bombyx_node_last_block_accept_us {}", m.last_block_accept_us);
+    let _ = writeln!(out, "bombyx_node_reorgs_total {}", m.reorgs);
+    let _ = writeln!(out, "bombyx_node_reorg_max_depth {}", m.reorg_max_depth);
+    let _ = writeln!(out, "bombyx_node_peers_banned_total {}", m.peers_banned);
+    let _ = writeln!(out, "bombyx_node_votes_counted_total {}", m.votes_counted);
+    let _ = writeln!(out, "bombyx_node_votes_cast_total {}", m.votes_cast);
+    let _ = writeln!(out, "bombyx_node_mempool_removed_total {}", m.mempool_removed);
+    let _ = writeln!(out, "bombyx_node_rpc_requests_total {rpc_requests}");
+    Ok(out)
+}
+
 async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Response {
     let lim = &ctx.cfg.limits;
     if !authorized(&ctx.cfg, &headers) {
@@ -141,6 +195,7 @@ async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Res
         let _ = tokio::time::timeout(lim.read_timeout, drain).await;
         return unauthorized();
     }
+    ctx.rpc_requests.fetch_add(1, Ordering::Relaxed);
     let read = tokio::time::timeout(lim.read_timeout, Limited::new(body, lim.max_body).collect()).await;
     let bytes = match read {
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),

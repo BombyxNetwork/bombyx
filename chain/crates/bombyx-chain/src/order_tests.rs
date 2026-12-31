@@ -2,7 +2,10 @@ use bombyx_consensus::SignedTBlock;
 use bombyx_crypto::{Address, Keypair, SpendPolicy};
 use bombyx_orders::{ANCHOR_WINDOW_BLOCKS as K, OrderError, Role, fee_split};
 use bombyx_primitives::{ATOMS_PER_BOMX, Amount, Hash48};
-use bombyx_tx::order::{avail_msg, batch_msg, close_msg, dispute_msg, order_id, receipt_msg, ruling_msg, start_msg};
+use bombyx_tx::order::{
+    avail_msg, batch_msg, challenge_msg, checkpoint_msg, close_msg, deliver_msg, dispute_msg, order_id, receipt_msg,
+    ruling_msg, start_msg,
+};
 use bombyx_tx::{
     BatchAuth, BondLock, Closing, EscrowLock, Lock, OrderAction, OrderTerms, OutPoint, Party, Pending,
     Receipt, Transaction, TxIn, TxOut, authorize, build_signed_transfer, placeholder_witness, sign_inputs,
@@ -126,6 +129,16 @@ impl Env {
         Receipt { seq, cumulative: cum, auth: authorize(signer, &msg).unwrap() }
     }
 
+    fn checkpoint_action(&self, oid: &Hash48, r: Receipt) -> OrderAction {
+        let msg = checkpoint_msg(&self.c.params().chain_id, oid, r.seq, r.cumulative);
+        OrderAction::Checkpoint { receipt: r, provider: authorize(&self.prov, &msg).unwrap() }
+    }
+
+    fn challenge_action(&self, oid: &Hash48, r: Receipt) -> OrderAction {
+        let msg = challenge_msg(&self.c.params().chain_id, oid, r.seq, r.cumulative);
+        OrderAction::Challenge { receipt: r, provider: authorize(&self.prov, &msg).unwrap() }
+    }
+
     fn escrow(&self, op: &OutPoint) -> (TxOut, EscrowLock) {
         let e = self.c.utxo(op).unwrap().expect("escrow utxo");
         match e.out.lock {
@@ -195,7 +208,7 @@ fn open_checkpoint_coop_close() {
 
     let (_, e) = env.escrow(&esc0);
     let r1 = env.receipt(&env.cust, &oid, 1, bomx(1));
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r1.clone() }, env.checkpoint_outputs(&e, &r1));
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r1.clone()), env.checkpoint_outputs(&e, &r1));
     let esc1 = OutPoint { txid: tx.txid(), index: 0 };
     let blk = env.mine(vec![tx]);
     assert_eq!(env.c.orders_of(&parties[3]).unwrap()[0].0, esc1);
@@ -252,8 +265,8 @@ fn unilateral_close_challenge_and_finalize() {
 
     let r1 = env.receipt(&env.cust, &oid, 1, bomx(1));
     let start = OrderAction::StartClose {
-        initiator: Party::Customer,
-        auth: authorize(&env.cust, &start_msg(&env.c.params().chain_id, &oid)).unwrap(),
+        initiator: Party::Provider,
+        auth: authorize(&env.prov, &start_msg(&env.c.params().chain_id, &oid, Some((r1.seq, r1.cumulative)))).unwrap(),
         receipt: Some(r1),
         anchor: env.height() + 1,
     };
@@ -272,20 +285,33 @@ fn unilateral_close_challenge_and_finalize() {
     let r3 = env.receipt(&env.cust, &oid, 3, bomx(3));
     let closing3 = Closing { cumulative: bomx(3), seq: 3, deadline };
     let out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing: Some(closing3), ..e }) };
-    let tx = env.order_tx(esc1, None, OrderAction::Challenge { receipt: r3 }, vec![out]);
+    let tx = env.order_tx(esc1, None, env.challenge_action(&oid, r3), vec![out]);
     let esc2 = OutPoint { txid: tx.txid(), index: 0 };
     env.mine(vec![tx]);
 
     let (v2, e2) = env.escrow(&esc2);
     let r2 = env.receipt(&env.cust, &oid, 2, bomx(4));
-    let stale = env.order_tx(esc2, None, OrderAction::Challenge { receipt: r2 }, vec![v2.clone()]);
+    let stale = env.order_tx(esc2, None, env.challenge_action(&oid, r2), vec![v2.clone()]);
     assert_eq!(order_err(env.try_tx(stale)), OrderError::ReceiptSeq);
+
+    // Downgrading closing.cumulative back to 0 via Challenge is rejected on chain.
+    let downgrade_r = env.receipt(&env.cust, &oid, 4, Amount::ZERO);
+    let downgrade_out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing: Some(Closing { cumulative: Amount::ZERO, seq: 4, deadline }), ..e }) };
+    let downgrade = env.order_tx(esc2, None, env.challenge_action(&oid, downgrade_r), vec![downgrade_out]);
+    assert_eq!(order_err(env.try_tx(downgrade)), OrderError::Cumulative);
+
+    // Customer cannot unilaterally submit a 1-atom Challenge with seq = u64::MAX without provider auth.
+    let poison_r = env.receipt(&env.cust, &oid, u64::MAX, amt(bomx(3).atoms() + 1));
+    let poison_auth = authorize(&env.cust, &challenge_msg(&env.chain_id(), &oid, u64::MAX, amt(bomx(3).atoms() + 1))).unwrap();
+    let poison_out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing: Some(Closing { cumulative: amt(bomx(3).atoms() + 1), seq: u64::MAX, deadline }), ..e }) };
+    let poison = env.order_tx(esc2, None, OrderAction::Challenge { receipt: poison_r, provider: poison_auth }, vec![poison_out]);
+    assert_eq!(order_err(env.try_tx(poison)), OrderError::Auth(Role::Provider));
 
     while env.height() < deadline {
         env.mine(vec![]);
     }
     let r9 = env.receipt(&env.cust, &oid, 9, bomx(5));
-    let late = env.order_tx(esc2, None, OrderAction::Challenge { receipt: r9 }, vec![v2]);
+    let late = env.order_tx(esc2, None, env.challenge_action(&oid, r9), vec![v2]);
     assert_eq!(order_err(env.try_tx(late)), OrderError::ChallengeEnded);
 
     let fin = env.order_tx(esc2, Some(bond_op), OrderAction::Finalize, env.settle_outputs(&e2, bomx(3), bomx(2)));
@@ -301,38 +327,66 @@ fn receipt_and_signature_attacks() {
     let chain = env.c.params().chain_id;
 
     let forged = env.receipt(&env.prov, &oid, 1, bomx(4));
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: forged.clone() }, env.checkpoint_outputs(&e, &forged));
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, forged.clone()), env.checkpoint_outputs(&e, &forged));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Auth(Role::Customer));
+
+    // Customer cannot unilaterally checkpoint with seq = u64::MAX and 1 atom to front-run Deliver.
+    let poison_cp = env.receipt(&env.cust, &oid, u64::MAX, amt(1));
+    let poison_cp_auth = authorize(&env.cust, &checkpoint_msg(&chain, &oid, u64::MAX, amt(1))).unwrap();
+    let tx = env.order_tx(
+        esc0,
+        None,
+        OrderAction::Checkpoint { receipt: poison_cp.clone(), provider: poison_cp_auth },
+        env.checkpoint_outputs(&e, &poison_cp),
+    );
+    assert_eq!(order_err(env.try_tx(tx)), OrderError::Auth(Role::Provider));
+
+    // Customer cannot attach a receipt to StartClose (zero-cost seq = u64::MAX poisoning).
+    let zero_rc = env.receipt(&env.cust, &oid, u64::MAX, Amount::ZERO);
+    let poison_start = OrderAction::StartClose {
+        initiator: Party::Customer,
+        auth: authorize(&env.cust, &start_msg(&chain, &oid, Some((u64::MAX, Amount::ZERO)))).unwrap(),
+        receipt: Some(zero_rc),
+        anchor: env.height() + 1,
+    };
+    let closing_poison = Closing { cumulative: Amount::ZERO, seq: u64::MAX, deadline: env.height() + 1 + K + u64::from(CHALLENGE) };
+    let poison_start_tx = env.order_tx(
+        esc0,
+        None,
+        poison_start,
+        vec![TxOut { value: bomx(5), lock: Lock::escrow(EscrowLock { closing: Some(closing_poison), ..e }) }],
+    );
+    assert_eq!(order_err(env.try_tx(poison_start_tx)), OrderError::CustomerReceipt);
 
     let other = bombyx_tx::ChainId::from_network("other");
     let mut r = env.receipt(&env.cust, &oid, 1, bomx(1));
     r.auth = authorize(&env.cust, &receipt_msg(&other, &oid, 1, bomx(1))).unwrap();
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r.clone() }, env.checkpoint_outputs(&e, &r));
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r.clone()), env.checkpoint_outputs(&e, &r));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Signature);
 
     let r1 = env.receipt(&env.cust, &oid, 1, bomx(1));
     let mut outs = env.checkpoint_outputs(&e, &r1);
     outs[1].value = amt(outs[1].value.atoms() + 1);
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r1.clone() }, outs);
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r1.clone()), outs);
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Outputs);
 
     let mut outs = env.checkpoint_outputs(&e, &r1);
     let (_, ev) = (0, e);
     outs[1].value = amt(outs[1].value.atoms() - 1);
     outs.push(TxOut { value: amt(1), lock: Lock::escrow(ev) });
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r1.clone() }, outs);
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r1.clone()), outs);
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Outputs);
 
     let r5 = env.receipt(&env.cust, &oid, 1, bomx(5));
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r5 }, vec![TxOut::pay(amt(1), addr(&env.cust))]);
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r5), vec![TxOut::pay(amt(1), addr(&env.cust))]);
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Cumulative);
 
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r1.clone() }, env.checkpoint_outputs(&e, &r1));
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r1.clone()), env.checkpoint_outputs(&e, &r1));
     let esc1 = OutPoint { txid: tx.txid(), index: 0 };
     env.mine(vec![tx]);
     let (_, e1) = env.escrow(&esc1);
     let replay = env.receipt(&env.cust, &oid, 1, bomx(2));
-    let tx = env.order_tx(esc1, None, OrderAction::Checkpoint { receipt: replay.clone() }, env.checkpoint_outputs(&e1, &replay));
+    let tx = env.order_tx(esc1, None, env.checkpoint_action(&oid, replay.clone()), env.checkpoint_outputs(&e1, &replay));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::ReceiptSeq);
 
     let msg = close_msg(&chain, &oid, bomx(1));
@@ -452,7 +506,7 @@ fn reorg_restores_escrow() {
     let fork = env.c.tip().unwrap();
     let (_, e) = env.escrow(&esc0);
     let r1 = env.receipt(&env.cust, &oid, 1, bomx(1));
-    let tx = env.order_tx(esc0, None, OrderAction::Checkpoint { receipt: r1.clone() }, env.checkpoint_outputs(&e, &r1));
+    let tx = env.order_tx(esc0, None, env.checkpoint_action(&oid, r1.clone()), env.checkpoint_outputs(&e, &r1));
     env.mine(vec![tx]);
     assert!(env.c.utxo(&esc0).unwrap().is_none());
 
@@ -495,18 +549,21 @@ impl Env {
             auth: authorize(&self.cust, &batch_msg(&chain, &e.order_id, seq, cum, price, deliver_by, &input)).unwrap(),
         };
         let gateway = authorize(gw, &avail_msg(&chain, &e.order_id, seq, &result)).unwrap();
+        let provider = authorize(&self.prov, &deliver_msg(&chain, &e.order_id, seq, cum, price, deliver_by, &input, &result, None)).unwrap();
+        let review_deadline = self.height() + 1 + K + u64::from(REVIEW);
         let p = Pending {
             seq,
             cumulative: cum,
             price,
             input_commitment: input,
             result_commitment: result,
-            review_deadline: self.height() + 1 + K + u64::from(REVIEW),
+            review_deadline,
             arb_deadline: None,
         };
-        let out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { pending: Some(p), ..e }) };
+        let closing = e.closing.map(|c| Closing { deadline: c.deadline.max(review_deadline + u64::from(e.terms.challenge_blocks)), ..c });
+        let out = TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing, pending: Some(p), ..e }) };
         let anchor = self.height() + 1;
-        self.order_tx(op, None, OrderAction::Deliver { batch, result_commitment: result, gateway, receipt: None, anchor }, vec![out])
+        self.order_tx(op, None, OrderAction::Deliver { batch, result_commitment: result, gateway, provider, receipt: None, anchor }, vec![out])
     }
 
     fn dispute_tx(&self, op: OutPoint) -> Transaction {
@@ -515,11 +572,13 @@ impl Env {
         let p = e.pending.expect("pending");
         let auth = authorize(&self.cust, &dispute_msg(&chain, &e.order_id, p.seq)).unwrap();
         let anchor = self.height() + 1;
-        let p = Pending { arb_deadline: Some(anchor + K + u64::from(ARB)), ..p };
+        let arb_deadline = anchor + K + u64::from(ARB);
+        let p = Pending { arb_deadline: Some(arb_deadline), ..p };
+        let closing = e.closing.map(|c| Closing { deadline: c.deadline.max(arb_deadline + u64::from(e.terms.challenge_blocks)), ..c });
         let dep = e.terms.dispute_deposit;
         let (cop, cout) = self.coin(&self.cust);
         let outputs = vec![
-            TxOut { value: v.value.checked_add(dep).unwrap(), lock: Lock::escrow(EscrowLock { pending: Some(p), ..e }) },
+            TxOut { value: v.value.checked_add(dep).unwrap(), lock: Lock::escrow(EscrowLock { closing, pending: Some(p), ..e }) },
             TxOut::pay(cout.value.checked_sub(dep).unwrap(), addr(&self.cust)),
         ];
         let funding = vec![TxIn { prev: cop, witness: placeholder_witness(&self.cust).unwrap() }];
@@ -586,7 +645,7 @@ fn review_expiry_pays_provider() {
     let review_deadline = e1.pending.unwrap().review_deadline;
 
     let r = env.receipt(&env.cust, &oid, 2, bomx(2));
-    let tx = env.order_tx(esc1, None, OrderAction::Checkpoint { receipt: r.clone() }, env.checkpoint_outputs(&e1, &r));
+    let tx = env.order_tx(esc1, None, env.checkpoint_action(&oid, r.clone()), env.checkpoint_outputs(&e1, &r));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Pending);
     assert_eq!(order_err(env.try_tx(env.expire_tx(esc1))), OrderError::ReviewOpen);
 
@@ -686,7 +745,7 @@ fn final_batch_through_unilateral_close() {
     let deadline = env.height() + 1 + K + u64::from(CHALLENGE);
     let start = OrderAction::StartClose {
         initiator: Party::Provider,
-        auth: authorize(&env.prov, &start_msg(&env.chain_id(), &oid)).unwrap(),
+        auth: authorize(&env.prov, &start_msg(&env.chain_id(), &oid, None)).unwrap(),
         receipt: None,
         anchor: env.height() + 1,
     };
@@ -697,7 +756,7 @@ fn final_batch_through_unilateral_close() {
 
     let (v2, e2) = env.escrow(&esc2);
     let r = env.receipt(&env.cust, &oid, 2, bomx(1));
-    let tx = env.order_tx(esc2, None, OrderAction::Challenge { receipt: r }, vec![v2]);
+    let tx = env.order_tx(esc2, None, env.challenge_action(&oid, r), vec![v2]);
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Pending);
     let tx = env.order_tx(esc2, Some(bond_op), OrderAction::Finalize, env.settle_outputs(&e2, bomx(5), bomx(2)));
     assert_eq!(order_err(env.try_tx(tx)), OrderError::Pending);
@@ -705,9 +764,10 @@ fn final_batch_through_unilateral_close() {
     env.mine_until_next(e2.pending.unwrap().review_deadline);
     let esc3 = env.step(env.expire_tx(esc2));
     let (_, e3) = env.escrow(&esc3);
-    assert_eq!(e3.closing, Some(Closing { cumulative: bomx(5), seq: 1, deadline }));
+    let extended = deadline.max(e2.pending.unwrap().review_deadline + u64::from(CHALLENGE));
+    assert_eq!(e3.closing, Some(Closing { cumulative: bomx(5), seq: 1, deadline: extended }));
 
-    env.mine_until_next(deadline + 1);
+    env.mine_until_next(extended + 1);
     env.mine(vec![env.order_tx(esc3, Some(bond_op), OrderAction::Finalize, env.settle_outputs(&e3, bomx(5), bomx(2)))]);
     assert_eq!(env.pay_balance(&addr(&env.prov)), prov0 + 485_000_000 + bomx(2).atoms());
     assert_eq!(env.pay_balance(&addr(&env.cust)), cust0);
@@ -833,7 +893,7 @@ fn anchor_range_and_window_floor() {
             None,
             OrderAction::StartClose {
                 initiator: Party::Provider,
-                auth: authorize(&env.prov, &start_msg(&env.chain_id(), &oid)).unwrap(),
+                auth: authorize(&env.prov, &start_msg(&env.chain_id(), &oid, None)).unwrap(),
                 receipt: None,
                 anchor,
             },
@@ -863,13 +923,19 @@ impl Env {
             auth: authorize(&self.cust, &batch_msg(&chain, &e.order_id, seq, cum, price, deliver_by, &input)).unwrap(),
         };
         let gateway = authorize(&self.gw, &avail_msg(&chain, &e.order_id, seq, &result)).unwrap();
+        let provider = authorize(
+            &self.prov,
+            &deliver_msg(&chain, &e.order_id, seq, cum, price, deliver_by, &input, &result, Some((rc.seq, rc.cumulative))),
+        )
+        .unwrap();
+        let review_deadline = self.height() + 1 + K + u64::from(REVIEW);
         let pending = Some(Pending {
             seq,
             cumulative: cum,
             price,
             input_commitment: input,
             result_commitment: result,
-            review_deadline: self.height() + 1 + K + u64::from(REVIEW),
+            review_deadline,
             arb_deadline: None,
         });
         let outs = match e.closing {
@@ -881,11 +947,15 @@ impl Env {
                 o
             }
             Some(c) => {
-                let closing = Some(Closing { cumulative: rc.cumulative, seq: rc.seq, deadline: c.deadline });
+                let closing = Some(Closing {
+                    cumulative: rc.cumulative,
+                    seq: rc.seq,
+                    deadline: c.deadline.max(review_deadline + u64::from(e.terms.challenge_blocks)),
+                });
                 vec![TxOut { value: v.value, lock: Lock::escrow(EscrowLock { closing, pending, ..e }) }]
             }
         };
-        let action = OrderAction::Deliver { batch, result_commitment: result, gateway, receipt: Some(rc), anchor: self.height() + 1 };
+        let action = OrderAction::Deliver { batch, result_commitment: result, gateway, provider, receipt: Some(rc), anchor: self.height() + 1 };
         self.order_tx(op, None, action, outs)
     }
 }
@@ -901,7 +971,29 @@ fn deliver_with_receipt_settles_then_opens_review() {
     let Transaction::Order { action: OrderAction::Deliver { batch, result_commitment, gateway, anchor, .. }, outputs, .. } = &tx else {
         unreachable!()
     };
-    let bare = OrderAction::Deliver { batch: batch.clone(), result_commitment: *result_commitment, gateway: gateway.clone(), receipt: None, anchor: *anchor };
+    let bare_provider = authorize(
+        &env.prov,
+        &deliver_msg(
+            &env.chain_id(),
+            &oid,
+            batch.seq,
+            batch.cumulative,
+            batch.price,
+            batch.deliver_by,
+            &batch.input_commitment,
+            result_commitment,
+            None,
+        ),
+    )
+    .unwrap();
+    let bare = OrderAction::Deliver {
+        batch: batch.clone(),
+        result_commitment: *result_commitment,
+        gateway: gateway.clone(),
+        provider: bare_provider,
+        receipt: None,
+        anchor: *anchor,
+    };
     let mut bare_outs = outputs[..1].to_vec();
     let Lock::Escrow(l) = &mut bare_outs[0].lock else { unreachable!() };
     (l.settled, l.seq) = (Amount::ZERO, 0);
@@ -951,7 +1043,7 @@ fn deliver_with_receipt_while_closing_acts_as_challenge() {
     let deadline = env.height() + 1 + K + u64::from(CHALLENGE);
     let start = OrderAction::StartClose {
         initiator: Party::Customer,
-        auth: authorize(&env.cust, &start_msg(&env.chain_id(), &oid)).unwrap(),
+        auth: authorize(&env.cust, &start_msg(&env.chain_id(), &oid, None)).unwrap(),
         receipt: None,
         anchor: env.height() + 1,
     };
@@ -962,14 +1054,15 @@ fn deliver_with_receipt_while_closing_acts_as_challenge() {
     let esc2 = env.step(env.deliver_rc_tx(esc1, r1.clone(), 2, bomx(4)));
     let (v2, e2) = env.escrow(&esc2);
     assert_eq!(v2.value, bomx(5));
-    assert_eq!(e2.closing, Some(Closing { cumulative: bomx(1), seq: 1, deadline }));
+    let extended = deadline.max(e2.pending.unwrap().review_deadline + u64::from(CHALLENGE));
+    assert_eq!(e2.closing, Some(Closing { cumulative: bomx(1), seq: 1, deadline: extended }));
     assert_eq!(e2.pending.unwrap().cumulative, bomx(5));
 
     env.mine_until_next(e2.pending.unwrap().review_deadline);
     let esc3 = env.step(env.expire_tx(esc2));
     let (_, e3) = env.escrow(&esc3);
-    assert_eq!(e3.closing, Some(Closing { cumulative: bomx(5), seq: 2, deadline }));
-    env.mine_until_next(deadline + 1);
+    assert_eq!(e3.closing, Some(Closing { cumulative: bomx(5), seq: 2, deadline: extended }));
+    env.mine_until_next(extended + 1);
     env.mine(vec![env.order_tx(esc3, Some(bond_op), OrderAction::Finalize, env.settle_outputs(&e3, bomx(5), bomx(2)))]);
     assert_eq!(env.pay_balance(&addr(&env.prov)), prov0 + 485_000_000 + bomx(2).atoms());
 }
@@ -982,7 +1075,7 @@ fn deliver_with_receipt_after_challenge_period_rejected() {
     let deadline = env.height() + 1 + K + u64::from(CHALLENGE);
     let start = OrderAction::StartClose {
         initiator: Party::Customer,
-        auth: authorize(&env.cust, &start_msg(&env.chain_id(), &oid)).unwrap(),
+        auth: authorize(&env.cust, &start_msg(&env.chain_id(), &oid, None)).unwrap(),
         receipt: None,
         anchor: env.height() + 1,
     };

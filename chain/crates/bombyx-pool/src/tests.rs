@@ -1072,11 +1072,21 @@ fn vardiff_retargets_fast_slow_enforces_grace_work_and_keeps_legacy_compat() {
     assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1210), 9);
     assert_eq!(vd.record_share(&m_slow, &w_slow, 8, 1265), 10);
 
-    // Bounded capacity (max_workers = 2): inserting a 3rd worker evicts the oldest last_seen (m_fast @ 1010).
+    // Unauthenticated job_shift polls from new workers go into the pending table and MUST NOT evict verified workers.
     let m_third = miner(24);
     let w_third = WorkerName::parse("web-3").unwrap();
-    assert_eq!(vd.job_shift(m_third, w_third, 8, 1300), 8);
-    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1301), (8, None));
+    for i in 0..8u8 {
+        let m_flood = miner(40 + i);
+        assert_eq!(vd.job_shift(m_flood, w_third, 8, 1300 + u64::from(i)), 8);
+    }
+    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1310), (7, None));
+    assert_eq!(vd.accepted_shifts(&m_slow, &w_slow, 8, 1310), (10, None));
+
+    // Bounded capacity (max_workers = 2): once a 3rd worker submits a valid share, it promotes into verified and evicts the oldest verified worker (m_fast @ 1010).
+    assert_eq!(vd.job_shift(m_third, w_third, 8, 1320), 8);
+    assert_eq!(vd.record_share(&m_third, &w_third, 8, 1321), 8);
+    assert_eq!(vd.accepted_shifts(&m_fast, &w_fast, 8, 1322), (8, None));
+    assert_eq!(vd.accepted_shifts(&m_slow, &w_slow, 8, 1322), (10, None));
 }
 
 #[test]
@@ -1414,4 +1424,144 @@ fn async_plain_share_returns_immediately_holds_lock_and_records_block() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].finder, m1);
     assert_eq!(app.pool.store.miner(&m1).unwrap().shares, 2);
+}
+
+#[test]
+fn job_endpoint_rate_limits_per_ip() {
+    let (_node, rpc) = node();
+    let owner = address_of(&pool_key());
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-job-rl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        rpc,
+        address: owner,
+        share_shift: SHIFT,
+        fee_bps: FEE_BPS,
+        window_factor: 2,
+        vardiff: crate::vardiff::VardiffConfig::enabled_defaults(SHIFT),
+    };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
+    let app = App::new(pool);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let r = crate::api::router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        a
+    });
+    let m1 = miner(71).to_text(app.pool.net);
+    let mut got_429 = false;
+    for i in 0..80 {
+        let r = bombyx_wallet::http::http(
+            bombyx_wallet::http::Endpoint::Plain(addr),
+            "GET",
+            &format!("/v1/job?address={m1}&worker=flood-{i}"),
+            &[],
+            b"",
+        )
+        .unwrap();
+        if r.status == 429 {
+            got_429 = true;
+            break;
+        }
+        assert_eq!(r.status, 200);
+    }
+    assert!(got_429, "GET /v1/job must rate-limit flooding from one IP");
+    drop(rt);
+}
+
+#[test]
+fn web_shares_do_not_shift_native_vardiff() {
+    use crate::store::WorkerName;
+    use crate::vardiff::VardiffConfig;
+    use bombyx_pouw::plain::{Opening, PlainShare, PlainShareBackend, SHARE_PLAIN, leaf_indices, sibling_count, tile_indices, total_leaves};
+    use bombyx_pouw::{CERT_POUW_V2_PQ, PUBLIC_DATA_LEN, PouwHeader, statement_commitment};
+
+    fn easy_pd(share: &PlainShare) -> [u8; PUBLIC_DATA_LEN] {
+        let mut pd = [0u8; PUBLIC_DATA_LEN];
+        pd[0..4].copy_from_slice(&share.k.to_le_bytes());
+        pd[4..6].copy_from_slice(&share.rank.to_le_bytes());
+        pd[148..152].copy_from_slice(&share.m.to_le_bytes());
+        pd[152..156].copy_from_slice(&share.n.to_le_bytes());
+        pd[156..160].copy_from_slice(&share.t_rows.to_le_bytes());
+        pd[160..164].copy_from_slice(&share.t_cols.to_le_bytes());
+        pd[100] = share.a.leaves.first().map_or(0, |l| l[0]);
+        pd
+    }
+    struct EasyPlain;
+    impl PlainShareBackend for EasyPlain {
+        fn evaluate(&self, _header: &PouwHeader, share: &PlainShare) -> Result<[u8; PUBLIC_DATA_LEN], &'static str> {
+            Ok(easy_pd(share))
+        }
+        fn meets(&self, header: &PouwHeader, _pd: &[u8; PUBLIC_DATA_LEN], bound_nbits: u32) -> bool {
+            bound_nbits != header.nbits
+        }
+        fn prove(&self, _header: &PouwHeader, _share: &PlainShare) -> Result<([u8; PUBLIC_DATA_LEN], Vec<u8>), String> {
+            unreachable!()
+        }
+    }
+
+    let (node, rpc) = node();
+    let owner = address_of(&pool_key());
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-webvd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vd = VardiffConfig {
+        enabled: true,
+        target_secs: 20,
+        min_shift: 0,
+        max_shift: 12,
+        retarget_shares: 2,
+        grace_secs: 60,
+        max_workers: 64,
+    };
+    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2, vardiff: vd };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT)
+        .unwrap()
+        .with_plain(Box::new(EasyPlain));
+    let _keep = node;
+
+    let m = miner(81);
+    let w = WorkerName::parse("same-worker").unwrap();
+    let (j0, s0) = pool.job_for(Some((m, w)), 3000).unwrap();
+    assert_eq!(s0, SHIFT);
+
+    // Tighten native vardiff via 2 fast native shares.
+    let mut nonce = 0u64;
+    for i in 0..2u64 {
+        let (h, c) = find(&j0, &mut nonce, false);
+        assert!(pool.submit_share(m, w, &encode_share(&h, &c), 3001 + i).unwrap().is_ok());
+    }
+    let tightened = pool.worker_shift(&m, &w);
+    assert_eq!(tightened, SHIFT - 1);
+
+    // Slow web shares from the same (miner, worker) must NOT relax native vardiff.
+    let a_leaves = leaf_indices(&tile_indices(0), 1024);
+    let na = a_leaves.len();
+    let sa = sibling_count(&a_leaves, total_leaves(128, 1024));
+    for i in 0..2u8 {
+        let mut share = PlainShare {
+            m: 128,
+            n: 128,
+            k: 1024,
+            rank: 64,
+            t_rows: 0,
+            t_cols: 0,
+            a: Opening { leaves: vec![[0u8; 1024]; na], siblings: vec![[0u8; 32]; sa] },
+            bt: Opening { leaves: vec![[0u8; 1024]; na], siblings: vec![[0u8; 32]; sa] },
+        };
+        share.a.leaves[0][0] = i + 1;
+        let pd = easy_pd(&share);
+        let mut hdr = j0.header;
+        hdr.statement_commitment = statement_commitment(CERT_POUW_V2_PQ, &pd);
+        let body = encode_share(&hdr, &Certificate { version: SHARE_PLAIN, proof: share.encode() });
+        let res = pool.submit_web_share(m, w, &body, 3200 + u64::from(i) * 200).unwrap();
+        assert!(res.is_ok(), "web share {i} failed: {res:?}");
+    }
+    assert_eq!(pool.worker_shift(&m, &w), tightened);
+    let _ = std::fs::remove_dir_all(&dir);
 }

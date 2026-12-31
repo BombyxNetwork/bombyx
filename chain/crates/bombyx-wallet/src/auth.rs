@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use bombyx_tx::order::{avail_msg, batch_msg, close_msg, dispute_msg, receipt_msg, ruling_msg, start_msg};
+use bombyx_tx::order::{
+    avail_msg, batch_msg, challenge_msg, checkpoint_msg, close_msg, deliver_msg, dispute_msg, receipt_msg, ruling_msg,
+    start_msg,
+};
 use bombyx_tx::{Authorization, BatchAuth, ChainId, Party, Receipt, authorize};
 
 use bombyx_crypto::Keypair;
@@ -94,6 +97,22 @@ impl AuthFile {
     pub fn receipt(&self) -> Result<Receipt> {
         Ok(Receipt { seq: self.u64("seq")?, cumulative: self.amount("cumulative")?, auth: self.auth.clone() })
     }
+
+    pub fn opt_receipt_meta(&self) -> Result<Option<(u64, Amount)>> {
+        match (self.fields.contains_key("seq"), self.fields.contains_key("cumulative")) {
+            (false, false) => Ok(None),
+            (true, true) => Ok(Some((self.u64("seq")?, self.amount("cumulative")?))),
+            _ => Err("start authorization must include both seq and cumulative, or neither".into()),
+        }
+    }
+
+    pub fn opt_deliver_receipt_meta(&self) -> Result<Option<(u64, Amount)>> {
+        match (self.fields.contains_key("receipt_seq"), self.fields.contains_key("receipt_cumulative")) {
+            (false, false) => Ok(None),
+            (true, true) => Ok(Some((self.u64("receipt_seq")?, self.amount("receipt_cumulative")?))),
+            _ => Err("deliver authorization must include both receipt_seq and receipt_cumulative, or neither".into()),
+        }
+    }
 }
 
 
@@ -113,10 +132,21 @@ impl AuthFile {
 #[derive(Clone, Debug)]
 pub enum AuthRequest {
     Receipt { seq: u64, cumulative: Amount },
+    Checkpoint { seq: u64, cumulative: Amount },
+    Challenge { seq: u64, cumulative: Amount },
     Batch { seq: u64, cumulative: Amount, price: Amount, deliver_by: u64, input: Hash48 },
     Close { cumulative: Amount },
-    Start { party: Party },
+    Start { party: Party, receipt: Option<(u64, Amount)> },
     Avail { seq: u64, result: Hash48 },
+    Deliver {
+        seq: u64,
+        cumulative: Amount,
+        price: Amount,
+        deliver_by: u64,
+        input: Hash48,
+        result: Hash48,
+        receipt: Option<(u64, Amount)>,
+    },
     Dispute { seq: u64 },
     Ruling { seq: u64, for_provider: bool, penalty: Amount },
 }
@@ -130,6 +160,16 @@ pub fn message(chain: &ChainId, order: Hash48, req: AuthRequest) -> (&'static st
             put("cumulative", c.atoms().to_string());
             ("receipt", receipt_msg(chain, &order, seq, c))
         }
+        AuthRequest::Checkpoint { seq, cumulative: c } => {
+            put("seq", seq.to_string());
+            put("cumulative", c.atoms().to_string());
+            ("checkpoint", checkpoint_msg(chain, &order, seq, c))
+        }
+        AuthRequest::Challenge { seq, cumulative: c } => {
+            put("seq", seq.to_string());
+            put("cumulative", c.atoms().to_string());
+            ("challenge", challenge_msg(chain, &order, seq, c))
+        }
         AuthRequest::Batch { seq, cumulative: c, price: p, deliver_by, input: i } => {
             put("seq", seq.to_string());
             put("cumulative", c.atoms().to_string());
@@ -142,14 +182,31 @@ pub fn message(chain: &ChainId, order: Hash48, req: AuthRequest) -> (&'static st
             put("cumulative", c.atoms().to_string());
             ("close", close_msg(chain, &order, c))
         }
-        AuthRequest::Start { party } => {
+        AuthRequest::Start { party, receipt } => {
             put("party", match party { Party::Customer => "customer", Party::Provider => "provider" }.into());
-            ("start", start_msg(chain, &order))
+            if let Some((seq, c)) = receipt {
+                put("seq", seq.to_string());
+                put("cumulative", c.atoms().to_string());
+            }
+            ("start", start_msg(chain, &order, receipt))
         }
         AuthRequest::Avail { seq, result: r } => {
             put("seq", seq.to_string());
             put("result", r.to_string());
             ("avail", avail_msg(chain, &order, seq, &r))
+        }
+        AuthRequest::Deliver { seq, cumulative: c, price: p, deliver_by, input: i, result: r, receipt } => {
+            put("seq", seq.to_string());
+            put("cumulative", c.atoms().to_string());
+            put("price", p.atoms().to_string());
+            put("deliver_by", deliver_by.to_string());
+            put("input", i.to_string());
+            put("result", r.to_string());
+            if let Some((rs, rc)) = receipt {
+                put("receipt_seq", rs.to_string());
+                put("receipt_cumulative", rc.atoms().to_string());
+            }
+            ("deliver", deliver_msg(chain, &order, seq, c, p, deliver_by, &i, &r, receipt))
         }
         AuthRequest::Dispute { seq } => {
             put("seq", seq.to_string());

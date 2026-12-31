@@ -77,9 +77,10 @@ struct Extremes {
 
 #[derive(Default)]
 struct State {
-    committees: HashMap<Hash48, Arc<HashMap<Hash48, u64>>>,
+    committees: HashMap<(Hash48, u64), Arc<HashMap<Hash48, u64>>>,
     links: HashMap<Link, LinkState>,
     by_slot: HashMap<(u64, Hash48, u64), Vote>,
+    by_voter: HashMap<(u64, Hash48), std::collections::BTreeMap<u64, Vote>>,
     extremes: HashMap<(u64, Hash48), Extremes>,
     justified: HashMap<u64, HashMap<Hash48, BTreeSet<u64>>>,
     proofs: HashMap<(u64, Hash48, u64), FinalProof>,
@@ -143,8 +144,14 @@ impl VotePool {
         Ok(Root { epoch, block, block_slot, slot: justified.unwrap_or(block_slot).max(block_slot) })
     }
 
+    pub fn committee_seats(&self, chain: &Chain, committee: &Hash48, epoch: u64) -> Result<Option<Arc<HashMap<Hash48, u64>>>, ChainError> {
+        let mut st = lock(&self.state)?;
+        Self::seats(&mut st, chain, committee, epoch)
+    }
+
     fn seats(st: &mut State, chain: &Chain, committee: &Hash48, epoch: u64) -> Result<Option<Arc<HashMap<Hash48, u64>>>, ChainError> {
-        if let Some(s) = st.committees.get(committee) {
+        let key = (*committee, epoch);
+        if let Some(s) = st.committees.get(&key) {
             return Ok(Some(s.clone()));
         }
         let Some(seats) = chain.committee_seats(committee, epoch)? else {
@@ -154,7 +161,7 @@ impl VotePool {
             st.committees.clear();
         }
         let seats = Arc::new(seats);
-        st.committees.insert(*committee, seats.clone());
+        st.committees.insert(key, seats.clone());
         Ok(Some(seats))
     }
 
@@ -192,7 +199,8 @@ impl VotePool {
             return Err(VoteError::Signature);
         }
         let others = st.extremes.get(&(l.epoch, vote.key)).map(|x| [x.last.clone(), x.max_source.clone()]);
-        if let Some(other) = prior.into_iter().chain(others.into_iter().flatten()).find(|o| o.link.conflicts(&l)) {
+        let voter_votes = st.by_voter.get(&(l.epoch, vote.key)).into_iter().flat_map(|m| m.values().cloned());
+        if let Some(other) = prior.into_iter().chain(voter_votes).chain(others.into_iter().flatten()).find(|o| o.link.conflicts(&l)) {
             Self::push_evidence(st, evidence_of(other, vote));
             return Ok(VoteOutcome::Equivocation);
         }
@@ -211,6 +219,7 @@ impl VotePool {
             return Err(VoteError::Committee);
         }
         st.by_slot.insert(slot_key, vote.clone());
+        st.by_voter.entry((l.epoch, vote.key)).or_default().insert(l.target_slot, vote.clone());
         match st.extremes.entry((l.epoch, vote.key)) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(Extremes { last: vote.clone(), max_source: vote.clone() });
@@ -339,15 +348,29 @@ impl VotePool {
 
     fn check_foreign_proof(st: &mut State, chain: &Chain, proof: &FinalProof) -> Result<(), ChainError> {
         let l = &proof.link;
-        if l.source != l.target {
+        if l.source != l.target || l.source_slot.checked_add(1) != Some(l.target_slot) {
             return Ok(());
         }
+        if proof.sigs.is_empty() || proof.sigs.windows(2).any(|w| w[0].0.as_bytes() >= w[1].0.as_bytes()) {
+            return Ok(());
+        }
+        let lp = chain.params().ledger;
         let (fid, _) = chain.final_block()?;
-        let conflicting = match chain.end_block_of(l.epoch)? {
-            Some((ours, _)) if chain.is_descendant(&ours, &fid)? => ours != l.source,
-            _ => chain.tindex(&l.source)?.is_some() && !chain.is_descendant(&l.source, &fid)? && !chain.is_descendant(&fid, &l.source)?,
+        let epoch_mh = l.epoch.saturating_mul(lp.epoch_len);
+        let (conflicting, valid_committee) = match chain.end_block_of(l.epoch)? {
+            Some((ours, _)) if chain.is_descendant(&ours, &fid)? => {
+                let ours_ok = chain.mined_ancestor_at(&ours, epoch_mh)? == Some(l.committee);
+                let src_ok = chain.mined_ancestor_at(&l.source, epoch_mh)? == Some(l.committee);
+                (ours != l.source, ours_ok || src_ok)
+            }
+            _ => {
+                let known = chain.tindex(&l.source)?.is_some();
+                let diff = known && !chain.is_descendant(&l.source, &fid)? && !chain.is_descendant(&fid, &l.source)?;
+                let src_ok = diff && chain.mined_ancestor_at(&l.source, epoch_mh)? == Some(l.committee);
+                (diff, src_ok)
+            }
         };
-        if !conflicting {
+        if !conflicting || !valid_committee {
             return Ok(());
         }
         let Some(seats) = Self::seats(st, chain, &l.committee, l.epoch)? else {
@@ -363,7 +386,7 @@ impl VotePool {
             }
             weight += w;
         }
-        if weight >= chain.params().ledger.relaxed_threshold {
+        if weight >= lp.relaxed_threshold {
             chain.record_conflict(&proof.encode())?;
         }
         Ok(())
@@ -376,6 +399,10 @@ impl VotePool {
         let floor = c.saturating_sub(VOTE_WINDOW_SLOTS);
         st.links.retain(|l, s| (l.target_slot >= floor || (s.proof && !s.done)) && l.epoch >= root.epoch);
         st.by_slot.retain(|k, _| k.2 >= floor);
+        st.by_voter.retain(|k, m| {
+            m.retain(|&s, _| s >= floor);
+            !m.is_empty() && k.0.saturating_add(EXTREMES_EPOCHS) >= root.epoch
+        });
         st.extremes.retain(|k, _| k.0.saturating_add(EXTREMES_EPOCHS) >= root.epoch);
         st.justified.retain(|e, _| e.saturating_add(1) >= root.epoch);
         st.proofs.retain(|k, _| k.0.saturating_add(1) >= root.epoch);
@@ -393,6 +420,10 @@ impl VotePool {
     }
 
     pub fn vote_link(&self, chain: &Chain, now: u64) -> Result<Option<Link>, ChainError> {
+        self.vote_link_at(chain, current_slot(chain, now))
+    }
+
+    pub fn vote_link_at(&self, chain: &Chain, c: u64) -> Result<Option<Link>, ChainError> {
         let st = lock(&self.state)?;
         let lp = chain.params().ledger;
         let root = Self::root_in(&st, chain)?;
@@ -418,7 +449,6 @@ impl VotePool {
                 }
             }
         }
-        let c = current_slot(chain, now);
         if c <= source_slot {
             return Ok(None);
         }
@@ -426,7 +456,11 @@ impl VotePool {
     }
 
     pub fn cast(&self, chain: &Chain, guard: &VoteGuard, keys: &[VoteKeypair], now: u64) -> Result<Vec<Vote>, ChainError> {
-        let Some(link) = self.vote_link(chain, now)? else {
+        self.cast_at(chain, guard, keys, current_slot(chain, now), now)
+    }
+
+    pub fn cast_at(&self, chain: &Chain, guard: &VoteGuard, keys: &[VoteKeypair], slot: u64, now: u64) -> Result<Vec<Vote>, ChainError> {
+        let Some(link) = self.vote_link_at(chain, slot)? else {
             return Ok(Vec::new());
         };
         let Some(seats) = Self::seats(&mut *lock(&self.state)?, chain, &link.committee, link.epoch)? else {
@@ -533,6 +567,9 @@ impl VotePool {
         if l.source_slot >= l.target_slot {
             return Err(VoteError::Link);
         }
+        if proof.sigs.is_empty() {
+            return Err(VoteError::Threshold);
+        }
         let root = Self::root_in(&st, chain)?;
         let for_root = l.epoch.checked_add(1) == Some(root.epoch) && l.target == root.block;
         if !for_root && (l.epoch < root.epoch || l.epoch > root.epoch + 2) {
@@ -552,9 +589,13 @@ impl VotePool {
             return Err(VoteError::Committee);
         }
         let seats = Self::seats(&mut st, chain, &l.committee, l.epoch)?.ok_or(VoteError::Committee)?;
+        let mut seen_keys = std::collections::HashSet::with_capacity(proof.sigs.len());
         let mut weight = 0u64;
         for (key, sig) in &proof.sigs {
             let w = *seats.get(key).ok_or(VoteError::NotMember)?;
+            if !seen_keys.insert(*key) {
+                return Err(VoteError::Signature);
+            }
             let pk = chain.vote_pk(key)?.ok_or(VoteError::NotMember)?;
             if !(Vote { link: l, key: *key, sig: sig.clone() }).verify(&chain.params().chain_id, &pk) {
                 return Err(VoteError::Signature);

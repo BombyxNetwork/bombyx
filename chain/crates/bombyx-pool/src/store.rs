@@ -475,6 +475,11 @@ impl Store {
         Ok(v)
     }
 
+    pub fn is_seen(&self, dedup: &[u8; 96]) -> Result<bool> {
+        let txn = self.db.begin_read().map_err(se)?;
+        Ok(txn.open_table(SEEN).map_err(se)?.get(dedup.as_slice()).map_err(se)?.is_some())
+    }
+
     pub fn record_share(&self, dedup: &[u8; 96], s: &Share) -> Result<Recorded> {
         self.write(|txn| {
             let mut seen = txn.open_table(SEEN).map_err(se)?;
@@ -752,41 +757,53 @@ impl Store {
 
     pub fn miner(&self, a: &Address) -> Result<MinerStats> {
         let mut st = MinerStats::default();
+        let txn = self.db.begin_read().map_err(se)?;
         {
-            let txn = self.db.begin_read().map_err(se)?;
             let t = txn.open_table(MINERS).map_err(se)?;
             if let Some(v) = t.get(a.0.as_bytes().as_slice()).map_err(se)? {
                 st.shares = u64_at(v.value(), 0)?;
                 st.work = u256_at(v.value(), 8)?;
             }
-            st.matured = Amount::from_atoms(get_atoms(&txn.open_table(MATURED).map_err(se)?, a)?).map_err(|_| corrupt())?;
+            let matured = get_atoms(&txn.open_table(MATURED).map_err(se)?, a)?;
+            let committed = get_atoms(&txn.open_table(COMMITTED).map_err(se)?, a)?;
+            st.matured = Amount::from_atoms(matured).map_err(|_| corrupt())?;
+            let owe = matured.checked_sub(committed).ok_or_else(|| format!("pool store: committed exceeds matured for {}", a.0))?;
+            st.owed = Amount::from_atoms(owe).map_err(|_| corrupt())?;
         }
-        for b in self.blocks()? {
-            for (m, c) in self.credits(&b.id)? {
-                if m != *a {
-                    continue;
-                }
+        {
+            let blocks = txn.open_table(BLOCKS).map_err(se)?;
+            let credits = txn.open_table(CREDITS).map_err(se)?;
+            for item in blocks.iter().map_err(se)? {
+                let (_, v) = item.map_err(se)?;
+                let b = BlockRecord::decode(v.value())?;
                 let slot = match b.status {
                     BlockStatus::Pending => &mut st.pending,
                     BlockStatus::Matured => continue,
                     BlockStatus::Orphaned | BlockStatus::Burned => &mut st.orphaned,
                 };
-                *slot = slot.checked_add(c).map_err(|e| e.to_string())?;
-            }
-        }
-        for p in self.payouts()? {
-            let slot = match p.status {
-                PayoutStatus::Confirmed => &mut st.paid,
-                PayoutStatus::Prepared | PayoutStatus::Broadcast => &mut st.in_flight,
-                PayoutStatus::Dropped | PayoutStatus::Aborted => continue,
-            };
-            for (m, x) in &p.entries {
-                if m == a {
-                    *slot = slot.checked_add(*x).map_err(|e| e.to_string())?;
+                if let Some(cv) = credits.get(credit_key(&b.id, a).as_slice()).map_err(se)? {
+                    let c = Amount::from_atoms(cv.value()).map_err(|_| corrupt())?;
+                    *slot = slot.checked_add(c).map_err(|e| e.to_string())?;
                 }
             }
         }
-        st.owed = self.owed()?.into_iter().find(|(m, _)| m == a).map_or(Amount::ZERO, |(_, x)| x);
+        {
+            let payouts = txn.open_table(PAYOUTS).map_err(se)?;
+            for item in payouts.iter().map_err(se)? {
+                let (_, v) = item.map_err(se)?;
+                let p = Payout::decode(v.value())?;
+                let slot = match p.status {
+                    PayoutStatus::Confirmed => &mut st.paid,
+                    PayoutStatus::Prepared | PayoutStatus::Broadcast => &mut st.in_flight,
+                    PayoutStatus::Dropped | PayoutStatus::Aborted => continue,
+                };
+                for (m, x) in &p.entries {
+                    if m == a {
+                        *slot = slot.checked_add(*x).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
         Ok(st)
     }
 

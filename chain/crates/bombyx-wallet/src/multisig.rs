@@ -1,7 +1,7 @@
 use bombyx_crypto::{Address, Keypair, MAX_KEYS, NetClass, PublicKey, Signature, SpendPolicy, Threshold, multisig_commitment};
 use bombyx_primitives::{Amount, Hash48};
 use bombyx_tx::{
-    ChainId, OutPoint, Transaction, TxIn, TxOut, cosign, placeholder_threshold_witness, sighash,
+    ChainId, Lock, OutPoint, Transaction, TxIn, TxOut, cosign, placeholder_threshold_witness, sighash,
 };
 use serde_json::{Value, json};
 
@@ -185,6 +185,11 @@ impl Draft {
                 return Err(format!("input {i}: signature indices must be increasing and below n"));
             }
         }
+        for (i, o) in self.tx.outputs().iter().enumerate() {
+            if !matches!(o.lock, Lock::Pay(_)) {
+                return Err(format!("output {i}: multisig drafts only pay to plain addresses"));
+            }
+        }
         Ok(())
     }
 
@@ -203,7 +208,9 @@ impl Draft {
             me.to_text(self.policy.net)
         )];
         for o in self.tx.outputs() {
-            let to = o.lock.signer().ok_or("multisig drafts only pay to addresses")?;
+            let Lock::Pay(to) = o.lock else {
+                return Err("multisig drafts only pay to plain addresses".into());
+            };
             let tag = if to == me { "  (change back to the multisig)" } else { "" };
             lines.push(format!("pay {} to {}{tag}", o.value, to.to_text(self.policy.net)));
         }
@@ -422,5 +429,18 @@ mod tests {
         let (p, _, _, mut coins) = setup();
         coins.push((OutPoint { txid: Hash48([3; 48]), index: 0 }, TxOut::pay(amt(1), crate::address_of(&kp(1)))));
         assert!(Draft::payment(&p, &coins, &[(p.address(), amt(1))], None).is_err());
+    }
+
+    #[test]
+    fn rejects_non_pay_outputs_in_draft() {
+        let (p, ks, chain, coins) = setup();
+        let to = crate::address_of(&kp(40));
+        let (mut d, _) = Draft::payment(&p, &coins, &[(to, amt(100_000_000))], None).unwrap();
+        let Transaction::Transfer { outputs, .. } = &mut d.tx else { panic!() };
+        outputs[0].lock = Lock::Timed(bombyx_tx::TimedLock { address: to, unlock: 999_999 });
+        assert!(d.check().is_err());
+        assert!(d.summary().is_err());
+        assert!(d.sign(&chain, &ks[0]).is_err());
+        assert!(Draft::from_json(&d.to_json(&chain), &chain, NetClass::Dev).is_err());
     }
 }

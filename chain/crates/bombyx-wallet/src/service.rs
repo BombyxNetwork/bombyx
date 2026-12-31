@@ -91,14 +91,47 @@ pub enum AuthError {
     Busy(String),
 }
 
+struct ReplayState {
+    seen: std::collections::HashMap<Hash48, (u64, Address)>,
+    by_signer: std::collections::HashMap<Address, usize>,
+    last_sweep: u64,
+}
+
 pub struct ReplayGuard {
-    seen: std::sync::Mutex<std::collections::HashMap<Hash48, u64>>,
+    state: std::sync::Mutex<ReplayState>,
     cap: usize,
+    per_signer_cap: usize,
 }
 
 impl ReplayGuard {
     pub fn new(cap: usize) -> Self {
-        Self { seen: std::sync::Mutex::new(std::collections::HashMap::new()), cap }
+        let per_signer_cap = (cap / 16).clamp(64, 2_048).min(cap.max(1));
+        Self {
+            state: std::sync::Mutex::new(ReplayState {
+                seen: std::collections::HashMap::new(),
+                by_signer: std::collections::HashMap::new(),
+                last_sweep: 0,
+            }),
+            cap,
+            per_signer_cap,
+        }
+    }
+
+    fn sweep(st: &mut ReplayState, now: u64) {
+        st.seen.retain(|_, &mut (exp, who)| {
+            if exp >= now {
+                true
+            } else {
+                if let Some(c) = st.by_signer.get_mut(&who) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        st.by_signer.remove(&who);
+                    }
+                }
+                false
+            }
+        });
+        st.last_sweep = now;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,17 +154,24 @@ impl ReplayGuard {
         let auth = Authorization::from_bytes(&auth_bytes).map_err(|e| unauth(e.to_string()))?;
         let req = Request { method, path, body, time, nonce };
         let (who, digest) = verify_request(chain, service, &req, &auth, now).map_err(unauth)?;
-        let mut seen = self.seen.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
-        if seen.contains_key(&digest) {
+        let mut st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
+        if st.seen.contains_key(&digest) {
             return Err(unauth("replayed request".into()));
         }
-        if seen.len() >= self.cap {
-            seen.retain(|_, &mut exp| exp >= now);
+        let signer_count = st.by_signer.get(&who).copied().unwrap_or(0);
+        if (signer_count >= self.per_signer_cap || st.seen.len() >= self.cap) && now > st.last_sweep {
+            Self::sweep(&mut st, now);
         }
-        if seen.len() >= self.cap {
+        if st.by_signer.get(&who).copied().unwrap_or(0) >= self.per_signer_cap {
+            return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
+        }
+        if st.seen.len() >= self.cap {
             return Err(AuthError::Busy("replay cache full, retry later".into()));
         }
-        seen.insert(digest, time.saturating_add(MAX_CLOCK_SKEW_SECS));
+        // Cap expiry window so a caller cannot pin replay entries past now + MAX_CLOCK_SKEW_SECS.
+        let exp = time.saturating_add(MAX_CLOCK_SKEW_SECS).min(now.saturating_add(MAX_CLOCK_SKEW_SECS.saturating_mul(2)));
+        st.seen.insert(digest, (exp, who));
+        *st.by_signer.entry(who).or_insert(0) += 1;
         Ok(who)
     }
 }

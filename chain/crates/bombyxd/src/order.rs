@@ -113,6 +113,22 @@ pub enum SignCmd {
         #[arg(long)]
         cumulative: String,
     },
+    /// Provider: authorize a checkpoint at a receipt's (seq, cumulative)
+    Checkpoint {
+        #[arg(long)]
+        seq: u64,
+        /// Cumulative amount (BOMX)
+        #[arg(long)]
+        cumulative: String,
+    },
+    /// Provider: authorize a challenge at a receipt's (seq, cumulative)
+    Challenge {
+        #[arg(long)]
+        seq: u64,
+        /// Cumulative amount (BOMX)
+        #[arg(long)]
+        cumulative: String,
+    },
     /// Customer: micro-batch pre-authorization (conditional receipt)
     Batch {
         #[arg(long)]
@@ -137,6 +153,12 @@ pub enum SignCmd {
     Start {
         #[arg(long, value_enum)]
         party: PartyArg,
+        /// Provider only: receipt sequence bound into start-close (requires --cumulative)
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Provider only: receipt cumulative amount (BOMX) bound into start-close (requires --seq)
+        #[arg(long)]
+        cumulative: Option<String>,
     },
     /// Gateway: result is available
     Avail {
@@ -145,6 +167,32 @@ pub enum SignCmd {
         /// Result commitment (96 hex digits)
         #[arg(long)]
         result: String,
+    },
+    /// Provider: authorize delivering a micro-batch on chain
+    Deliver {
+        #[arg(long)]
+        seq: u64,
+        /// Batch cumulative amount (BOMX)
+        #[arg(long)]
+        cumulative: String,
+        /// Batch price (BOMX)
+        #[arg(long)]
+        price: String,
+        /// Batch delivery deadline (block height)
+        #[arg(long)]
+        deliver_by: u64,
+        /// Input commitment (96 hex digits)
+        #[arg(long)]
+        input: String,
+        /// Result commitment (96 hex digits)
+        #[arg(long)]
+        result: String,
+        /// Optional attached receipt sequence (requires --receipt-cumulative)
+        #[arg(long)]
+        receipt_seq: Option<u64>,
+        /// Optional attached receipt cumulative amount (BOMX, requires --receipt-seq)
+        #[arg(long)]
+        receipt_cumulative: Option<String>,
     },
     /// Customer: dispute the pending micro-batch
     Dispute {
@@ -168,6 +216,8 @@ impl SignCmd {
     fn request(self) -> Result<AuthRequest> {
         Ok(match self {
             SignCmd::Receipt { seq, cumulative } => AuthRequest::Receipt { seq, cumulative: parse_bomx(&cumulative)? },
+            SignCmd::Checkpoint { seq, cumulative } => AuthRequest::Checkpoint { seq, cumulative: parse_bomx(&cumulative)? },
+            SignCmd::Challenge { seq, cumulative } => AuthRequest::Challenge { seq, cumulative: parse_bomx(&cumulative)? },
             SignCmd::Batch { seq, cumulative, price, deliver_by, input } => AuthRequest::Batch {
                 seq,
                 cumulative: parse_bomx(&cumulative)?,
@@ -176,13 +226,40 @@ impl SignCmd {
                 input: parse_hash(&input)?,
             },
             SignCmd::Close { cumulative } => AuthRequest::Close { cumulative: parse_bomx(&cumulative)? },
-            SignCmd::Start { party } => AuthRequest::Start {
-                party: match party {
+            SignCmd::Start { party, seq, cumulative } => {
+                let party = match party {
                     PartyArg::Customer => Party::Customer,
                     PartyArg::Provider => Party::Provider,
-                },
-            },
+                };
+                let receipt = match (seq, cumulative) {
+                    (None, None) => None,
+                    (Some(s), Some(c)) => {
+                        if party != Party::Provider {
+                            return Err("only the provider may bind a receipt into start-close".into());
+                        }
+                        Some((s, parse_bomx(&c)?))
+                    }
+                    _ => return Err("start-close receipt requires both --seq and --cumulative".into()),
+                };
+                AuthRequest::Start { party, receipt }
+            }
             SignCmd::Avail { seq, result } => AuthRequest::Avail { seq, result: parse_hash(&result)? },
+            SignCmd::Deliver { seq, cumulative, price, deliver_by, input, result, receipt_seq, receipt_cumulative } => {
+                let receipt = match (receipt_seq, receipt_cumulative) {
+                    (None, None) => None,
+                    (Some(rs), Some(rc)) => Some((rs, parse_bomx(&rc)?)),
+                    _ => return Err("deliver receipt requires both --receipt-seq and --receipt-cumulative".into()),
+                };
+                AuthRequest::Deliver {
+                    seq,
+                    cumulative: parse_bomx(&cumulative)?,
+                    price: parse_bomx(&price)?,
+                    deliver_by,
+                    input: parse_hash(&input)?,
+                    result: parse_hash(&result)?,
+                    receipt,
+                }
+            }
             SignCmd::Dispute { seq } => AuthRequest::Dispute { seq },
             SignCmd::Ruling { seq, for_provider, penalty } => {
                 AuthRequest::Ruling { seq, for_provider, penalty: parse_bomx(&penalty)? }
@@ -199,10 +276,12 @@ pub enum PartyArg {
 
 #[derive(Subcommand, Clone)]
 pub enum ActCmd {
-    /// Settle the accepted part using a customer receipt; the order continues
+    /// Settle the accepted part using a customer receipt and provider authorization; the order continues
     Checkpoint {
         #[arg(long)]
         receipt: PathBuf,
+        #[arg(long)]
+        provider: PathBuf,
     },
     /// Close at a cumulative amount authorized by both parties
     CoopClose {
@@ -211,26 +290,30 @@ pub enum ActCmd {
         #[arg(long)]
         provider: PathBuf,
     },
-    /// Start a unilateral close (optionally with the latest receipt)
+    /// Start a unilateral close (provider may attach the latest receipt bound in --auth)
     StartClose {
         #[arg(long)]
         auth: PathBuf,
         #[arg(long)]
         receipt: Option<PathBuf>,
     },
-    /// Submit a receipt with a higher sequence during the challenge window
+    /// Submit a receipt with a higher sequence and cumulative amount during the challenge window (with provider authorization)
     Challenge {
         #[arg(long)]
         receipt: PathBuf,
+        #[arg(long)]
+        provider: PathBuf,
     },
     /// Settle after the challenge window ends
     Finalize,
-    /// Deliver a micro-batch: customer pre-authorization plus gateway availability confirmation (optionally with the previous receipt, to checkpoint and deliver in one transaction)
+    /// Deliver a micro-batch: customer pre-authorization, gateway availability confirmation, and provider authorization (optionally with the previous receipt, to checkpoint and deliver in one transaction)
     Deliver {
         #[arg(long)]
         batch: PathBuf,
         #[arg(long)]
         avail: PathBuf,
+        #[arg(long)]
+        provider: PathBuf,
         #[arg(long)]
         receipt: Option<PathBuf>,
     },
@@ -349,7 +432,14 @@ fn show(rpc: &Rpc, order: Hash48) -> Result<()> {
 
 fn action_of(cmd: &ActCmd, order: &Hash48) -> Result<OrderAction> {
     Ok(match cmd {
-        ActCmd::Checkpoint { receipt } => OrderAction::Checkpoint { receipt: AuthFile::load(receipt, "receipt", order)?.receipt()? },
+        ActCmd::Checkpoint { receipt, provider } => {
+            let r = AuthFile::load(receipt, "receipt", order)?.receipt()?;
+            let p = AuthFile::load(provider, "checkpoint", order)?;
+            if p.u64("seq")? != r.seq || p.amount("cumulative")? != r.cumulative {
+                return Err("provider checkpoint authorization does not match receipt seq/cumulative".into());
+            }
+            OrderAction::Checkpoint { receipt: r, provider: p.auth }
+        }
         ActCmd::CoopClose { customer, provider } => {
             let (c, p) = (AuthFile::load(customer, "close", order)?, AuthFile::load(provider, "close", order)?);
             let cumulative = c.amount("cumulative")?;
@@ -360,27 +450,61 @@ fn action_of(cmd: &ActCmd, order: &Hash48) -> Result<OrderAction> {
         }
         ActCmd::StartClose { auth, receipt } => {
             let a = AuthFile::load(auth, "start", order)?;
+            let initiator = a.party()?;
+            let bound = a.opt_receipt_meta()?;
             let receipt = match receipt {
                 Some(r) => Some(AuthFile::load(r, "receipt", order)?.receipt()?),
                 None => None,
             };
-            OrderAction::StartClose { initiator: a.party()?, auth: a.auth, receipt, anchor: 0 }
+            if initiator == Party::Customer && (receipt.is_some() || bound.is_some()) {
+                return Err("customer start-close cannot attach a receipt".into());
+            }
+            if receipt.as_ref().map(|r| (r.seq, r.cumulative)) != bound {
+                return Err("start-close receipt does not match the receipt bound in --auth".into());
+            }
+            OrderAction::StartClose { initiator, auth: a.auth, receipt, anchor: 0 }
         }
-        ActCmd::Challenge { receipt } => OrderAction::Challenge { receipt: AuthFile::load(receipt, "receipt", order)?.receipt()? },
+        ActCmd::Challenge { receipt, provider } => {
+            let r = AuthFile::load(receipt, "receipt", order)?.receipt()?;
+            let p = AuthFile::load(provider, "challenge", order)?;
+            if p.u64("seq")? != r.seq || p.amount("cumulative")? != r.cumulative {
+                return Err("provider challenge authorization does not match receipt seq/cumulative".into());
+            }
+            OrderAction::Challenge { receipt: r, provider: p.auth }
+        }
         ActCmd::Finalize => OrderAction::Finalize,
-        ActCmd::Deliver { batch, avail, receipt } => {
-            let (b, a) = (AuthFile::load(batch, "batch", order)?, AuthFile::load(avail, "avail", order)?);
-            if a.u64("seq")? != b.u64("seq")? {
+        ActCmd::Deliver { batch, avail, provider, receipt } => {
+            let (b, a, p) = (
+                AuthFile::load(batch, "batch", order)?,
+                AuthFile::load(avail, "avail", order)?,
+                AuthFile::load(provider, "deliver", order)?,
+            );
+            let batch_val = b.batch()?;
+            let result_commitment = a.hash("result")?;
+            if a.u64("seq")? != batch_val.seq {
                 return Err("batch and availability confirmation are for different sequence numbers".into());
             }
+            let receipt = match receipt {
+                Some(r) => Some(AuthFile::load(r, "receipt", order)?.receipt()?),
+                None => None,
+            };
+            let bound = receipt.as_ref().map(|r| (r.seq, r.cumulative));
+            if p.u64("seq")? != batch_val.seq
+                || p.amount("cumulative")? != batch_val.cumulative
+                || p.amount("price")? != batch_val.price
+                || p.u64("deliver_by")? != batch_val.deliver_by
+                || p.hash("input")? != batch_val.input_commitment
+                || p.hash("result")? != result_commitment
+                || p.opt_deliver_receipt_meta()? != bound
+            {
+                return Err("provider deliver authorization does not match batch, result, or receipt".into());
+            }
             OrderAction::Deliver {
-                batch: b.batch()?,
-                result_commitment: a.hash("result")?,
+                batch: batch_val,
+                result_commitment,
                 gateway: a.auth,
-                receipt: match receipt {
-                    Some(r) => Some(AuthFile::load(r, "receipt", order)?.receipt()?),
-                    None => None,
-                },
+                provider: p.auth,
+                receipt,
                 anchor: 0,
             }
         }
@@ -635,10 +759,36 @@ mod tests {
         run_echo(&g.prov);
         bombyx_gateway::cli::fetch_avail(&g.prov, &oid, 2).unwrap();
         let f = |ext: &str| g.prov.dir.join(format!("{oid}-2.{ext}"));
-        let deliver = |receipt| t.act(oid, ActCmd::Deliver { batch: f("batch"), avail: f("avail"), receipt });
-        assert!(deliver(None).unwrap_err().contains("cumulative"));
+        let avail_res = AuthFile::load(&f("avail"), "avail", &oid).unwrap().hash("result").unwrap().to_string();
+        let batch_meta = AuthFile::load(&f("batch"), "batch", &oid).unwrap().batch().unwrap();
+        let deliver = |receipt: Option<PathBuf>, tag: &str| {
+            let (receipt_seq, receipt_cumulative) = match &receipt {
+                Some(p) => {
+                    let rc = AuthFile::load(p, "receipt", &oid).unwrap().receipt().unwrap();
+                    (Some(rc.seq), Some(format!("{:.8}", rc.cumulative.atoms() as f64 / 1e8)))
+                }
+                None => (None, None),
+            };
+            let pd = t.sign(
+                &t.prov,
+                oid,
+                tag,
+                SignCmd::Deliver {
+                    seq: 2,
+                    cumulative: "1.925".into(),
+                    price: format!("{:.8}", batch_meta.price.atoms() as f64 / 1e8),
+                    deliver_by: batch_meta.deliver_by,
+                    input: batch_meta.input_commitment.to_string(),
+                    result: avail_res.clone(),
+                    receipt_seq,
+                    receipt_cumulative,
+                },
+            );
+            t.act(oid, ActCmd::Deliver { batch: f("batch"), avail: f("avail"), provider: pd, receipt })
+        };
+        assert!(deliver(None, "dlv2-none").unwrap_err().contains("cumulative"));
         let rp = bombyx_gateway::cli::fetch_receipt(&g.prov, &oid, 1).unwrap();
-        deliver(Some(rp)).unwrap();
+        deliver(Some(rp), "dlv2-rc").unwrap();
         t.mine();
         let e = t.escrow(&oid).unwrap();
         assert_eq!((e.settled, e.seq), (bomx(925), 1));
@@ -669,7 +819,24 @@ mod tests {
         }
         bombyx_gateway::cli::fetch_avail(&g.prov, &oid, 1).unwrap();
         let f = |ext: &str| g.prov.dir.join(format!("{oid}-1.{ext}"));
-        t.act(oid, ActCmd::Deliver { batch: f("batch"), avail: f("avail"), receipt: None }).unwrap();
+        let avail_res = AuthFile::load(&f("avail"), "avail", &oid).unwrap().hash("result").unwrap().to_string();
+        let batch_meta = AuthFile::load(&f("batch"), "batch", &oid).unwrap().batch().unwrap();
+        let pd = t.sign(
+            &t.prov,
+            oid,
+            "dlv1",
+            SignCmd::Deliver {
+                seq: 1,
+                cumulative: "1".into(),
+                price: format!("{:.8}", batch_meta.price.atoms() as f64 / 1e8),
+                deliver_by: batch_meta.deliver_by,
+                input: batch_meta.input_commitment.to_string(),
+                result: avail_res,
+                receipt_seq: None,
+                receipt_cumulative: None,
+            },
+        );
+        t.act(oid, ActCmd::Deliver { batch: f("batch"), avail: f("avail"), provider: pd, receipt: None }).unwrap();
         assert!(submit_batch(&g.cust, &t.rpc, &oid, &m, &inp, None, 30, false).unwrap_err().contains("mempool"));
         t.mine();
         let pend = t.escrow(&oid).unwrap().pending.unwrap();
@@ -707,7 +874,8 @@ mod tests {
         assert_eq!(t.bal(p), p0 - bomx(2_000).atoms() - open_fee);
 
         let r = t.sign(&t.cust, oid, "r1", SignCmd::Receipt { seq: 1, cumulative: "1".into() });
-        t.act(oid, ActCmd::Checkpoint { receipt: r }).unwrap();
+        let p_cp = t.sign(&t.prov, oid, "cp1", SignCmd::Checkpoint { seq: 1, cumulative: "1".into() });
+        t.act(oid, ActCmd::Checkpoint { receipt: r, provider: p_cp }).unwrap();
         t.mine();
         assert_eq!(t.escrow(&oid).unwrap().settled, bomx(1_000));
         let s1 = fee_split(Amount::ZERO, bomx(1_000)).unwrap();
@@ -715,9 +883,25 @@ mod tests {
 
         let input = Hash48([7; 48]).to_string();
         let deliver_by = t.mining_height() + 5;
-        let b = t.sign(&t.cust, oid, "b2", SignCmd::Batch { seq: 2, cumulative: "2".into(), price: "1".into(), deliver_by, input });
-        let a = t.sign(&t.gw, oid, "a2", SignCmd::Avail { seq: 2, result: Hash48([8; 48]).to_string() });
-        t.act(oid, ActCmd::Deliver { batch: b, avail: a, receipt: None }).unwrap();
+        let b = t.sign(&t.cust, oid, "b2", SignCmd::Batch { seq: 2, cumulative: "2".into(), price: "1".into(), deliver_by, input: input.clone() });
+        let res = Hash48([8; 48]).to_string();
+        let a = t.sign(&t.gw, oid, "a2", SignCmd::Avail { seq: 2, result: res.clone() });
+        let pd = t.sign(
+            &t.prov,
+            oid,
+            "dlv2",
+            SignCmd::Deliver {
+                seq: 2,
+                cumulative: "2".into(),
+                price: "1".into(),
+                deliver_by,
+                input,
+                result: res,
+                receipt_seq: None,
+                receipt_cumulative: None,
+            },
+        );
+        t.act(oid, ActCmd::Deliver { batch: b, avail: a, provider: pd, receipt: None }).unwrap();
         t.mine();
         assert_eq!(t.escrow(&oid).unwrap().pending.unwrap().seq, 2);
 
@@ -762,7 +946,7 @@ mod tests {
         let (oid, _) = t.open();
         let (c0, p0) = (t.bal(c), t.bal(p));
 
-        let st = t.sign(&t.cust, oid, "start", SignCmd::Start { party: PartyArg::Customer });
+        let st = t.sign(&t.cust, oid, "start", SignCmd::Start { party: PartyArg::Customer, seq: None, cumulative: None });
         let action = action_of(&ActCmd::StartClose { auth: st.clone(), receipt: None }, &oid).unwrap();
         let (tx, at, miner) = build_action(&t.rpc, &t.p.chain_id, t.p.dev_fund, &oid, &action, None).unwrap();
         assert_eq!((at, miner), (t.mining_height() + 1, Amount::ZERO));
@@ -797,7 +981,7 @@ mod tests {
     fn anchor_expiry_evicts_then_rebuild_succeeds() {
         let t = Net::new("expire");
         let (oid, _) = t.open();
-        let st = t.sign(&t.prov, oid, "start", SignCmd::Start { party: PartyArg::Provider });
+        let st = t.sign(&t.prov, oid, "start", SignCmd::Start { party: PartyArg::Provider, seq: None, cumulative: None });
         t.act(oid, ActCmd::StartClose { auth: st.clone(), receipt: None }).unwrap();
         let at = t.mining_height() + 1;
         for _ in 0..=ANCHOR_WINDOW_BLOCKS {
@@ -815,7 +999,7 @@ mod tests {
     fn wait_sees_action_spent_by_next_action() {
         let t = Net::new("landed");
         let (oid, _) = t.open();
-        let st = t.sign(&t.prov, oid, "start", SignCmd::Start { party: PartyArg::Provider });
+        let st = t.sign(&t.prov, oid, "start", SignCmd::Start { party: PartyArg::Provider, seq: None, cumulative: None });
         let action = action_of(&ActCmd::StartClose { auth: st, receipt: None }, &oid).unwrap();
         let (tx, _, _) = build_action(&t.rpc, &t.p.chain_id, t.p.dev_fund, &oid, &action, None).unwrap();
         submit_tx(&t.rpc, &tx).unwrap();
@@ -823,7 +1007,8 @@ mod tests {
         assert!(!landed(&t.rpc, &s, tx.txid()).unwrap(), "still in the mempool");
         t.mine();
         let r = t.sign(&t.cust, oid, "r1", SignCmd::Receipt { seq: 1, cumulative: "1".into() });
-        t.act(oid, ActCmd::Challenge { receipt: r }).unwrap();
+        let p_ch = t.sign(&t.prov, oid, "ch1", SignCmd::Challenge { seq: 1, cumulative: "1".into() });
+        t.act(oid, ActCmd::Challenge { receipt: r, provider: p_ch }).unwrap();
         t.mine();
         let s = state(&t.rpc, &oid).unwrap();
         assert!(s.escrow.as_ref().unwrap().0.txid != tx.txid());

@@ -17,6 +17,10 @@ pub const PLAIN_FORBID: &str = "forbid";
 pub const MAX_COMMUNITY_MANIFESTS: usize = 256;
 pub const MAX_MANIFESTS_PER_PROVIDER: usize = 8;
 pub const MAX_TOKENIZER_BYTES: usize = 16 << 20;
+/// Minimum spendable on-chain balance (10 BOMX) required to register a community manifest without prior order history.
+pub const MIN_MANIFEST_BALANCE_ATOMS: u64 = 1_000_000_000;
+/// Unused community manifests expire after 30 days.
+pub const COMMUNITY_MANIFEST_TTL_SECS: u64 = 30 * 86_400;
 
 pub fn parse_plain_shares(v: Option<&serde_json::Value>) -> Result<bool> {
     match v.map(serde_json::Value::as_str) {
@@ -312,6 +316,16 @@ impl Gateway {
         self.community.write().unwrap_or_else(|e| e.into_inner()).insert(hash, CommunityModel { model, owner, registered_at });
         Ok(())
     }
+
+    pub fn remove_community(&self, hash: &Hash48) -> bool {
+        self.community.write().unwrap_or_else(|e| e.into_inner()).remove(hash).is_some()
+    }
+
+    pub fn expired_community(&self, now: u64, ttl_secs: u64) -> Vec<Hash48> {
+        let cutoff = now.saturating_sub(ttl_secs);
+        let c = self.community.read().unwrap_or_else(|e| e.into_inner());
+        c.iter().filter(|(_, e)| e.registered_at <= cutoff).map(|(h, _)| *h).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -427,6 +441,10 @@ pub fn check_result(gw: &Gateway, manifest: &Hash48, input: &[u8], result: &[u8]
 
 pub fn avail(gw: &Gateway, order: &Hash48, batch: &BatchAuth, manifest: &Hash48, input: &[u8], result: &[u8]) -> Result<(Hash48, AuthFile)> {
     check_result(gw, manifest, input, result)?;
+    avail_unchecked(gw, order, batch, result)
+}
+
+pub fn avail_unchecked(gw: &Gateway, order: &Hash48, batch: &BatchAuth, result: &[u8]) -> Result<(Hash48, AuthFile)> {
     let rc = result_commitment(order, batch.seq, &batch.input_commitment, result);
     let f = sign(&gw.chain, &gw.key, *order, AuthRequest::Avail { seq: batch.seq, result: rc })?;
     Ok((rc, f))
@@ -498,19 +516,53 @@ pub fn admit_proposal(gw: &Gateway, d: &Draft, caller: &Address, coins: &[(OutPo
     if t.customer != *caller {
         return Err("only the proposal's customer may submit it".into());
     }
+    if t.budget == Amount::ZERO
+        || e.settled != Amount::ZERO
+        || e.seq != 0
+        || e.penalty != Amount::ZERO
+        || e.closing.is_some()
+        || e.pending.is_some()
+    {
+        return Err("proposal escrow must be fresh with a positive budget".into());
+    }
     let inputs = d.tx.signed_inputs();
     let first = inputs.first().ok_or("proposal has no inputs")?;
+    if inputs.len() != d.spent.len() {
+        return Err("proposal inputs and spent outputs differ in length".into());
+    }
     if bombyx_tx::order::order_id(t, &first.prev) != e.order_id {
         return Err("order id does not match the terms and first input".into());
     }
     let outs = d.tx.outputs();
-    if outs.iter().any(|o| matches!(o.lock, Lock::Bond(_))) || !outs.iter().any(|o| o.value == t.budget && matches!(&o.lock, Lock::Escrow(x) if **x == e)) {
+    if outs.len() > 2 || outs.iter().any(|o| matches!(o.lock, Lock::Bond(_))) {
+        return Err("proposal must hold only the escrow and optional customer change".into());
+    }
+    let mut escrow_count = 0usize;
+    let mut out_total = Amount::ZERO;
+    for o in outs {
+        out_total = out_total.checked_add(o.value).map_err(|e| e.to_string())?;
+        match &o.lock {
+            Lock::Escrow(x) if **x == e && o.value == t.budget => escrow_count += 1,
+            Lock::Pay(to) if to == caller => {}
+            _ => return Err("proposal outputs must be the budget escrow and optional customer change".into()),
+        }
+    }
+    if escrow_count != 1 {
         return Err("proposal must hold exactly the budget in escrow and no bond".into());
     }
+    let mut seen = std::collections::HashSet::with_capacity(inputs.len());
+    let mut in_total = Amount::ZERO;
     for (i, o) in inputs.iter().zip(&d.spent) {
+        if !seen.insert(i.prev) {
+            return Err("proposal contains duplicate inputs".into());
+        }
         if !coins.iter().any(|(op, c)| *op == i.prev && c == o) {
             return Err(format!("input {}:{} is not a spendable coin of the customer", i.prev.txid, i.prev.index));
         }
+        in_total = in_total.checked_add(o.value).map_err(|e| e.to_string())?;
+    }
+    if in_total < out_total {
+        return Err("proposal inputs do not cover outputs".into());
     }
     Ok(e)
 }

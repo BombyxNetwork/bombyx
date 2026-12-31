@@ -110,7 +110,7 @@ impl Chain {
             }
             let fresh = !self.slashed_ever(&txn, &ev.offender())?;
             let void = self.voidable(&txn, &cx, &ev)?;
-            if (fresh || void.is_some()) && self.record_evidence(&txn, &ev, mh)?.is_some() {
+            if (fresh || void.is_some()) && self.record_evidence(&txn, &ev, mh, void.is_some())?.is_some() {
                 if let Some(key) = void {
                     put(&txn, store::VOIDED, &key, &[])?;
                 }

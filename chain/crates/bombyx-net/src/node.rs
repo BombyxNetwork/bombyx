@@ -92,6 +92,48 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Metrics {
+    pub blocks_accepted: u64,
+    pub blocks_rejected: u64,
+    pub last_block_accept_us: u64,
+    pub reorgs: u64,
+    pub reorg_max_depth: u64,
+    pub peers_banned: u64,
+    pub votes_counted: u64,
+    pub votes_cast: u64,
+    pub mempool_removed: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct NetMetrics {
+    pub blocks_accepted: AtomicU64,
+    pub blocks_rejected: AtomicU64,
+    pub last_block_accept_us: AtomicU64,
+    pub reorgs: AtomicU64,
+    pub reorg_max_depth: AtomicU64,
+    pub peers_banned: AtomicU64,
+    pub votes_counted: AtomicU64,
+    pub votes_cast: AtomicU64,
+    pub mempool_removed: AtomicU64,
+}
+
+impl NetMetrics {
+    pub fn snapshot(&self) -> Metrics {
+        Metrics {
+            blocks_accepted: self.blocks_accepted.load(Ordering::Relaxed),
+            blocks_rejected: self.blocks_rejected.load(Ordering::Relaxed),
+            last_block_accept_us: self.last_block_accept_us.load(Ordering::Relaxed),
+            reorgs: self.reorgs.load(Ordering::Relaxed),
+            reorg_max_depth: self.reorg_max_depth.load(Ordering::Relaxed),
+            peers_banned: self.peers_banned.load(Ordering::Relaxed),
+            votes_counted: self.votes_counted.load(Ordering::Relaxed),
+            votes_cast: self.votes_cast.load(Ordering::Relaxed),
+            mempool_removed: self.mempool_removed.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub(crate) struct Shared {
     pub chain_id: ChainId,
     pub genesis: Hash48,
@@ -100,6 +142,7 @@ pub(crate) struct Shared {
     pub best_height: AtomicU64,
     pub next_peer: AtomicU64,
     pub inbound: AtomicUsize,
+    pub metrics: NetMetrics,
     bans: Mutex<HashMap<IpAddr, Instant>>,
     notify: broadcast::Sender<NodeEvent>,
     #[cfg(feature = "faults")]
@@ -135,9 +178,27 @@ impl Shared {
     }
 
     fn ban_until(&self, ip: IpAddr, until: Instant) {
+        const MAX_BANS: usize = 65_536;
+        self.metrics.peers_banned.fetch_add(1, Ordering::Relaxed);
         let mut b = self.bans();
+        if b.len() >= MAX_BANS {
+            let now = Instant::now();
+            b.retain(|_, t| *t > now);
+            if b.len() >= MAX_BANS {
+                let mut by_exp: Vec<(IpAddr, Instant)> = b.iter().map(|(&k, &v)| (k, v)).collect();
+                by_exp.sort_unstable_by_key(|(_, t)| *t);
+                for (k, _) in by_exp.into_iter().take(MAX_BANS / 4) {
+                    b.remove(&k);
+                }
+            }
+        }
         let e = b.entry(ip.to_canonical()).or_insert(until);
         *e = (*e).max(until);
+    }
+
+    fn sweep_bans(&self) {
+        let now = Instant::now();
+        self.bans().retain(|_, t| *t > now);
     }
 
     fn ban(&self, ip: IpAddr) {
@@ -314,13 +375,36 @@ struct Peer {
     progress: bool,
     vote_tokens: u64,
     vote_refill: Instant,
+    evidence_tokens: u64,
+    evidence_refill: Instant,
     compact_slot: (u64, u32),
     justified_slot: (u64, u32),
+    data_tokens: u64,
+    data_refill: Instant,
 }
+
+const DATA_TOKENS_MAX: u64 = 4096;
+const DATA_TOKENS_PER_SEC: u64 = 1024;
+const INV_STALL_FALLBACK: Duration = Duration::from_secs(5);
+const MAX_INBOUND_PER_IP: usize = 4;
 
 impl Peer {
     fn inflight_of(&self, kind: InvKind) -> usize {
         self.inflight.keys().filter(|i| i.kind == kind).count()
+    }
+
+    fn take_data_tokens(&mut self, cost: u64) -> bool {
+        let elapsed_ms = u64::try_from(self.data_refill.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let add = elapsed_ms.saturating_mul(DATA_TOKENS_PER_SEC) / 1000;
+        if add > 0 {
+            self.data_tokens = self.data_tokens.saturating_add(add).min(DATA_TOKENS_MAX);
+            self.data_refill = Instant::now();
+        }
+        if self.data_tokens < cost {
+            return false;
+        }
+        self.data_tokens -= cost;
+        true
     }
 }
 
@@ -368,7 +452,12 @@ fn cacheable(e: &MempoolError) -> bool {
             | MempoolError::FeeTooLow { .. }
             | MempoolError::Full
             | MempoolError::Coinbase
-            | MempoolError::Chain(ChainError::Immature { .. } | ChainError::Locked { .. } | ChainError::InsufficientInputs { .. })
+            | MempoolError::Chain(
+                ChainError::Immature { .. }
+                    | ChainError::Locked { .. }
+                    | ChainError::InsufficientInputs { .. }
+                    | ChainError::BadSignature { .. }
+            )
     )
 }
 
@@ -467,8 +556,12 @@ impl Core {
                 progress: false,
                 vote_tokens: ledger::VOTE_TOKENS_MAX,
                 vote_refill: at,
+                evidence_tokens: ledger::EVIDENCE_TOKENS_MAX,
+                evidence_refill: at,
                 compact_slot: (0, 0),
                 justified_slot: (0, 0),
+                data_tokens: DATA_TOKENS_MAX,
+                data_refill: at,
             },
         );
         if inbound && self.evict_inbound() == Some(peer) {
@@ -577,6 +670,8 @@ impl Core {
     }
 
     fn drop_peer(&mut self, id: u64, why: &str) {
+        self.gossip.pending.drop_peer(id);
+        self.gossip.parked.retain(|(_, pid), _| *pid != id);
         if let Some(p) = self.peers.remove(&id) {
             for it in p.inflight.keys() {
                 self.req.remove(it);
@@ -656,6 +751,7 @@ impl Core {
     }
 
     fn on_tick(&mut self) {
+        self.sh.sweep_bans();
         let stale: Vec<u64> = self.peers.iter().filter(|(_, p)| p.inflight.values().any(|t| t.elapsed() > REQUEST_TIMEOUT)).map(|(k, _)| *k).collect();
         for id in stale {
             self.drop_peer(id, "request timeout");
@@ -672,14 +768,19 @@ impl Core {
 
     fn on_message(&mut self, id: u64, msg: Message) {
         match msg {
-            Message::GetBlocks(loc) => match self.chain.ids_after_locator(&loc, MAX_INV) {
-                Ok(ids) if !ids.is_empty() => {
-                    let items = ids.into_iter().map(|h| InvItem { kind: InvKind::Block, id: h }).collect();
-                    self.send(id, &Message::Inv(items));
+            Message::GetBlocks(loc) => {
+                if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(4)) {
+                    return;
                 }
-                Ok(_) => {}
-                Err(e) => self.log(|| format!("getblocks: {e}")),
-            },
+                match self.chain.ids_after_locator(&loc, MAX_INV) {
+                    Ok(ids) if !ids.is_empty() => {
+                        let items = ids.into_iter().map(|h| InvItem { kind: InvKind::Block, id: h }).collect();
+                        self.send(id, &Message::Inv(items));
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.log(|| format!("getblocks: {e}")),
+                }
+            }
             Message::GetMined => {
                 let items: Vec<InvItem> = self.frontier_ids().into_iter().map(|h| InvItem { kind: InvKind::Mined, id: h }).collect();
                 if !items.is_empty() {
@@ -715,13 +816,24 @@ impl Core {
         let synced = self.synced();
         let mut want_blocks = Vec::new();
         let mut get = Vec::new();
+        let mut reassign = Vec::new();
         for it in items {
-            if self.req.contains_key(&it) {
-                continue;
+            if let Some(&owner) = self.req.get(&it) {
+                // If an earlier peer has withheld an announced item for >5s, allow an honest peer to take over.
+                let stalled = owner != id
+                    && self
+                        .peers
+                        .get(&owner)
+                        .and_then(|p| p.inflight.get(&it))
+                        .is_some_and(|t| t.elapsed() >= INV_STALL_FALLBACK);
+                if !stalled {
+                    continue;
+                }
+                reassign.push((it, owner));
             }
             match it.kind {
                 InvKind::Block => {
-                    if !self.known_block(&it.id) {
+                    if !self.known_block(&it.id) || reassign.iter().any(|(x, _)| *x == it) {
                         want_blocks.push(it.id);
                     }
                 }
@@ -746,6 +858,12 @@ impl Core {
                     }
                 }
             }
+        }
+        for (it, owner) in reassign {
+            if let Some(op) = self.peers.get_mut(&owner) {
+                op.inflight.remove(&it);
+            }
+            self.req.remove(&it);
         }
         let Some(p) = self.peers.get_mut(&id) else { return };
         for h in want_blocks {
@@ -774,8 +892,20 @@ impl Core {
     }
 
     fn on_getdata(&mut self, id: u64, items: Vec<InvItem>) {
+        let mut seen = HashSet::with_capacity(items.len());
         let mut missing = Vec::new();
         for it in items {
+            if !seen.insert(it) {
+                continue;
+            }
+            let cost = match it.kind {
+                InvKind::Block | InvKind::Mined => 2,
+                _ => 1,
+            };
+            if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(cost)) {
+                missing.push(it);
+                continue;
+            }
             let m = match it.kind {
                 InvKind::Block => match self.chain.tindex(&it.id) {
                     Ok(Some(e)) if e.status == Status::Valid => self.chain.block_bytes(&it.id).ok().flatten().map(Message::Block),
@@ -821,10 +951,11 @@ impl Core {
         if !self.take_inflight(id, InvKind::Tx, &tx.txid()) {
             return self.drop_peer(id, "unsolicited tx");
         }
-        let _ = self.submit_tx(tx, Some(id));
-        let waiting: Vec<Hash48> = self.gossip.parked.keys().copied().collect();
-        for c in waiting {
-            self.try_compact(&c);
+        if self.submit_tx(tx, Some(id)).is_ok() {
+            let waiting: Vec<(Hash48, u64)> = self.gossip.parked.keys().copied().collect();
+            for key in waiting {
+                self.try_compact(&key);
+            }
         }
     }
 
@@ -1079,19 +1210,39 @@ impl Core {
 }
 
 async fn accept_loop(l: TcpListener, sh: Arc<Shared>, events: mpsc::Sender<Event>, max_inbound: usize) {
+    let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let Ok((s, addr)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        if sh.is_banned(addr.ip()) || sh.inbound.load(Ordering::Relaxed) >= max_inbound + INBOUND_SLACK {
+        let ip = addr.ip().to_canonical();
+        if sh.is_banned(ip) || sh.inbound.load(Ordering::Relaxed) >= max_inbound + INBOUND_SLACK {
             continue;
         }
+        let tracked = !ip.is_loopback();
+        if tracked {
+            let mut m = per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = m.get(&ip).copied().unwrap_or(0);
+            if cur >= MAX_INBOUND_PER_IP {
+                continue;
+            }
+            m.insert(ip, cur + 1);
+        }
         sh.inbound.fetch_add(1, Ordering::Relaxed);
-        let (sh, events) = (sh.clone(), events.clone());
+        let (sh, events, per_ip) = (sh.clone(), events.clone(), per_ip.clone());
         tokio::spawn(async move {
             let _ = run_peer(s, addr, true, sh.clone(), events).await;
             sh.inbound.fetch_sub(1, Ordering::Relaxed);
+            if tracked {
+                let mut m = per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(c) = m.get_mut(&ip) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        m.remove(&ip);
+                    }
+                }
+            }
         });
     }
 }
@@ -1118,19 +1269,28 @@ async fn dial(addr: SocketAddr, sh: Arc<Shared>, events: mpsc::Sender<Event>) {
 
 async fn slot_clock(events: mpsc::Sender<Event>, genesis: u64, slot_secs: u64) {
     let (g, s) = (u128::from(genesis) * 1000, u128::from(slot_secs) * 1000);
+    let now_ms = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let mut c = now_ms().saturating_sub(g) / s + 1;
     loop {
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let c = ms.saturating_sub(g) / s + 1;
         let at = g + c * s;
-        tokio::time::sleep(Duration::from_millis(u64::try_from(at.saturating_sub(ms)).unwrap_or(u64::MAX))).await;
+        let wait = at.saturating_sub(now_ms());
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(u64::MAX))).await;
+        }
         let slot = u64::try_from(c).unwrap_or(u64::MAX);
         if events.send(Event::Slot(slot)).await.is_err() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(u64::try_from(s / 2).unwrap_or(u64::MAX))).await;
+        let vote_at = at + s / 2;
+        let vote_wait = vote_at.saturating_sub(now_ms());
+        if vote_wait > 0 {
+            tokio::time::sleep(Duration::from_millis(u64::try_from(vote_wait).unwrap_or(u64::MAX))).await;
+        }
         if events.send(Event::VoteDue(slot)).await.is_err() {
             return;
         }
+        let cur = now_ms().saturating_sub(g) / s;
+        c = (c + 1).max(cur);
     }
 }
 
@@ -1181,6 +1341,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         best_height: AtomicU64::new(height),
         next_peer: AtomicU64::new(1),
         inbound: AtomicUsize::new(0),
+        metrics: NetMetrics::default(),
         bans: Mutex::new(HashMap::new()),
         notify: broadcast::channel(EVENT_BACKLOG).0,
         #[cfg(feature = "faults")]
@@ -1412,6 +1573,10 @@ impl NodeHandle {
         let mut v: Vec<_> = self.sh.bans().iter().filter(|(_, u)| **u > now).map(|(ip, u)| (*ip, *u - now)).collect();
         v.sort();
         v
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.sh.metrics.snapshot()
     }
 
     pub fn shutdown(mut self) {

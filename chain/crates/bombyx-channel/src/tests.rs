@@ -221,3 +221,54 @@ fn private_address_classification() {
         assert_eq!(is_private(ip.parse().unwrap()), ok, "{ip}");
     }
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn ip_rate_limiter_aggregates_ipv6_and_trusts_only_private_proxy() {
+    use crate::server::{IpRateLimiter, forwarded_client_ip, rate_limit_ip};
+    use axum::http::{HeaderMap, HeaderValue};
+
+    assert_eq!(rate_limit_ip("2001:db8:1:2::a".parse().unwrap()), "2001:db8:1:2::".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(rate_limit_ip("2001:db8:1:2:ffff::b".parse().unwrap()), "2001:db8:1:2::".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(rate_limit_ip("::ffff:198.51.100.7".parse().unwrap()), "198.51.100.7".parse::<std::net::IpAddr>().unwrap());
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-bombyx-ip", HeaderValue::from_static("2001:db8:1:2::99"));
+    assert_eq!(
+        forwarded_client_ip(&headers, Some("10.0.0.2".parse().unwrap())),
+        Some("2001:db8:1:2::".parse().unwrap())
+    );
+    assert_eq!(forwarded_client_ip(&headers, Some("8.8.8.8".parse().unwrap())), None);
+
+    let lim = IpRateLimiter::new(60, 2);
+    assert!(lim.allow_at("2001:db8:1:2::1".parse().unwrap(), 0));
+    assert!(lim.allow_at("2001:db8:1:2:dead::2".parse().unwrap(), 0));
+    assert!(!lim.allow_at("2001:db8:1:2:beef::3".parse().unwrap(), 0));
+    assert!(lim.allow_at("2001:db8:1:2:beef::3".parse().unwrap(), 1_000));
+    assert!(lim.allow_at("2001:db8:1:3::1".parse().unwrap(), 0));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn serve_http_rejects_excess_connections_with_503() {
+    use crate::server::serve_http;
+    use axum::Router;
+    use axum::routing::get;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = l.local_addr().unwrap();
+    let router = Router::new().route("/ok", get(|| async { "ok" }));
+    std::thread::spawn(move || rt.block_on(serve_http(l, router, 1, Duration::from_secs(2))));
+
+    // Hold the single connection slot open without sending a request yet.
+    let _held = TcpStream::connect(addr).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut second = TcpStream::connect(addr).unwrap();
+    second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = [0u8; 64];
+    let n = second.read(&mut buf).unwrap();
+    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 503"));
+}

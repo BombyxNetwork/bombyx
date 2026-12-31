@@ -312,17 +312,17 @@ impl State {
             self.end_named("head");
         }
         let void = VOID.contains(&name) || t.self_closing;
-        if SKIP.contains(&name) && !void {
-            self.skip += 1;
-        }
         if BLOCK.contains(&name) {
             self.flush();
             self.last_block = name.to_string();
         }
-        if name == "a" && !void {
-            self.links += 1;
-        }
         if !void && self.stack.len() < MAX_DEPTH {
+            if SKIP.contains(&name) {
+                self.skip += 1;
+            }
+            if name == "a" {
+                self.links += 1;
+            }
             if self.author.is_none()
                 && self.skip == 0
                 && self.page.authors.len() < AUTHOR_SPANS

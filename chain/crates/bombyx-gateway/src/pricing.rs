@@ -287,7 +287,9 @@ impl Meter {
             (None, None) => cap,
         };
         if let Some(t) = body.get("temperature") {
-            t.as_f64().filter(|t| (0.0..=2.0).contains(t)).ok_or_else(|| at("temperature must be a number in 0..=2"))?;
+            t.as_f64()
+                .filter(|t| *t == 0.0 || (1e-4..=2.0).contains(t))
+                .ok_or_else(|| at("temperature must be 0 or in 1e-4..=2"))?;
         }
         if let Some(t) = body.get("top_p") {
             t.as_f64().filter(|t| *t > 0.0 && *t <= 1.0).ok_or_else(|| at("top_p must be a number in (0, 1]"))?;

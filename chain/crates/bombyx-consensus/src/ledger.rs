@@ -540,6 +540,9 @@ impl SignedTBlock {
         if h.chain_id != *chain_id {
             return Err(LedgerError::ChainId);
         }
+        if self.mined.len() > MAX_MENTRIES {
+            return Err(LedgerError::MinedHeader(MAX_MENTRIES));
+        }
         for (i, m) in self.mined.iter().enumerate() {
             if m.header.version != HEADER_V3 || m.header.chain_id != *chain_id {
                 return Err(LedgerError::MinedHeader(i));
@@ -548,9 +551,34 @@ impl SignedTBlock {
         }
         let mut seen = HashSet::with_capacity(self.txs.len());
         for (index, tx) in self.txs.iter().enumerate() {
+            if tx.is_coinbase() {
+                return Err(LedgerError::LedgerCoinbase(index));
+            }
             tx.check_sanity().map_err(|err| LedgerError::Tx { index, err })?;
             if !seen.insert(tx.txid()) {
                 return Err(LedgerError::DuplicateTx);
+            }
+        }
+        if self.aux.votes.len() > MAX_PARTICIPATION_VOTES {
+            return Err(LedgerError::Payload(self.payload_bytes()));
+        }
+        if self.aux.evidence.len() > MAX_EVIDENCE {
+            return Err(LedgerError::Evidence(MAX_EVIDENCE));
+        }
+        for (i, ev) in self.aux.evidence.iter().enumerate() {
+            if !ev.is_canonical() {
+                return Err(LedgerError::Evidence(i));
+            }
+        }
+        if let Some(p) = &self.aux.final_proof {
+            if p.link.source_slot.checked_add(1) != Some(p.link.target_slot) {
+                return Err(LedgerError::ProofLink);
+            }
+            if p.sigs.is_empty() || p.sigs.len() > MAX_PROOF_SIGS {
+                return Err(LedgerError::ProofKeys);
+            }
+            if p.sigs.windows(2).any(|w| w[0].0.as_bytes() >= w[1].0.as_bytes()) {
+                return Err(LedgerError::ProofKeys);
             }
         }
         if mined_root(&self.mined) != h.mined_root {

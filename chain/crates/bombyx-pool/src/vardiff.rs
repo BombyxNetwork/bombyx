@@ -82,12 +82,37 @@ struct WorkerDiff {
 
 pub struct Vardiff {
     cfg: VardiffConfig,
-    entries: HashMap<(Address, WorkerName), WorkerDiff>,
+    /// Workers that have submitted at least one valid share; unauthenticated `/v1/job` polls never evict them.
+    verified: HashMap<(Address, WorkerName), WorkerDiff>,
+    /// Workers that have polled `/v1/job` but not yet submitted a valid share.
+    pending: HashMap<(Address, WorkerName), WorkerDiff>,
+}
+
+fn evict_oldest(map: &mut HashMap<(Address, WorkerName), WorkerDiff>, cap: usize) {
+    if map.len() >= cap
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| *k)
+    {
+        map.remove(&oldest);
+    }
+}
+
+fn ease_if_idle(cfg: VardiffConfig, entry: &mut WorkerDiff, now: u64) -> u32 {
+    let idle_cutoff = cfg.target_secs.saturating_mul(3);
+    if now >= entry.last_seen.saturating_add(idle_cutoff) && entry.shift < cfg.max_shift {
+        entry.prev_shift = entry.shift;
+        entry.shift += 1;
+        entry.changed_at = now;
+        entry.window_start = now;
+        entry.window_shares = 0;
+        // Advance last_seen only when an ease step occurs; routine polls must not reset idle timers.
+        entry.last_seen = now;
+    }
+    entry.shift
 }
 
 impl Vardiff {
     pub fn new(cfg: VardiffConfig) -> Self {
-        Self { cfg, entries: HashMap::new() }
+        Self { cfg, verified: HashMap::new(), pending: HashMap::new() }
     }
 
     pub fn config(&self) -> VardiffConfig {
@@ -99,39 +124,26 @@ impl Vardiff {
             return base_shift;
         }
         let key = (miner, worker);
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= self.cfg.max_workers
-                && let Some(oldest) = self.entries.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| *k)
-            {
-                self.entries.remove(&oldest);
-            }
-            let init = base_shift.clamp(self.cfg.min_shift, self.cfg.max_shift);
-            self.entries.insert(
-                key,
-                WorkerDiff {
-                    shift: init,
-                    prev_shift: init,
-                    changed_at: now,
-                    window_start: now,
-                    window_shares: 0,
-                    last_seen: now,
-                },
-            );
-            return init;
+        if let Some(entry) = self.verified.get_mut(&key) {
+            return ease_if_idle(self.cfg, entry, now);
         }
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return base_shift;
-        };
-        let idle_cutoff = self.cfg.target_secs.saturating_mul(3);
-        if now >= entry.last_seen.saturating_add(idle_cutoff) && entry.shift < self.cfg.max_shift {
-            entry.prev_shift = entry.shift;
-            entry.shift += 1;
-            entry.changed_at = now;
-            entry.window_start = now;
-            entry.window_shares = 0;
+        if let Some(entry) = self.pending.get_mut(&key) {
+            return ease_if_idle(self.cfg, entry, now);
         }
-        entry.last_seen = now;
-        entry.shift
+        evict_oldest(&mut self.pending, self.cfg.max_workers);
+        let init = base_shift.clamp(self.cfg.min_shift, self.cfg.max_shift);
+        self.pending.insert(
+            key,
+            WorkerDiff {
+                shift: init,
+                prev_shift: init,
+                changed_at: now,
+                window_start: now,
+                window_shares: 0,
+                last_seen: now,
+            },
+        );
+        init
     }
 
     /// Returns `(current_shift, optional_grace_prev_shift)` for share validation.
@@ -141,7 +153,7 @@ impl Vardiff {
             return (base_shift, None);
         }
         let key = (*miner, *worker);
-        let Some(entry) = self.entries.get(&key) else {
+        let Some(entry) = self.verified.get(&key).or_else(|| self.pending.get(&key)) else {
             return (base_shift, None);
         };
         let grace = if entry.prev_shift > entry.shift && now <= entry.changed_at.saturating_add(self.cfg.grace_secs) {
@@ -157,7 +169,14 @@ impl Vardiff {
             return base_shift;
         }
         let key = (*miner, *worker);
-        let Some(entry) = self.entries.get_mut(&key) else {
+        if !self.verified.contains_key(&key) {
+            let Some(promoted) = self.pending.remove(&key) else {
+                return base_shift;
+            };
+            evict_oldest(&mut self.verified, self.cfg.max_workers);
+            self.verified.insert(key, promoted);
+        }
+        let Some(entry) = self.verified.get_mut(&key) else {
             return base_shift;
         };
         entry.last_seen = now;
@@ -185,6 +204,6 @@ impl Vardiff {
             return base_shift;
         }
         let key = (*miner, *worker);
-        self.entries.get(&key).map_or(base_shift, |e| e.shift)
+        self.verified.get(&key).or_else(|| self.pending.get(&key)).map_or(base_shift, |e| e.shift)
     }
 }

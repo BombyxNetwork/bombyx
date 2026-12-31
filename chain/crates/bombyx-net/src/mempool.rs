@@ -32,7 +32,7 @@ pub enum MempoolError {
 
 impl MempoolError {
     pub fn is_benign(&self) -> bool {
-        !matches!(self, Self::Sanity(_) | Self::Coinbase)
+        !matches!(self, Self::Sanity(_) | Self::Coinbase | Self::Chain(ChainError::BadSignature { .. }))
     }
 }
 
@@ -173,6 +173,9 @@ impl Mempool {
         let mut canonical = inline.clone();
         chain.canonicalize(std::slice::from_mut(&mut canonical))?;
         let size = canonical.encode().len();
+        if size > self.max_bytes {
+            return Err(MempoolError::Full);
+        }
         let (fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
         if let Some(byte_fee) = bombyx_chain::byte_fee(tx, fee)
@@ -300,7 +303,7 @@ mod tests {
     use bombyx_consensus::SignedTBlock;
     use bombyx_crypto::{Address, Keypair, SpendPolicy};
     use bombyx_primitives::ATOMS_PER_BOMX;
-    use bombyx_tx::order::{avail_msg, batch_msg, order_id};
+    use bombyx_tx::order::{avail_msg, batch_msg, deliver_msg, order_id};
     use bombyx_tx::{
         BatchAuth, BondLock, EscrowLock, Lock, OrderAction, OrderTerms, Pending, TxOut, authorize, build_signed_transfer,
     };
@@ -667,6 +670,7 @@ mod tests {
             auth: authorize(&cust, &batch_msg(&chain_id, &oid, seq, price, price, deliver_by, &input)).unwrap(),
         };
         let gateway = authorize(&gw, &avail_msg(&chain_id, &oid, seq, &result)).unwrap();
+        let provider = authorize(&prov, &deliver_msg(&chain_id, &oid, seq, price, price, deliver_by, &input, &result, None)).unwrap();
         let pending = Pending {
             seq,
             cumulative: price,
@@ -679,7 +683,7 @@ mod tests {
         let deliver = Transaction::Order {
             escrow_in,
             bond_in: None,
-            action: OrderAction::Deliver { batch, result_commitment: result, gateway, receipt: None, anchor: height(&c) },
+            action: OrderAction::Deliver { batch, result_commitment: result, gateway, provider, receipt: None, anchor: height(&c) },
             funding: vec![],
             outputs: vec![TxOut { value: terms.budget, lock: Lock::escrow(EscrowLock { pending: Some(pending), ..esc }) }],
         };

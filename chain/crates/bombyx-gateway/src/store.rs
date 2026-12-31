@@ -142,10 +142,12 @@ impl StoredManifest {
     }
 }
 
-pub const MAX_DRAFT_TEXT: usize = 1 << 20;
+pub const MAX_DRAFT_TEXT: usize = 128 << 10;
 pub const PROPOSAL_TTL_SECS: u64 = 86_400;
 pub const MAX_INBOX: usize = 256;
 pub const MAX_INBOX_PER_CUSTOMER: usize = 8;
+pub const MAX_PROPOSALS_TOTAL: usize = 4_096;
+pub const MAX_PROPOSALS_PER_CUSTOMER: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
@@ -466,6 +468,47 @@ impl Store {
         Ok((hash, name, inserted))
     }
 
+    pub fn remove_manifest(&self, hash: &Hash48) -> Result<bool> {
+        let removed_db = self.write(|txn| {
+            let existed = txn.open_table(MANIFESTS).map_err(se)?.remove(hash.as_bytes().as_slice()).map_err(se)?.is_some();
+            Ok(existed)
+        })?;
+        let removed_mem = self.gw.remove_community(hash);
+        Ok(removed_db || removed_mem)
+    }
+
+    pub fn prune_community_manifests(&self, now: u64, ttl_secs: u64) -> Result<usize> {
+        let candidates = self.gw.expired_community(now, ttl_secs);
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let cutoff = now.saturating_sub(ttl_secs);
+        let used: std::collections::HashSet<Hash48> = {
+            let txn = self.db.begin_read().map_err(se)?;
+            let mut active = std::collections::HashSet::new();
+            for item in txn.open_table(BATCHES).map_err(se)?.iter().map_err(se)? {
+                let (k, v) = item.map_err(se)?;
+                let br = BatchRecord::decode(v.value())?;
+                if candidates.contains(&br.manifest) {
+                    let order = hash_at(k.value(), 0)?;
+                    let seq = seq_of(k.value())?;
+                    let last = self.events(&order, seq)?.last().map_or(0, |e| e.time);
+                    if last > cutoff {
+                        active.insert(br.manifest);
+                    }
+                }
+            }
+            active
+        };
+        let mut removed = 0usize;
+        for h in candidates {
+            if !used.contains(&h) && self.remove_manifest(&h)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     fn backfill_index(txn: &WriteTransaction) -> Result<()> {
         let mut recs = Vec::new();
         for item in txn.open_table(ORDERS).map_err(se)?.iter().map_err(se)? {
@@ -544,16 +587,27 @@ impl Store {
     }
 
     fn put_blob(&self, data: &[u8]) -> Result<Hash48> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let h = body_hash(data);
         let p = self.blob_path(&h);
         if p.exists() {
             return Ok(h);
         }
-        let tmp = self.blobs.join(format!("{h}.tmp"));
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("create blob: {e}"))?;
-        f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| format!("write blob: {e}"))?;
-        fs::rename(&tmp, &p).map_err(|e| format!("rename blob: {e}"))?;
-        fs::File::open(&self.blobs).and_then(|d| d.sync_all()).map_err(|e| format!("sync blob dir: {e}"))?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.blobs.join(format!("{h}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &p)?;
+            fs::File::open(&self.blobs)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write blob: {e}"));
+        }
         Ok(h)
     }
 
@@ -661,18 +715,23 @@ impl Store {
     }
 
     pub fn submit_result(&self, order: &Hash48, seq: u64, result: &[u8], tip: u64, now: u64) -> Result<StoredResult> {
+        // Perform CPU-heavy result metering, blob fsync, and ML-DSA signing outside redb's exclusive write lock.
+        let br0 = self.batch(order, seq)?.ok_or_else(|| format!("no batch {seq} for order {order}"))?;
+        if let Some(r) = br0.result {
+            return if r.blob == body_hash(result) { Ok(r) } else { Err(format!("batch {seq} already has a different result")) };
+        }
+        let input = self.blob(&br0.input)?;
+        rules::check_result(&self.gw, &br0.manifest, &input, result)?;
+        let blob = self.put_blob(result)?;
+        let stored = self.blob(&blob)?;
+        let batch = br0.batch()?;
+        let (commitment, avail) = rules::avail_unchecked(&self.gw, order, &batch, &stored)?;
+        let r = StoredResult { blob, commitment, avail: avail.encode(), release_at: rules::avail_release(&batch, tip) };
         self.write(|txn| {
             let mut br = Self::batch_w(txn, order, seq)?.ok_or_else(|| format!("no batch {seq} for order {order}"))?;
-            if let Some(r) = br.result {
-                return if r.blob == body_hash(result) { Ok(r) } else { Err(format!("batch {seq} already has a different result")) };
+            if let Some(existing) = br.result {
+                return if existing.blob == r.blob { Ok(existing) } else { Err(format!("batch {seq} already has a different result")) };
             }
-            let input = self.blob(&br.input)?;
-            rules::check_result(&self.gw, &br.manifest, &input, result)?;
-            let blob = self.put_blob(result)?;
-            let stored = self.blob(&blob)?;
-            let batch = br.batch()?;
-            let (commitment, avail) = rules::avail(&self.gw, order, &batch, &br.manifest, &input, &stored)?;
-            let r = StoredResult { blob, commitment, avail: avail.encode(), release_at: rules::avail_release(&batch, tip) };
             br.result = Some(r.clone());
             Self::put(txn, BATCHES, &batch_key(order, seq), &br.encode())?;
             let rec = Self::order_w(txn, order)?.ok_or("order record missing")?;
@@ -800,15 +859,55 @@ impl Store {
             for item in txn.open_table(PROPOSAL_INBOX).map_err(se)?.range(lo.as_slice()..hi.as_slice()).map_err(se)? {
                 pending.push(hash_at(item.map_err(se)?.0.value(), ID_LEN)?);
             }
-            if pending.len() >= MAX_INBOX {
-                return Err("the provider's proposal inbox is full; retry later".into());
-            }
-            let mut mine = 0;
+            let mut live_inbox = 0usize;
+            let mut mine = 0usize;
             for o in &pending {
-                mine += usize::from(Self::proposal_w(txn, o)?.is_some_and(|p| p.customer == customer && !p.expired(now)));
+                match Self::proposal_w(txn, o)? {
+                    Some(p) if !p.expired(now) => {
+                        live_inbox += 1;
+                        if p.customer == customer {
+                            mine += 1;
+                        }
+                    }
+                    Some(p) => Self::drop_proposal_w(txn, o, &p)?,
+                    None => {
+                        txn.open_table(PROPOSAL_INBOX).map_err(se)?.remove(todo_key(&provider, o).as_slice()).map_err(se)?;
+                    }
+                }
+            }
+            if live_inbox >= MAX_INBOX {
+                return Err("the provider's proposal inbox is full; retry later".into());
             }
             if mine >= MAX_INBOX_PER_CUSTOMER {
                 return Err(format!("at most {MAX_INBOX_PER_CUSTOMER} pending proposals per customer and provider"));
+            }
+            let mut total = 0usize;
+            let mut customer_total = 0usize;
+            let mut expired_global = Vec::new();
+            for item in txn.open_table(PROPOSALS).map_err(se)?.iter().map_err(se)? {
+                let (k, v) = item.map_err(se)?;
+                let p = Proposal::decode(v.value())?;
+                if p.expired(now) {
+                    if expired_global.len() < 64 {
+                        expired_global.push((hash_at(k.value(), 0)?, p));
+                    }
+                    continue;
+                }
+                total += 1;
+                if p.customer == customer {
+                    customer_total += 1;
+                }
+            }
+            if total >= MAX_PROPOSALS_TOTAL || customer_total >= MAX_PROPOSALS_PER_CUSTOMER {
+                for (o, p) in &expired_global {
+                    Self::drop_proposal_w(txn, o, p)?;
+                }
+            }
+            if customer_total >= MAX_PROPOSALS_PER_CUSTOMER {
+                return Err(format!("at most {MAX_PROPOSALS_PER_CUSTOMER} active proposals per customer"));
+            }
+            if total >= MAX_PROPOSALS_TOTAL {
+                return Err("gateway proposal registry is full; retry later".into());
             }
             let p = Proposal { customer, provider, created: now, draft: draft.to_string(), accepted: None };
             Self::put(txn, PROPOSALS, order.as_bytes(), &p.encode())?;
@@ -864,20 +963,31 @@ impl Store {
     }
 
     pub fn sweep_proposals(&self, now: u64) -> Result<usize> {
-        self.write(|txn| {
-            let mut old = Vec::new();
-            for item in txn.open_table(PROPOSALS).map_err(se)?.iter().map_err(se)? {
-                let (k, v) = item.map_err(se)?;
-                let p = Proposal::decode(v.value())?;
-                if p.expired(now) {
-                    old.push((hash_at(k.value(), 0)?, p));
+        const BATCH: usize = 512;
+        let mut total = 0usize;
+        loop {
+            let removed = self.write(|txn| {
+                let mut old = Vec::new();
+                for item in txn.open_table(PROPOSALS).map_err(se)?.iter().map_err(se)? {
+                    let (k, v) = item.map_err(se)?;
+                    let p = Proposal::decode(v.value())?;
+                    if p.expired(now) {
+                        old.push((hash_at(k.value(), 0)?, p));
+                        if old.len() >= BATCH {
+                            break;
+                        }
+                    }
                 }
+                for (o, p) in &old {
+                    Self::drop_proposal_w(txn, o, p)?;
+                }
+                Ok(old.len())
+            })?;
+            total += removed;
+            if removed < BATCH {
+                return Ok(total);
             }
-            for (o, p) in &old {
-                Self::drop_proposal_w(txn, o, p)?;
-            }
-            Ok(old.len())
-        })
+        }
     }
 
     pub fn prune(&self, now: u64, retain_secs: u64) -> Result<usize> {

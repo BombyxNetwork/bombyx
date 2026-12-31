@@ -36,12 +36,12 @@ pub enum Party {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OrderAction {
-    Checkpoint { receipt: Receipt },
+    Checkpoint { receipt: Receipt, provider: Authorization },
     CoopClose { cumulative: Amount, customer: Authorization, provider: Authorization },
     StartClose { initiator: Party, auth: Authorization, receipt: Option<Receipt>, anchor: u64 },
-    Challenge { receipt: Receipt },
+    Challenge { receipt: Receipt, provider: Authorization },
     Finalize,
-    Deliver { batch: BatchAuth, result_commitment: Hash48, gateway: Authorization, receipt: Option<Receipt>, anchor: u64 },
+    Deliver { batch: BatchAuth, result_commitment: Hash48, gateway: Authorization, provider: Authorization, receipt: Option<Receipt>, anchor: u64 },
     Dispute { auth: Authorization, anchor: u64 },
     Ruling { for_provider: bool, penalty: Amount, auth: Authorization },
     Expire,
@@ -68,12 +68,31 @@ fn order_msg(chain: &ChainId, order: &Hash48, tag: u8, body: &[u8]) -> Hash48 {
     h.finalize()
 }
 
+pub fn checkpoint_msg(chain: &ChainId, order: &Hash48, seq: u64, cumulative: Amount) -> Hash48 {
+    let mut w = Writer::new();
+    w.u64(seq).u64(cumulative.atoms());
+    order_msg(chain, order, b'P', &w.into_bytes())
+}
+
+pub fn challenge_msg(chain: &ChainId, order: &Hash48, seq: u64, cumulative: Amount) -> Hash48 {
+    let mut w = Writer::new();
+    w.u64(seq).u64(cumulative.atoms());
+    order_msg(chain, order, b'H', &w.into_bytes())
+}
+
 pub fn close_msg(chain: &ChainId, order: &Hash48, cumulative: Amount) -> Hash48 {
     order_msg(chain, order, b'C', &cumulative.atoms().to_le_bytes())
 }
 
-pub fn start_msg(chain: &ChainId, order: &Hash48) -> Hash48 {
-    order_msg(chain, order, b'S', &[])
+pub fn start_msg(chain: &ChainId, order: &Hash48, receipt: Option<(u64, Amount)>) -> Hash48 {
+    match receipt {
+        None => order_msg(chain, order, b'S', &[]),
+        Some((seq, cumulative)) => {
+            let mut w = Writer::new();
+            w.u64(seq).u64(cumulative.atoms());
+            order_msg(chain, order, b'S', &w.into_bytes())
+        }
+    }
 }
 
 pub fn batch_msg(
@@ -94,6 +113,25 @@ pub fn avail_msg(chain: &ChainId, order: &Hash48, seq: u64, result: &Hash48) -> 
     let mut w = Writer::new();
     w.u64(seq).hash(result);
     order_msg(chain, order, b'A', &w.into_bytes())
+}
+
+pub fn deliver_msg(
+    chain: &ChainId,
+    order: &Hash48,
+    seq: u64,
+    cumulative: Amount,
+    price: Amount,
+    deliver_by: u64,
+    input: &Hash48,
+    result: &Hash48,
+    receipt: Option<(u64, Amount)>,
+) -> Hash48 {
+    let mut w = Writer::new();
+    w.u64(seq).u64(cumulative.atoms()).u64(price.atoms()).u64(deliver_by).hash(input).hash(result);
+    if let Some((r_seq, r_cum)) = receipt {
+        w.u64(r_seq).u64(r_cum.atoms());
+    }
+    order_msg(chain, order, b'L', &w.into_bytes())
 }
 
 pub fn dispute_msg(chain: &ChainId, order: &Hash48, seq: u64) -> Hash48 {
@@ -188,9 +226,10 @@ impl BatchAuth {
 impl OrderAction {
     pub fn write(&self, w: &mut Writer) {
         match self {
-            Self::Checkpoint { receipt } => {
+            Self::Checkpoint { receipt, provider } => {
                 w.u8(A_CHECKPOINT);
                 receipt.write(w);
+                provider.write(w);
             }
             Self::CoopClose { cumulative, customer, provider } => {
                 w.u8(A_COOP).u64(cumulative.atoms());
@@ -203,18 +242,20 @@ impl OrderAction {
                 write_opt_receipt(w, receipt.as_ref());
                 w.u64(*anchor);
             }
-            Self::Challenge { receipt } => {
+            Self::Challenge { receipt, provider } => {
                 w.u8(A_CHALLENGE);
                 receipt.write(w);
+                provider.write(w);
             }
             Self::Finalize => {
                 w.u8(A_FINALIZE);
             }
-            Self::Deliver { batch, result_commitment, gateway, receipt, anchor } => {
+            Self::Deliver { batch, result_commitment, gateway, provider, receipt, anchor } => {
                 w.u8(A_DELIVER);
                 batch.write(w);
                 w.hash(result_commitment);
                 gateway.write(w);
+                provider.write(w);
                 write_opt_receipt(w, receipt.as_ref());
                 w.u64(*anchor);
             }
@@ -235,7 +276,7 @@ impl OrderAction {
 
     pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(match r.u8()? {
-            A_CHECKPOINT => Self::Checkpoint { receipt: Receipt::read(r)? },
+            A_CHECKPOINT => Self::Checkpoint { receipt: Receipt::read(r)?, provider: Authorization::read(r)? },
             A_COOP => Self::CoopClose {
                 cumulative: read_amount(r)?,
                 customer: Authorization::read(r)?,
@@ -251,12 +292,13 @@ impl OrderAction {
                 let receipt = read_opt_receipt(r)?;
                 Self::StartClose { initiator, auth, receipt, anchor: r.u64()? }
             }
-            A_CHALLENGE => Self::Challenge { receipt: Receipt::read(r)? },
+            A_CHALLENGE => Self::Challenge { receipt: Receipt::read(r)?, provider: Authorization::read(r)? },
             A_FINALIZE => Self::Finalize,
             A_DELIVER => Self::Deliver {
                 batch: BatchAuth::read(r)?,
                 result_commitment: r.hash()?,
                 gateway: Authorization::read(r)?,
+                provider: Authorization::read(r)?,
                 receipt: read_opt_receipt(r)?,
                 anchor: r.u64()?,
             },

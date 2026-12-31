@@ -98,6 +98,18 @@ impl F {
         Receipt { seq, cumulative: a(cum), auth: Self::sign(k, &receipt_msg(&self.chain, &e.order_id, seq, a(cum))) }
     }
 
+    fn checkpoint_action(&self, ck: &Keypair, pk: &Keypair, e: &EscrowLock, seq: u64, cum: u64) -> OrderAction {
+        let receipt = self.receipt(ck, e, seq, cum);
+        let provider = Self::sign(pk, &checkpoint_msg(&self.chain, &e.order_id, seq, a(cum)));
+        OrderAction::Checkpoint { receipt, provider }
+    }
+
+    fn challenge_action(&self, ck: &Keypair, pk: &Keypair, e: &EscrowLock, seq: u64, cum: u64) -> OrderAction {
+        let receipt = self.receipt(ck, e, seq, cum);
+        let provider = Self::sign(pk, &challenge_msg(&self.chain, &e.order_id, seq, a(cum)));
+        OrderAction::Challenge { receipt, provider }
+    }
+
     fn batch(&self, k: &Keypair, e: &EscrowLock, seq: u64, cum: Amount, price: Amount, deliver_by: u64) -> BatchAuth {
         let msg = batch_msg(&self.chain, &e.order_id, seq, cum, price, deliver_by, &INPUT);
         BatchAuth { seq, cumulative: cum, price, deliver_by, input_commitment: INPUT, auth: Self::sign(k, &msg) }
@@ -105,9 +117,15 @@ impl F {
 
     fn deliver(&self, e: &EscrowLock, seq: u64, price: u64, receipt: Option<Receipt>) -> OrderAction {
         let base = receipt.as_ref().map_or_else(|| e.closing.map_or(e.settled, |c| c.cumulative), |r| r.cumulative);
-        let batch = self.batch(&self.cust, e, seq, base.checked_add(a(price)).unwrap(), a(price), H + 10);
+        let cum = base.checked_add(a(price)).unwrap();
+        let batch = self.batch(&self.cust, e, seq, cum, a(price), H + 10);
         let gateway = Self::sign(&self.gw, &avail_msg(&self.chain, &e.order_id, seq, &RESULT));
-        OrderAction::Deliver { batch, result_commitment: RESULT, gateway, receipt, anchor: H }
+        let bound = receipt.as_ref().map(|r| (r.seq, r.cumulative));
+        let provider = Self::sign(
+            &self.prov,
+            &deliver_msg(&self.chain, &e.order_id, seq, cum, a(price), H + 10, &INPUT, &RESULT, bound),
+        );
+        OrderAction::Deliver { batch, result_commitment: RESULT, gateway, provider, receipt, anchor: H }
     }
 
     fn run(&self, h: u64, e: &EscrowLock, action: &OrderAction, bond: Option<&TxOut>) -> Result<Transition, OrderError> {
@@ -136,7 +154,13 @@ impl F {
     }
 
     fn start(&self, k: &Keypair, who: Party, e: &EscrowLock, receipt: Option<Receipt>, anchor: u64) -> OrderAction {
-        OrderAction::StartClose { initiator: who, auth: Self::sign(k, &start_msg(&self.chain, &e.order_id)), receipt, anchor }
+        let bound = receipt.as_ref().map(|r| (r.seq, r.cumulative));
+        OrderAction::StartClose {
+            initiator: who,
+            auth: Self::sign(k, &start_msg(&self.chain, &e.order_id, bound)),
+            receipt,
+            anchor,
+        }
     }
 }
 
@@ -159,7 +183,7 @@ fn err(r: Result<Transition, OrderError>) -> OrderError {
 fn checkpoint_settles_and_splits() {
     let f = F::new();
     let e = f.open();
-    let t = f.run(H, &e, &OrderAction::Checkpoint { receipt: f.receipt(&f.cust, &e, 1, 400_000) }, None).unwrap();
+    let t = f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, 1, 400_000), None).unwrap();
     assert_eq!(
         t.prefix,
         vec![
@@ -175,11 +199,21 @@ fn checkpoint_settles_and_splits() {
 fn checkpoint_rejects_wrong_signer_and_forged_signature() {
     let f = F::new();
     let e = f.open();
-    let by_provider = OrderAction::Checkpoint { receipt: f.receipt(&f.prov, &e, 1, 400_000) };
+    let by_provider = f.checkpoint_action(&f.prov, &f.prov, &e, 1, 400_000);
     assert_eq!(err(f.run(H, &e, &by_provider, None)), OrderError::Auth(Role::Customer));
+    let by_customer_as_provider = f.checkpoint_action(&f.cust, &f.cust, &e, 1, 400_000);
+    assert_eq!(err(f.run(H, &e, &by_customer_as_provider, None)), OrderError::Auth(Role::Provider));
     let mut r = f.receipt(&f.cust, &e, 1, 500_000);
     r.cumulative = a(400_000);
-    assert_eq!(err(f.run(H, &e, &OrderAction::Checkpoint { receipt: r }, None)), OrderError::Signature);
+    let prov = F::sign(&f.prov, &checkpoint_msg(&f.chain, &e.order_id, 1, a(400_000)));
+    assert_eq!(err(f.run(H, &e, &OrderAction::Checkpoint { receipt: r, provider: prov }, None)), OrderError::Signature);
+    // Provider auth over a different (seq, cumulative) cannot be reused to substitute receipt.
+    let receipt = f.receipt(&f.cust, &e, 1, 400_000);
+    let wrong_prov = F::sign(&f.prov, &checkpoint_msg(&f.chain, &e.order_id, 1, a(500_000)));
+    assert_eq!(
+        err(f.run(H, &e, &OrderAction::Checkpoint { receipt, provider: wrong_prov }, None)),
+        OrderError::Signature
+    );
 }
 
 #[test]
@@ -187,8 +221,7 @@ fn checkpoint_rejects_stale_sequence() {
     let f = F::new();
     let e = EscrowLock { settled: a(100_000), seq: 3, ..f.open() };
     for seq in [2, 3] {
-        let r = f.receipt(&f.cust, &e, seq, 400_000);
-        assert_eq!(err(f.run(H, &e, &OrderAction::Checkpoint { receipt: r }, None)), OrderError::ReceiptSeq);
+        assert_eq!(err(f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, seq, 400_000), None)), OrderError::ReceiptSeq);
     }
 }
 
@@ -197,8 +230,11 @@ fn checkpoint_rejects_cumulative_out_of_range() {
     let f = F::new();
     let e = EscrowLock { settled: a(100_000), seq: 3, ..f.open() };
     for cum in [BUDGET, 100_000, 50_000] {
-        let r = f.receipt(&f.cust, &e, 4, cum);
-        assert_eq!(err(f.run(H, &e, &OrderAction::Checkpoint { receipt: r }, None)), OrderError::Cumulative, "{cum}");
+        assert_eq!(
+            err(f.run(H, &e, &f.checkpoint_action(&f.cust, &f.prov, &e, 4, cum), None)),
+            OrderError::Cumulative,
+            "{cum}"
+        );
     }
 }
 
@@ -206,7 +242,7 @@ fn checkpoint_rejects_cumulative_out_of_range() {
 fn checkpoint_rejects_bond_input_and_closing_order() {
     let f = F::new();
     let e = f.open();
-    let act = OrderAction::Checkpoint { receipt: f.receipt(&f.cust, &e, 1, 400_000) };
+    let act = f.checkpoint_action(&f.cust, &f.prov, &e, 1, 400_000);
     assert_eq!(err(f.run(H, &e, &act, Some(&F::bond(&e)))), OrderError::Bond);
     assert_eq!(err(f.run(H, &closing(&e, 0, 0, H + 5), &act, None)), OrderError::Closing);
 }
@@ -314,7 +350,7 @@ fn start_close_rejects_anchor_outside_validity() {
 fn challenge_updates_closing_without_extending_deadline() {
     let f = F::new();
     let e = closing(&f.open(), 100_000, 1, H + 5);
-    let t = f.run(H + 5, &e, &OrderAction::Challenge { receipt: f.receipt(&f.cust, &e, 2, 300_000) }, None).unwrap();
+    let t = f.run(H + 5, &e, &f.challenge_action(&f.cust, &f.prov, &e, 2, 300_000), None).unwrap();
     assert_eq!(t.prefix, vec![escrow_out(a(BUDGET), closing(&e, 300_000, 2, H + 5))]);
     assert_eq!(t.miner, Amount::ZERO);
 }
@@ -323,15 +359,90 @@ fn challenge_updates_closing_without_extending_deadline() {
 fn challenge_rejections() {
     let f = F::new();
     let e = closing(&f.open(), 100_000, 1, H + 5);
-    let ok = OrderAction::Challenge { receipt: f.receipt(&f.cust, &e, 2, 300_000) };
+    let ok = f.challenge_action(&f.cust, &f.prov, &e, 2, 300_000);
     assert_eq!(err(f.run(H + 6, &e, &ok, None)), OrderError::ChallengeEnded);
     assert_eq!(err(f.run(H, &f.open(), &ok, None)), OrderError::NotClosing);
-    let stale = OrderAction::Challenge { receipt: f.receipt(&f.cust, &e, 1, 300_000) };
+    let stale = f.challenge_action(&f.cust, &f.prov, &e, 1, 300_000);
     assert_eq!(err(f.run(H, &e, &stale, None)), OrderError::ReceiptSeq);
-    let over = OrderAction::Challenge { receipt: f.receipt(&f.cust, &e, 2, BUDGET + 1) };
-    assert_eq!(err(f.run(H, &e, &over, None)), OrderError::Cumulative);
-    let forged = OrderAction::Challenge { receipt: f.receipt(&f.prov, &e, 2, 300_000) };
+    for bad_cum in [0, 50_000, 100_000, BUDGET + 1] {
+        let bad = f.challenge_action(&f.cust, &f.prov, &e, 2, bad_cum);
+        assert_eq!(err(f.run(H, &e, &bad, None)), OrderError::Cumulative, "{bad_cum}");
+    }
+    let forged = f.challenge_action(&f.prov, &f.prov, &e, 2, 300_000);
     assert_eq!(err(f.run(H, &e, &forged, None)), OrderError::Auth(Role::Customer));
+    let no_provider = f.challenge_action(&f.cust, &f.cust, &e, 2, 300_000);
+    assert_eq!(err(f.run(H, &e, &no_provider, None)), OrderError::Auth(Role::Provider));
+}
+
+#[test]
+fn security_poc_customer_cannot_downgrade_or_poison_order_close_and_escrow() {
+    let f = F::new();
+    let e = f.open();
+
+    // PoC 1: Customer tries to downgrade closing.cumulative back to e.settled via Challenge.
+    let c = closing(&e, 800_000, 10, H + 50);
+    let downgrade_cust = f.challenge_action(&f.cust, &f.cust, &c, 11, 0);
+    assert_eq!(err(f.run(H + 5, &c, &downgrade_cust, None)), OrderError::Cumulative);
+    // Even if provider somehow co-signed a lower/equal cumulative receipt, consensus still rejects downgrade.
+    let downgrade_both = f.challenge_action(&f.cust, &f.prov, &c, 11, 0);
+    assert_eq!(err(f.run(H + 5, &c, &downgrade_both, None)), OrderError::Cumulative);
+    let equal_both = f.challenge_action(&f.cust, &f.prov, &c, 11, 800_000);
+    assert_eq!(err(f.run(H + 5, &c, &equal_both, None)), OrderError::Cumulative);
+
+    // PoC 2A: Customer tries zero-cost StartClose with seq = u64::MAX, cumulative = e.settled to block Challenge/Deliver.
+    let poison_start = f.start(&f.cust, Party::Customer, &e, Some(f.receipt(&f.cust, &e, u64::MAX, 0)), H);
+    assert_eq!(err(f.run(H, &e, &poison_start, None)), OrderError::CustomerReceipt);
+
+    // PoC 2B: Customer tries 1-atom Challenge seq = u64::MAX poisoning without provider authorization.
+    let c0 = closing(&e, 0, 0, H + 50);
+    let poison_challenge = f.challenge_action(&f.cust, &f.cust, &c0, u64::MAX, 1);
+    assert_eq!(err(f.run(H + 1, &c0, &poison_challenge, None)), OrderError::Auth(Role::Provider));
+
+    // PoC 2C: Customer tries 1-atom Checkpoint seq/settled poisoning without provider authorization.
+    let poison_checkpoint = f.checkpoint_action(&f.cust, &f.cust, &e, u64::MAX, 1);
+    assert_eq!(err(f.run(H, &e, &poison_checkpoint, None)), OrderError::Auth(Role::Provider));
+
+    // PoC 2D: Mempool attacker copies Provider's StartClose auth and substitutes/injects a poisoned receipt.
+    let good_rc = f.receipt(&f.cust, &e, 5, 500_000);
+    let prov_start = f.start(&f.prov, Party::Provider, &e, Some(good_rc), H);
+    let OrderAction::StartClose { auth: prov_auth, .. } = prov_start else { unreachable!() };
+    let substituted = OrderAction::StartClose {
+        initiator: Party::Provider,
+        auth: prov_auth.clone(),
+        receipt: Some(f.receipt(&f.cust, &e, u64::MAX, 1)),
+        anchor: H,
+    };
+    assert_eq!(err(f.run(H, &e, &substituted, None)), OrderError::Signature);
+    let stripped = OrderAction::StartClose { initiator: Party::Provider, auth: prov_auth, receipt: None, anchor: H };
+    assert_eq!(err(f.run(H, &e, &stripped, None)), OrderError::Signature);
+
+    let prov_start_none = f.start(&f.prov, Party::Provider, &e, None, H);
+    let OrderAction::StartClose { auth: prov_auth_none, .. } = prov_start_none else { unreachable!() };
+    let injected = OrderAction::StartClose {
+        initiator: Party::Provider,
+        auth: prov_auth_none,
+        receipt: Some(f.receipt(&f.cust, &e, u64::MAX, 1)),
+        anchor: H,
+    };
+    assert_eq!(err(f.run(H, &e, &injected, None)), OrderError::Signature);
+
+    // Provider StartClose with a zero-delta receipt (cumulative == e.settled) is also rejected.
+    let noop_start = f.start(&f.prov, Party::Provider, &e, Some(f.receipt(&f.cust, &e, 1, 0)), H);
+    assert_eq!(err(f.run(H, &e, &noop_start, None)), OrderError::Cumulative);
+
+    // PoC 1 (via Deliver while closing): attached receipt cannot downgrade closing.cumulative.
+    let deliver_downgrade = f.deliver(&c, 12, 100_000, Some(f.receipt(&f.cust, &c, 11, 200_000)));
+    assert_eq!(err(f.run(H + 5, &c, &deliver_downgrade, None)), OrderError::Cumulative);
+
+    // Cross-domain separation: even if customer == provider, receipt_msg sig cannot serve as checkpoint/challenge provider auth.
+    let mut self_order = e;
+    self_order.terms.provider = self_order.terms.customer;
+    let rc = f.receipt(&f.cust, &self_order, 1, 400_000);
+    let reused_cp = OrderAction::Checkpoint { receipt: rc.clone(), provider: rc.auth.clone() };
+    assert_eq!(err(f.run(H, &self_order, &reused_cp, None)), OrderError::Signature);
+    let self_closing = closing(&self_order, 0, 0, H + 50);
+    let reused_ch = OrderAction::Challenge { receipt: rc.clone(), provider: rc.auth };
+    assert_eq!(err(f.run(H, &self_closing, &reused_ch, None)), OrderError::Signature);
 }
 
 #[test]
@@ -383,15 +494,33 @@ fn deliver_opens_review_window() {
 fn deliver_rejects_late_and_wrong_signers() {
     let f = F::new();
     let e = f.open();
-    let with = |batch: BatchAuth, gateway: Authorization| OrderAction::Deliver { batch, result_commitment: RESULT, gateway, receipt: None, anchor: H };
+    let prov = F::sign(&f.prov, &deliver_msg(&f.chain, &e.order_id, 1, a(100_000), a(100_000), H + 10, &INPUT, &RESULT, None));
+    let with = |batch: BatchAuth, gateway: Authorization, provider: Authorization| OrderAction::Deliver {
+        batch,
+        result_commitment: RESULT,
+        gateway,
+        provider,
+        receipt: None,
+        anchor: H,
+    };
     let gw = F::sign(&f.gw, &avail_msg(&f.chain, &e.order_id, 1, &RESULT));
     let late = f.batch(&f.cust, &e, 1, a(100_000), a(100_000), H - 1);
-    assert_eq!(err(f.run(H, &e, &with(late, gw.clone()), None)), OrderError::DeliveryLate);
+    let late_prov = F::sign(&f.prov, &deliver_msg(&f.chain, &e.order_id, 1, a(100_000), a(100_000), H - 1, &INPUT, &RESULT, None));
+    assert_eq!(err(f.run(H, &e, &with(late, gw.clone(), late_prov), None)), OrderError::DeliveryLate);
     let by_prov = f.batch(&f.prov, &e, 1, a(100_000), a(100_000), H + 10);
-    assert_eq!(err(f.run(H, &e, &with(by_prov, gw), None)), OrderError::Auth(Role::Customer));
+    assert_eq!(err(f.run(H, &e, &with(by_prov, gw.clone(), prov.clone()), None)), OrderError::Auth(Role::Customer));
     let ok = f.batch(&f.cust, &e, 1, a(100_000), a(100_000), H + 10);
     let bad_gw = F::sign(&f.other, &avail_msg(&f.chain, &e.order_id, 1, &RESULT));
-    assert_eq!(err(f.run(H, &e, &with(ok, bad_gw), None)), OrderError::Auth(Role::Gateway));
+    assert_eq!(err(f.run(H, &e, &with(ok.clone(), bad_gw, prov.clone()), None)), OrderError::Auth(Role::Gateway));
+    let bad_prov = F::sign(&f.cust, &deliver_msg(&f.chain, &e.order_id, 1, a(100_000), a(100_000), H + 10, &INPUT, &RESULT, None));
+    assert_eq!(err(f.run(H, &e, &with(ok.clone(), gw.clone(), bad_prov), None)), OrderError::Auth(Role::Provider));
+    let wrong_msg_prov = F::sign(&f.prov, &deliver_msg(&f.chain, &e.order_id, 1, a(200_000), a(100_000), H + 10, &INPUT, &RESULT, None));
+    assert_eq!(err(f.run(H, &e, &with(ok.clone(), gw.clone(), wrong_msg_prov), None)), OrderError::Signature);
+    // Swapping batch.input_commitment with a customer-forged batch must be rejected by provider deliver_msg binding.
+    let mut swapped = ok;
+    swapped.input_commitment = Hash48([0x99; 48]);
+    swapped.auth = F::sign(&f.cust, &batch_msg(&f.chain, &e.order_id, swapped.seq, swapped.cumulative, swapped.price, swapped.deliver_by, &swapped.input_commitment));
+    assert_eq!(err(f.run(H, &e, &with(swapped, gw, prov), None)), OrderError::Signature);
 }
 
 #[test]
@@ -399,7 +528,23 @@ fn deliver_rejects_inconsistent_cumulative_and_full_budget_while_open() {
     let f = F::new();
     let e = f.open();
     let gw = F::sign(&f.gw, &avail_msg(&f.chain, &e.order_id, 1, &RESULT));
-    let with = |batch: BatchAuth| OrderAction::Deliver { batch, result_commitment: RESULT, gateway: gw.clone(), receipt: None, anchor: H };
+    let with = |batch: BatchAuth| {
+        let provider = F::sign(
+            &f.prov,
+            &deliver_msg(
+                &f.chain,
+                &e.order_id,
+                batch.seq,
+                batch.cumulative,
+                batch.price,
+                batch.deliver_by,
+                &batch.input_commitment,
+                &RESULT,
+                None,
+            ),
+        );
+        OrderAction::Deliver { batch, result_commitment: RESULT, gateway: gw.clone(), provider, receipt: None, anchor: H }
+    };
     for (cum, price) in [(150_000, 100_000), (0, 0)] {
         let b = f.batch(&f.cust, &e, 1, a(cum), a(price), H + 10);
         assert_eq!(err(f.run(H, &e, &with(b), None)), OrderError::Cumulative, "{cum}/{price}");
@@ -441,9 +586,9 @@ fn pending_batch_freezes_every_other_action() {
     let e = f.pending(&f.open());
     let bond = F::bond(&e);
     let cases = [
-        (OrderAction::Checkpoint { receipt: f.receipt(&f.cust, &e, 2, 400_000) }, None),
+        (f.checkpoint_action(&f.cust, &f.prov, &e, 2, 400_000), None),
         (f.start(&f.cust, Party::Customer, &e, None, H), None),
-        (OrderAction::Challenge { receipt: f.receipt(&f.cust, &e, 2, 400_000) }, None),
+        (f.challenge_action(&f.cust, &f.prov, &e, 2, 400_000), None),
         (f.deliver(&e, 2, 100_000, None), None),
         (f.close_action(&f.cust, &f.prov, &e, 400_000), Some(&bond)),
         (OrderAction::Finalize, Some(&bond)),
@@ -596,7 +741,7 @@ fn resolving_while_closing_updates_closing_state_only() {
 fn escrow_input_must_be_an_escrow_holding_the_invariant_amount() {
     let f = F::new();
     let e = f.open();
-    let act = OrderAction::Checkpoint { receipt: f.receipt(&f.cust, &e, 1, 400_000) };
+    let act = f.checkpoint_action(&f.cust, &f.prov, &e, 1, 400_000);
     assert_eq!(transition(&f.ctx(H), &act, &escrow_out(a(BUDGET - 1), e), None).unwrap_err(), OrderError::Invariant);
     let d = f.disputed(&f.pending(&e));
     assert_eq!(transition(&f.ctx(H), &OrderAction::Expire, &escrow_out(a(BUDGET), d), None).unwrap_err(), OrderError::Invariant);
@@ -608,7 +753,7 @@ fn escrow_input_must_be_an_escrow_holding_the_invariant_amount() {
 fn check_action_requires_exact_prefix_then_pay_only_change() {
     let f = F::new();
     let e = f.open();
-    let action = OrderAction::Checkpoint { receipt: f.receipt(&f.cust, &e, 1, 400_000) };
+    let action = f.checkpoint_action(&f.cust, &f.prov, &e, 1, 400_000);
     let prefix = f.run(H, &e, &action, None).unwrap().prefix;
     let tx = |outputs: Vec<TxOut>| Transaction::Order {
         escrow_in: OutPoint { txid: Hash48([3; 48]), index: 0 },
@@ -766,4 +911,36 @@ fn open_dispute_deposit_bounds_and_shared_addresses() {
     let same = OrderTerms { provider: t.customer, gateway: t.customer, arbitrator: t.customer, ..t };
     let (i, o, s) = open_parts(&f, same);
     assert_eq!(open_check(i, o, &s), Ok(()));
+}
+
+#[test]
+fn deliver_and_dispute_while_closing_extend_challenge_deadline() {
+    let f = F::new();
+    // Customer chooses short challenge window (20) and long review (360) + arb (360).
+    let mut e = f.open();
+    e.terms.challenge_blocks = 20;
+    e.terms.review_blocks = 360;
+    e.terms.arb_blocks = 360;
+    let c = next(&f.run(H, &e, &f.start(&f.cust, Party::Customer, &e, None, H), None).unwrap());
+    let orig_deadline = c.closing.unwrap().deadline;
+    assert_eq!(orig_deadline, H + K + 20);
+
+    // Deliver during closing pushes closing.deadline past review_deadline + challenge_blocks.
+    let d = next(&f.run(H, &c, &f.deliver(&c, 1, 100_000, None), None).unwrap());
+    let p = d.pending.unwrap();
+    assert_eq!(p.review_deadline, H + K + 360);
+    assert_eq!(d.closing.unwrap().deadline, p.review_deadline + 20);
+
+    // Dispute during closing pushes closing.deadline past arb_deadline + challenge_blocks.
+    let disp_auth = F::sign(&f.cust, &dispute_msg(&f.chain, &e.order_id, p.seq));
+    let d2 = next(&f.run(H + 1, &d, &OrderAction::Dispute { auth: disp_auth, anchor: H + 1 }, None).unwrap());
+    let arb_dl = d2.pending.unwrap().arb_deadline.unwrap();
+    assert_eq!(arb_dl, H + 1 + K + 360);
+    assert_eq!(d2.closing.unwrap().deadline, arb_dl + 20);
+
+    // After arbitration expires, provider still has a full challenge window to submit a higher receipt.
+    let after_exp = next(&f.run(arb_dl, &d2, &OrderAction::Expire, None).unwrap());
+    assert!(after_exp.pending.is_none());
+    let challenged = next(&f.run(arb_dl + 10, &after_exp, &f.challenge_action(&f.cust, &f.prov, &after_exp, 5, 480_000), None).unwrap());
+    assert_eq!(challenged.closing.unwrap().cumulative, a(480_000));
 }

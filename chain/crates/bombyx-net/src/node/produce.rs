@@ -13,7 +13,7 @@ use super::{Core, now};
 use crate::message::Message;
 
 pub const MAX_BLOCK_PARTICIPATION: usize = 128;
-pub const PARTICIPATION_RESEND_SLOTS: u64 = 60;
+pub const PARTICIPATION_RESEND_SLOTS: u64 = 4;
 pub const STARTUP_GRACE: Duration = Duration::from_secs(10);
 pub const PROGRESS_WINDOW: Duration = Duration::from_secs(4);
 
@@ -67,7 +67,8 @@ impl Core {
     }
 
     pub(super) fn on_vote_due(&mut self, c: u64) {
-        if c == self.slot_now() {
+        let cur = self.slot_now();
+        if c <= cur && c.saturating_add(bombyx_chain::votes::VOTE_WINDOW_SLOTS) >= cur {
             self.cast(c);
         }
     }
@@ -85,7 +86,7 @@ impl Core {
         }
         self.produce_state.voted_slot = c;
         let old = self.tip_id();
-        let votes = match self.cast_votes() {
+        let votes = match self.cast_votes(c) {
             Ok(v) => v,
             Err(e) => return self.log(|| format!("cast: {e}")),
         };
@@ -104,6 +105,7 @@ impl Core {
         #[cfg(feature = "faults")]
         let honest = votes.clone();
         for vote in votes {
+            self.sh.metrics.votes_cast.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.relay_own_vote(vote);
         }
         #[cfg(feature = "faults")]
@@ -112,13 +114,13 @@ impl Core {
         self.resend_participation(c);
     }
 
-    fn cast_votes(&mut self) -> Result<Vec<Vote>, ChainError> {
+    fn cast_votes(&mut self, c: u64) -> Result<Vec<Vote>, ChainError> {
         #[cfg(feature = "faults")]
         if let Some(bent) = self.deviant_cast()? {
             return Ok(bent);
         }
         let Some(v) = &self.voter else { return Ok(Vec::new()) };
-        self.pool.cast(&self.chain, &v.guard, &v.keys, now())
+        self.pool.cast_at(&self.chain, &v.guard, &v.keys, c, now())
     }
 
     fn resend_participation(&mut self, c: u64) {
