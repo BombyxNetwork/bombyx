@@ -119,12 +119,13 @@ struct MeteredLimits {
     max_gas: u64,
     alloc_gas: u64,
     charged_gas: u64,
+    instantiating: bool,
     out_of_gas: bool,
 }
 
 impl MeteredLimits {
     fn new(max_gas: u64) -> Self {
-        Self { max_gas, alloc_gas: 0, charged_gas: 0, out_of_gas: false }
+        Self { max_gas, alloc_gas: 0, charged_gas: 0, instantiating: true, out_of_gas: false }
     }
 
     fn take_uncharged(&mut self) -> u64 {
@@ -139,11 +140,11 @@ impl ResourceLimiter for MeteredLimits {
         if desired > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
-        // Dynamic memory.grow (current > 0) is charged synchronously by wasmi via bytes_copied_per_fuel = 4
-        // (65_536 / 4 == gas::MEM_PAGE) before this limiter runs. Only initial allocation (current == 0)
-        // needs deferred charging immediately after instantiation.
-        if current == 0 {
-            let delta_pages = desired.div_ceil(WASM_PAGE_BYTES) as u64;
+        // Dynamic memory.grow after instantiation is charged synchronously by wasmi via bytes_copied_per_fuel = 4
+        // (65_536 / 4 == gas::MEM_PAGE) before this limiter runs. Only initial instantiation allocation
+        // needs deferred charging (using `instantiating` avoids double-charging `(memory 0)` modules on grow).
+        if self.instantiating {
+            let delta_pages = desired.saturating_sub(current).div_ceil(WASM_PAGE_BYTES) as u64;
             let cost = delta_pages.saturating_mul(gas::MEM_PAGE);
             let next = self.alloc_gas.saturating_add(cost);
             if next > self.max_gas {
@@ -439,6 +440,7 @@ fn run_frame(
             }
         })?;
         // Deduct initial memory-page and table-element allocation gas immediately after instantiation.
+        store.data_mut().limits.instantiating = false;
         let init_alloc = store.data_mut().limits.take_uncharged();
         let rem = store.get_fuel().unwrap_or(0);
         if rem < init_alloc {
@@ -859,6 +861,8 @@ fn invoke(mut c: C<'_>, prog: i32, metas: i32, n: i32, data: i32, data_len: i32,
     let (back, left, r) = run_frame(shared, gp, map, writable, signers, input, gas, depth);
     c.data_mut().sh = back;
     c.set_fuel(left)?;
+    let lim = &mut c.data_mut().limits;
+    lim.max_gas = lim.charged_gas.saturating_add(left);
     if c.data().sh.is_none() {
         return Err(fail(Failure::Internal("state lost")));
     }

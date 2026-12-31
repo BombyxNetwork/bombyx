@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
 use crate::message::{MAX_FRAME, MAX_HANDSHAKE_FRAME, Message, PROTOCOL_VERSION, Version};
@@ -18,8 +18,9 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const PING_EVERY: Duration = Duration::from_secs(60);
 pub const OUT_QUEUE: usize = 4096;
 pub const MAX_QUEUED_BYTES: usize = 48 * 1024 * 1024;
-pub const MAX_INBOUND_PEER_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_INBOUND_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
+pub const INBOUND_PERMIT_UNIT: usize = 64 * 1024;
+pub const INBOUND_PEER_PERMITS: usize = 256; // 16 MiB per peer via async backpressure
+pub const INBOUND_GLOBAL_PERMITS: usize = 1024; // 64 MiB global via async backpressure
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -138,10 +139,10 @@ pub(crate) async fn run_peer(
         .send(Event::Connected { peer, addr, inbound, version, link: Link { out: tx, queued: queued.clone(), _close: close } })
         .await
         .map_err(|_| NetError::Closed)?;
-    let peer_in = Arc::new(AtomicUsize::new(0));
+    let peer_sem = Arc::new(Semaphore::new(INBOUND_PEER_PERMITS));
     let Session { send, recv, .. } = sess;
     let res = tokio::select! {
-        r = reader(rd, recv, peer, &events, weak, &queued, &sh.inbound_bytes, &peer_in) => r,
+        r = reader(rd, recv, peer, &events, weak, &queued, &sh.inbound_sem, &peer_sem) => r,
         r = writer(wr, send, rx, &queued) => r,
         _ = closed => Ok(()),
     };
@@ -157,12 +158,12 @@ async fn reader(
     events: &mpsc::Sender<Event>,
     weak: mpsc::WeakSender<Vec<u8>>,
     queued: &AtomicUsize,
-    global_in: &AtomicUsize,
-    peer_in: &Arc<AtomicUsize>,
+    global_sem: &Arc<Semaphore>,
+    peer_sem: &Arc<Semaphore>,
 ) -> Result<(), NetError> {
     loop {
         let buf = timeout(IDLE_TIMEOUT, read_frame(&mut rd, &mut cs, MAX_FRAME)).await.map_err(|_| NetError::Timeout)??;
-        let n = buf.len();
+        let permits = u32::try_from(buf.len().div_ceil(INBOUND_PERMIT_UNIT).min(INBOUND_PEER_PERMITS)).unwrap_or(1).max(1);
         match Message::decode(&buf)? {
             Message::Ping(n) => {
                 if let Some(s) = weak.upgrade() {
@@ -172,18 +173,10 @@ async fn reader(
             Message::Pong(_) => {}
             Message::Version(_) | Message::Verack => return Err(NetError::Handshake("repeated handshake message")),
             msg => {
-                if peer_in.load(Ordering::Relaxed).saturating_add(n) > MAX_INBOUND_PEER_BYTES
-                    || global_in.load(Ordering::Relaxed).saturating_add(n) > MAX_INBOUND_GLOBAL_BYTES
-                {
-                    return Err(NetError::Handshake("inbound queue byte limit exceeded"));
-                }
-                peer_in.fetch_add(n, Ordering::Relaxed);
-                global_in.fetch_add(n, Ordering::Relaxed);
-                if events.send(Event::Msg { peer, msg, bytes: n, peer_in: peer_in.clone() }).await.is_err() {
-                    peer_in.fetch_sub(n, Ordering::Relaxed);
-                    global_in.fetch_sub(n, Ordering::Relaxed);
-                    return Err(NetError::Closed);
-                }
+                // Apply async backpressure rather than disconnecting fast honest syncing peers.
+                let peer_permit: OwnedSemaphorePermit = peer_sem.clone().acquire_many_owned(permits).await.map_err(|_| NetError::Closed)?;
+                let global_permit: OwnedSemaphorePermit = global_sem.clone().acquire_many_owned(permits).await.map_err(|_| NetError::Closed)?;
+                events.send(Event::Msg { peer, msg, _permits: (peer_permit, global_permit) }).await.map_err(|_| NetError::Closed)?;
             }
         }
     }

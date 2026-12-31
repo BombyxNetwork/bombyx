@@ -192,7 +192,13 @@ impl Core {
         let offered: Vec<(u64, u64)> = votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();
         let mut aux = self.chain.select_aux(c, &mined, votes, evidence, proof)?;
         let (room_bytes, room_gas) = self.chain.window_room(&tip)?;
-        let limit = MAX_TBLOCK_PAYLOAD.min(usize::try_from(room_bytes).unwrap_or(usize::MAX));
+        // Also bound total encoded block size under MAX_TBLOCK_BYTES, accounting for mined entries & aux.
+        let fixed_overhead = 4_096
+            + mined.iter().map(|m| m.header.encode().len() + m.coinbase.encode().len() + m.vote_pk.as_bytes().len() + 16).sum::<usize>()
+            + aux.evidence.iter().map(|e| e.encode().len()).sum::<usize>()
+            + aux.final_proof.as_ref().map_or(0, |p| p.encode().len());
+        let max_encoded_pay = bombyx_consensus::ledger::MAX_TBLOCK_BYTES.saturating_sub(fixed_overhead);
+        let limit = MAX_TBLOCK_PAYLOAD.min(max_encoded_pay).min(usize::try_from(room_bytes).unwrap_or(usize::MAX));
         while !aux.votes.is_empty() && pay_bytes(&[], &aux.votes) > limit {
             aux.votes.pop();
         }
@@ -200,7 +206,22 @@ impl Core {
             let kept: Vec<(u64, u64)> = aux.votes.iter().map(|v| (v.link.epoch, v.link.target_slot)).collect();
             format!("pack slot {c} epoch {eb}: offered {offered:?} kept {kept:?}")
         });
+        let cand_mh = mined.last().map_or(te.mining_height, |m| m.header.height);
         let mut raw_txs = self.mempool.select(limit.saturating_sub(pay_bytes(&[], &aux.votes)), room_gas);
+        // Single-pass pre-filter for Order txs when mining_height advances, avoiding O(N^2) retries.
+        if cand_mh > te.mining_height {
+            raw_txs.retain(|tx| {
+                if !matches!(tx, Transaction::Order { .. }) {
+                    return true;
+                }
+                let mut cand = tx.clone();
+                if self.chain.canonicalize(std::slice::from_mut(&mut cand)).is_err() {
+                    return false;
+                }
+                let spent: Option<Vec<_>> = cand.spent_outpoints().iter().map(|op| self.chain.utxo(op).ok().flatten()).collect();
+                spent.is_some_and(|s| self.chain.check_tx_memo(0, &cand, &s, cand_mh, None).is_ok())
+            });
+        }
 
         // Retry without offending transactions if a mempool tx became invalid at the candidate block's
         // mining height (e.g. an expiring Order action when new mined blocks advance mh), so one bad

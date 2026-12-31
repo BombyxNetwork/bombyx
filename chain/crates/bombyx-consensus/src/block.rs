@@ -130,7 +130,7 @@ impl Block {
                 return Err(BlockError::DuplicateTx);
             }
         }
-        if self.txs.iter().any(|t| t.block_gas() > params.max_block_gas) {
+        if self.txs.iter().try_fold(0u64, |acc, t| acc.checked_add(t.block_gas())).is_none_or(|g| g > params.max_block_gas) {
             return Err(BlockError::TooMuchGas);
         }
         if tx_root(&self.txs) != h.tx_root {

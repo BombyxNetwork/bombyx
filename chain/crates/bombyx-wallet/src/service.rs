@@ -95,6 +95,8 @@ struct ReplayState {
     seen: std::collections::HashMap<Hash48, (u64, Address)>,
     by_signer: std::collections::HashMap<Address, usize>,
     in_flight: std::collections::HashSet<Hash48>,
+    reserved_by_signer: std::collections::HashMap<Address, usize>,
+    reserved_total: usize,
     last_sweep: u64,
 }
 
@@ -103,6 +105,7 @@ pub struct PendingReplay {
     digest: Hash48,
     exp: u64,
     state: std::sync::Arc<std::sync::Mutex<ReplayState>>,
+    reserved: bool,
     committed: bool,
 }
 
@@ -112,6 +115,15 @@ impl Drop for PendingReplay {
             && let Ok(mut st) = self.state.lock()
         {
             st.in_flight.remove(&self.digest);
+            if self.reserved {
+                st.reserved_total = st.reserved_total.saturating_sub(1);
+                if let Some(c) = st.reserved_by_signer.get_mut(&self.who) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        st.reserved_by_signer.remove(&self.who);
+                    }
+                }
+            }
         }
     }
 }
@@ -124,12 +136,14 @@ pub struct ReplayGuard {
 
 impl ReplayGuard {
     pub fn new(cap: usize) -> Self {
-        let per_signer_cap = (cap / 16).clamp(64, 2_048).min(cap.max(1));
+        let per_signer_cap = (cap / 8).clamp(64, 16_384).min(cap.max(1));
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(ReplayState {
                 seen: std::collections::HashMap::new(),
                 by_signer: std::collections::HashMap::new(),
                 in_flight: std::collections::HashSet::new(),
+                reserved_by_signer: std::collections::HashMap::new(),
+                reserved_total: 0,
                 last_sweep: 0,
             })),
             cap,
@@ -182,40 +196,65 @@ impl ReplayGuard {
         }
         // Cap expiry window so a caller cannot pin replay entries past now + MAX_CLOCK_SKEW_SECS.
         let exp = time.saturating_add(MAX_CLOCK_SKEW_SECS).min(now.saturating_add(MAX_CLOCK_SKEW_SECS.saturating_mul(2)));
-        Ok(PendingReplay { who, digest, exp, state: std::sync::Arc::clone(&self.state), committed: false })
+        Ok(PendingReplay { who, digest, exp, state: std::sync::Arc::clone(&self.state), reserved: false, committed: false })
     }
 
-    pub fn check_capacity(&self, who: &Address, now: u64) -> std::result::Result<(), AuthError> {
+    /// Atomically reserves a slot in the replay cache before running a mutating handler,
+    /// guaranteeing `commit()` cannot fail with `Busy` after side effects have been persisted.
+    pub fn reserve(&self, p: &mut PendingReplay, now: u64) -> std::result::Result<(), AuthError> {
+        if p.reserved {
+            return Ok(());
+        }
         let mut st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
-        let signer_count = st.by_signer.get(who).copied().unwrap_or(0);
-        if (signer_count >= self.per_signer_cap || st.seen.len() >= self.cap) && now > st.last_sweep {
+        let signer_used = st.by_signer.get(&p.who).copied().unwrap_or(0) + st.reserved_by_signer.get(&p.who).copied().unwrap_or(0);
+        let total_used = st.seen.len() + st.reserved_total;
+        if (signer_used >= self.per_signer_cap || total_used >= self.cap) && now > st.last_sweep {
             Self::sweep(&mut st, now);
         }
-        if st.by_signer.get(who).copied().unwrap_or(0) >= self.per_signer_cap {
+        let signer_used = st.by_signer.get(&p.who).copied().unwrap_or(0) + st.reserved_by_signer.get(&p.who).copied().unwrap_or(0);
+        if signer_used >= self.per_signer_cap {
             return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
         }
-        if st.seen.len() >= self.cap {
+        if st.seen.len() + st.reserved_total >= self.cap {
             return Err(AuthError::Busy("replay cache full, retry later".into()));
         }
+        st.reserved_total += 1;
+        *st.reserved_by_signer.entry(p.who).or_insert(0) += 1;
+        p.reserved = true;
         Ok(())
     }
 
     pub fn commit(&self, mut p: PendingReplay, now: u64) -> std::result::Result<(), AuthError> {
         let mut st = self.state.lock().map_err(|_| AuthError::Busy("replay cache poisoned".into()))?;
         st.in_flight.remove(&p.digest);
+        let was_reserved = p.reserved;
+        if was_reserved {
+            st.reserved_total = st.reserved_total.saturating_sub(1);
+            if let Some(c) = st.reserved_by_signer.get_mut(&p.who) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    st.reserved_by_signer.remove(&p.who);
+                }
+            }
+            p.reserved = false;
+        }
         p.committed = true;
         if st.seen.contains_key(&p.digest) {
             return Err(AuthError::Unauthorized("replayed request".into()));
         }
-        let signer_count = st.by_signer.get(&p.who).copied().unwrap_or(0);
-        if (signer_count >= self.per_signer_cap || st.seen.len() >= self.cap) && now > st.last_sweep {
-            Self::sweep(&mut st, now);
-        }
-        if st.by_signer.get(&p.who).copied().unwrap_or(0) >= self.per_signer_cap {
-            return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
-        }
-        if st.seen.len() >= self.cap {
-            return Err(AuthError::Busy("replay cache full, retry later".into()));
+        if !was_reserved {
+            let signer_used = st.by_signer.get(&p.who).copied().unwrap_or(0) + st.reserved_by_signer.get(&p.who).copied().unwrap_or(0);
+            let total_used = st.seen.len() + st.reserved_total;
+            if (signer_used >= self.per_signer_cap || total_used >= self.cap) && now > st.last_sweep {
+                Self::sweep(&mut st, now);
+            }
+            let signer_used = st.by_signer.get(&p.who).copied().unwrap_or(0) + st.reserved_by_signer.get(&p.who).copied().unwrap_or(0);
+            if signer_used >= self.per_signer_cap {
+                return Err(AuthError::Busy("too many recent requests from this signer, retry later".into()));
+            }
+            if st.seen.len() + st.reserved_total >= self.cap {
+                return Err(AuthError::Busy("replay cache full, retry later".into()));
+            }
         }
         st.seen.insert(p.digest, (p.exp, p.who));
         *st.by_signer.entry(p.who).or_insert(0) += 1;

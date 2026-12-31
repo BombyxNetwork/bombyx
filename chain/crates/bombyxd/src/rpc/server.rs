@@ -139,6 +139,7 @@ fn try_acquire_ip(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr, cap: 
 pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>) -> std::io::Result<()> {
     let max_conns = cfg.limits.max_conns.max(1);
     let slots = Arc::new(Semaphore::new(max_conns));
+    let rejects = Arc::new(Semaphore::new(32));
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let max_per_ip = MAX_CONNS_PER_IP.min(max_conns);
     let ctx = Ctx { cfg: cfg.clone(), svc, rpc_requests: Arc::new(AtomicU64::new(0)) };
@@ -147,7 +148,24 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
         .route("/metrics", get(http_metrics))
         .with_state(ctx);
     loop {
-        let (mut tcp, peer) = listener.accept().await?;
+        let (mut tcp, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[rpc] accept error (retrying): {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         if !cfg.allows(peer.ip()) {
             continue;
         }
@@ -157,20 +175,26 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
             match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
                 Some(g) => Some(Arc::new(g)),
                 None => {
-                    tokio::spawn(async move {
-                        let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                        let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
-                    });
+                    if let Ok(rp) = rejects.clone().try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _rp = rp;
+                            let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                            let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+                        });
+                    }
                     continue;
                 }
             }
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(ip_guard);
-            tokio::spawn(async move {
-                let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
-            });
+            if let Ok(rp) = rejects.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _rp = rp;
+                    let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+                });
+            }
             continue;
         };
         let router = router.clone().layer(Extension(Slot(Arc::new(permit), ip_guard)));
@@ -247,7 +271,7 @@ fn render_metrics(svc: &Service, rpc_requests: u64) -> Result<String, String> {
     Ok(out)
 }
 
-async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Response {
+async fn http_rpc(State(ctx): State<Ctx>, Extension(slot): Extension<Slot>, headers: HeaderMap, body: Body) -> Response {
     let lim = &ctx.cfg.limits;
     if !authorized(&ctx.cfg, &headers) {
         let drain = async {
@@ -265,8 +289,15 @@ async fn http_rpc(State(ctx): State<Ctx>, headers: HeaderMap, body: Body) -> Res
         Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
         Ok(Ok(c)) => c.to_bytes(),
     };
-    match handle_blocking(ctx, bytes.to_vec()).await {
-        Some(v) => ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response(),
+    match handle_blocking(ctx, bytes.to_vec(), slot).await {
+        Some(v) => {
+            let s = v.to_string();
+            if s.len() > MAX_BATCH_RESPONSE_BYTES {
+                let err = response(Value::Null, Err(RpcError::invalid_request("response exceeds size limit")));
+                return ([(header::CONTENT_TYPE, "application/json")], err.to_string()).into_response();
+            }
+            ([(header::CONTENT_TYPE, "application/json")], s).into_response()
+        }
         None => StatusCode::NO_CONTENT.into_response(),
     }
 }
@@ -341,11 +372,14 @@ async fn ws_session(mut socket: WebSocket, ctx: Ctx, _slot: Slot) {
     }
 }
 
-async fn handle_blocking(ctx: Ctx, bytes: Vec<u8>) -> Option<Value> {
+async fn handle_blocking(ctx: Ctx, bytes: Vec<u8>, slot: Slot) -> Option<Value> {
     let max_batch = ctx.cfg.limits.max_batch;
-    tokio::task::spawn_blocking(move || handle_payload(&ctx.svc, &bytes, max_batch, None))
-        .await
-        .unwrap_or_else(|_| Some(response(Value::Null, Err(RpcError::internal("handler panicked")))))
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        handle_payload(&ctx.svc, &bytes, max_batch, None)
+    })
+    .await
+    .unwrap_or_else(|_| Some(response(Value::Null, Err(RpcError::internal("handler panicked")))))
 }
 
 fn response(id: Value, r: Result<Value, RpcError>) -> Value {

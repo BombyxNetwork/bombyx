@@ -53,20 +53,41 @@ async fn timed<T>(d: Duration, f: impl Future<Output = Result<T, ChannelError>>)
     tokio::time::timeout(d, f).await.map_err(|_| ChannelError::Io("timeout".into()))?
 }
 
+async fn accept_resilient(listener: &TcpListener) -> (TcpStream, std::net::SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return pair,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[channel] accept error (retrying): {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 async fn handshake(tcp: &mut TcpStream, key: Arc<Keypair>, handshakes: Arc<Semaphore>) -> Result<(CipherState, CipherState), ChannelError> {
     let mut ek = [0u8; EK_LEN];
     tcp.read_exact(&mut ek).await.map_err(io)?;
-    // Acquire handshake semaphore only around the CPU-intensive crypto step (not across client network reads).
-    let (ct, s, proof_frame) = {
-        let _slot = handshakes.acquire().await.map_err(|e| ChannelError::Io(e.to_string()))?;
-        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, crate::transport::Session, Vec<u8>), ChannelError> {
-            let (ct, mut s) = respond_service(&ek, random())?;
-            let f = s.send.seal(&identity_proof(&key, &s.id)?)?;
-            Ok((ct.to_vec(), s, f))
-        })
-        .await
-        .map_err(|e| ChannelError::Io(e.to_string()))??
-    };
+    // Move owned semaphore permit into spawn_blocking so timeout/cancellation never leaks CPU concurrency.
+    let slot = handshakes.acquire_owned().await.map_err(|e| ChannelError::Io(e.to_string()))?;
+    let (ct, s, proof_frame) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, crate::transport::Session, Vec<u8>), ChannelError> {
+        let _slot = slot;
+        let (ct, mut s) = respond_service(&ek, random())?;
+        let f = s.send.seal(&identity_proof(&key, &s.id)?)?;
+        Ok((ct.to_vec(), s, f))
+    })
+    .await
+    .map_err(|e| ChannelError::Io(e.to_string()))??;
     tcp.write_all(&ct).await.map_err(io)?;
     tcp.write_all(&proof_frame).await.map_err(io)?;
     Ok((s.send, s.recv))
@@ -236,7 +257,7 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
     let per_ip: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let max_per_ip = DEFAULT_MAX_CONNS_PER_IP.min(max_conns);
     loop {
-        let (tcp, peer) = listener.accept().await?;
+        let (tcp, peer) = accept_resilient(&listener).await;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(tcp);
             continue;
@@ -245,11 +266,11 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
             drop(tcp);
             continue;
         };
-        if !limiter.allow(peer.ip(), Instant::now()) {
+        if !is_private(peer.ip()) && !limiter.allow(peer.ip(), Instant::now()) {
             drop(tcp);
             continue;
         }
-        let ip_guard = if peer.ip().to_canonical().is_loopback() {
+        let ip_guard = if is_private(peer.ip()) {
             None
         } else {
             match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
@@ -364,29 +385,45 @@ pub async fn serve_http(
     max_conns: usize,
     header_timeout: Duration,
 ) -> std::io::Result<()> {
+    serve_http_with_life(listener, router, max_conns, header_timeout, Duration::from_secs(120)).await
+}
+
+pub async fn serve_http_with_life(
+    listener: TcpListener,
+    router: Router,
+    max_conns: usize,
+    header_timeout: Duration,
+    max_life: Duration,
+) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(max_conns.max(1)));
+    let rejects = Arc::new(Semaphore::new(32));
     let per_ip: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let max_per_ip = DEFAULT_MAX_CONNS_PER_IP.min(max_conns.max(1));
-    let max_life = Duration::from_secs(120);
     loop {
-        let (mut tcp, peer) = listener.accept().await?;
+        let (mut tcp, peer) = accept_resilient(&listener).await;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tokio::spawn(async move {
-                let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
-            });
+            if let Ok(rp) = rejects.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _rp = rp;
+                    let msg = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+                });
+            }
             continue;
         };
-        let ip_guard = if peer.ip().to_canonical().is_loopback() || is_private(peer.ip()) {
+        let ip_guard = if is_private(peer.ip()) {
             None
         } else {
             match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
                 Some(g) => Some(g),
                 None => {
-                    tokio::spawn(async move {
-                        let msg = b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                        let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
-                    });
+                    if let Ok(rp) = rejects.clone().try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _rp = rp;
+                            let msg = b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                            let _ = tokio::time::timeout(Duration::from_secs(1), tcp.write_all(msg)).await;
+                        });
+                    }
                     continue;
                 }
             }

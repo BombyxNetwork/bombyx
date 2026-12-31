@@ -12,8 +12,8 @@ use super::{Core, NodeEvent, now};
 use crate::message::{InvItem, InvKind, MAX_INV, Message};
 
 pub const PENDING_MAX: usize = 64;
-pub const PENDING_PER_PEER: usize = 4;
-pub const PENDING_BYTES_PER_PEER: usize = 4 * 1024 * 1024;
+pub const PENDING_PER_PEER: usize = 16;
+pub const PENDING_BYTES_PER_PEER: usize = 16 * 1024 * 1024;
 pub const PENDING_TTL: Duration = Duration::from_secs(60);
 pub const PENDING_BYTES: usize = 32 * 1024 * 1024;
 pub const FRONTIER_MAX: usize = 256;
@@ -174,7 +174,7 @@ pub(super) struct Gossip {
     m_waiting: HashMap<Hash48, Vec<(Hash48, u64)>>,
     m_waiting_len: usize,
     proofs: HashMap<Hash48, Vec<u8>>,
-    proof_best: HashMap<(u64, Hash48), (u64, usize)>,
+    proof_best: HashMap<(u64, Hash48), (u64, bool)>,
     evidence_sent: HashSet<(Hash48, Option<u64>)>,
     next_proof_epoch: u64,
     asked: HashMap<(u64, Hash48, u64), (u64, Instant)>,
@@ -406,6 +406,7 @@ impl Core {
                     p.progress = true;
                     p.last_block = Some(Instant::now());
                     p.best_height = p.best_height.max(b.header.ledger_height);
+                    p.stall_strikes = p.stall_strikes.saturating_sub(1);
                 }
                 if let Err(e) = self.pool.on_block(&self.chain, &b, now()) {
                     self.log(|| format!("vote pool: {e}"));
@@ -513,6 +514,9 @@ impl Core {
         match &r {
             Ok(MinedOutcome::Accepted) => {
                 self.log(|| format!("mined {} {id}", e.header.height));
+                if let Some(p) = from.and_then(|f| self.peers.get_mut(&f)) {
+                    p.stall_strikes = p.stall_strikes.saturating_sub(1);
+                }
                 self.gossip.frontier.insert((e.header.height, id));
                 while self.gossip.frontier.len() > FRONTIER_MAX {
                     self.gossip.frontier.pop_first();
@@ -764,7 +768,7 @@ impl Core {
     }
 
     pub(super) fn on_block_txn(&mut self, peer: u64, id: Hash48, txs: Vec<Vec<u8>>, votes: Vec<Vec<u8>>) {
-        if matches!(self.chain.tindex(&id), Ok(Some(_))) {
+        if matches!(self.chain.tindex(&id), Ok(Some(_))) || self.gossip.pending.contains(&id) {
             return;
         }
         let key = (id, peer);
@@ -828,11 +832,16 @@ impl Core {
                 Ok(VoteOutcome::Counted) => {
                     self.sh.metrics.votes_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ts = v.link.target_slot;
-                    if self.gossip.votes.len() < GOSSIP_VOTES_MAX {
+                    let stored = if self.gossip.votes.len() < GOSSIP_VOTES_MAX {
                         self.gossip.votes.insert(id, (v.clone(), ts));
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     if let Some(f) = from {
-                        self.announce(InvItem { kind: InvKind::Vote, id }, from);
+                        if stored {
+                            self.announce(InvItem { kind: InvKind::Vote, id }, from);
+                        }
                         if let Ok(Some((epoch, block, slot))) = self.pool.missing_source(&self.chain, &v.link) {
                             self.ask_justified(f, epoch, block, slot);
                         }
@@ -996,16 +1005,42 @@ impl Core {
             }
             return;
         }
-        // Check already-finalized & per-(epoch, source) dedup BEFORE expensive ML-DSA-44 signature verification
-        // to prevent combinatorial subset CPU DoS on historical FinalProofs.
+        // Check already-finalized & cheap claimed weight BEFORE expensive ML-DSA-44 signature verification
+        // to prevent combinatorial subset CPU DoS without ever dropping a stronger final_threshold proof.
         if let Ok((fid, fe)) = self.chain.final_block()
             && fe.mining_height >= epoch_end
             && self.chain.is_descendant(&source, &fid).unwrap_or(false)
         {
             return;
         }
-        if let Some(&(best_w, best_sigs)) = self.gossip.proof_best.get(&(l.epoch, source))
-            && (best_w >= lp.final_threshold || proof.sigs.len() <= best_sigs)
+        if proof.sigs.is_empty() || proof.sigs.windows(2).any(|w| w[0].0.as_bytes() >= w[1].0.as_bytes()) {
+            if let Some(f) = from {
+                self.ban(f, "final proof invalid signature ordering");
+            }
+            return;
+        }
+        let Ok(Some(seats)) = self.pool.committee_seats(&self.chain, &l.committee, l.epoch) else {
+            return;
+        };
+        let mut claimed_w = 0u64;
+        for (key, _) in &proof.sigs {
+            let Some(&w) = seats.get(key) else {
+                if let Some(f) = from {
+                    self.ban(f, "final proof non-member signer");
+                }
+                return;
+            };
+            claimed_w = claimed_w.saturating_add(w);
+        }
+        if claimed_w < lp.relaxed_threshold {
+            if let Some(f) = from {
+                self.ban(f, "final proof below threshold");
+            }
+            return;
+        }
+        let deep = self.chain.reaches_depth(&source, lp.relaxed_depth).unwrap_or(false);
+        if let Some(&(best_w, finalized)) = self.gossip.proof_best.get(&(l.epoch, source))
+            && (best_w >= lp.final_threshold || (claimed_w <= best_w && (finalized || !deep)))
         {
             return;
         }
@@ -1023,11 +1058,11 @@ impl Core {
         if self.gossip.proof_best.len() >= 1_024 {
             self.gossip.proof_best.clear();
         }
-        self.gossip.proof_best.insert((l.epoch, source), (weight, proof.sigs.len()));
-        let deep = self.chain.reaches_depth(&source, lp.relaxed_depth).unwrap_or(false);
+        let will_finalize = weight >= lp.final_threshold || deep;
+        self.gossip.proof_best.insert((l.epoch, source), (weight, will_finalize));
         let old = self.tip_id();
         let bytes = proof.encode();
-        if weight >= lp.final_threshold || deep {
+        if will_finalize {
             match self.chain.finalize(&source) {
                 Ok(_) => {
                     if let Err(e) = self.chain.store_final_proof(&proof) {

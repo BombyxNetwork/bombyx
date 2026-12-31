@@ -217,7 +217,7 @@ impl CompactTBlock {
 
 fn read_ids(r: &mut Reader<'_>, what: &'static str, max: usize) -> Result<Vec<Hash48>, LedgerError> {
     let n = r.count(what, max)?;
-    let mut v = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(n.min(r.remaining() / bombyx_primitives::HASH_LEN));
     for _ in 0..n {
         v.push(r.hash()?);
     }

@@ -497,13 +497,13 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let path = parts.uri.path_and_query().map_or("/v1/share", |p| p.as_str());
         let get = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
         let p = &app.pool;
-        let pending = match app.replay.verify(&p.chain, &p.cfg.address, "POST", path, &body, get, t) {
+        let mut pending = match app.replay.verify(&p.chain, &p.cfg.address, "POST", path, &body, get, t) {
             Ok(w) => w,
             Err(AuthError::Unauthorized(m)) => return fail(StatusCode::UNAUTHORIZED, m),
             Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
         };
         let who = pending.who;
-        if let Err(e) = app.replay.check_capacity(&who, t) {
+        if let Err(e) = app.replay.reserve(&mut pending, t) {
             return match e {
                 AuthError::Unauthorized(m) => fail(StatusCode::UNAUTHORIZED, m),
                 AuthError::Busy(m) => fail(StatusCode::SERVICE_UNAVAILABLE, m),

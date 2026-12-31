@@ -142,7 +142,7 @@ pub(crate) struct Shared {
     pub best_height: AtomicU64,
     pub next_peer: AtomicU64,
     pub inbound: AtomicUsize,
-    pub inbound_bytes: AtomicUsize,
+    pub inbound_sem: Arc<tokio::sync::Semaphore>,
     pub metrics: NetMetrics,
     bans: Mutex<HashMap<IpAddr, Instant>>,
     notify: broadcast::Sender<NodeEvent>,
@@ -218,8 +218,7 @@ pub(crate) enum Event {
     Msg {
         peer: u64,
         msg: Message,
-        bytes: usize,
-        peer_in: Arc<AtomicUsize>,
+        _permits: (tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit),
     },
     Gone {
         peer: u64,
@@ -492,9 +491,8 @@ impl Core {
                         self.drop_peer(peer, why.as_deref().unwrap_or("closed"));
                     }
                 }
-                Event::Msg { peer, msg, bytes, peer_in } => {
-                    peer_in.fetch_sub(bytes, Ordering::Relaxed);
-                    self.sh.inbound_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                Event::Msg { peer, msg, _permits } => {
+                    drop(_permits);
                     if self.peers.contains_key(&peer) {
                         self.on_message(peer, msg);
                     }
@@ -841,14 +839,17 @@ impl Core {
             Message::Inv(items) => self.on_inv(id, items),
             Message::GetData(items) => self.on_getdata(id, items),
             Message::NotFound(items) => {
-                let mut had_notfound = false;
+                let mut strike = false;
                 for it in &items {
                     if self.take_inflight(id, it.kind, &it.id) {
-                        had_notfound = true;
+                        // Only strike on NotFound for durable items; Tx/Vote can legitimately be evicted before GetData.
+                        if matches!(it.kind, InvKind::Block | InvKind::Mined | InvKind::FinalProof) {
+                            strike = true;
+                        }
                         self.retry_fallback(*it, id);
                     }
                 }
-                if had_notfound {
+                if strike {
                     self.strike_peer(id, "withheld announced item (NotFound)");
                 }
                 self.pump(id);
@@ -927,13 +928,13 @@ impl Core {
                 }
             }
         }
-        let mut stalled_owners = Vec::new();
+        let mut stalled_owners = HashSet::new();
         for (it, owner) in reassign {
             if let Some(op) = self.peers.get_mut(&owner) {
                 op.inflight.remove(&it);
             }
             self.req.remove(&it);
-            stalled_owners.push(owner);
+            stalled_owners.insert(owner);
         }
         for owner in stalled_owners {
             self.strike_peer(owner, "stalled announced item");
@@ -1414,7 +1415,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         best_height: AtomicU64::new(height),
         next_peer: AtomicU64::new(1),
         inbound: AtomicUsize::new(0),
-        inbound_bytes: AtomicUsize::new(0),
+        inbound_sem: Arc::new(tokio::sync::Semaphore::new(crate::peer::INBOUND_GLOBAL_PERMITS)),
         metrics: NetMetrics::default(),
         bans: Mutex::new(HashMap::new()),
         notify: broadcast::channel(EVENT_BACKLOG).0,

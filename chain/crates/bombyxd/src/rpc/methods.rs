@@ -620,7 +620,10 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
         accounts.push(bombyx_tx::AccountMeta { id, writable });
     }
     let data = p.bytes(2)?;
-    let gas_limit = p.req_u64(3)?;
+    const MAX_RPC_SIM_GAS: u64 = 50_000_000;
+    // Clamp simulation gas instead of rejecting so wallets/CLI passing max_block_gas for gas estimation
+    // keep working while preventing 1B-gas single-IP sim_busy starvation.
+    let gas_limit = p.req_u64(3)?.min(MAX_RPC_SIM_GAS);
     let deposit = p
         .opt(4)
         .map(|d| {

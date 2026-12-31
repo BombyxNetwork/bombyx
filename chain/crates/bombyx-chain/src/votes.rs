@@ -406,8 +406,12 @@ impl VotePool {
         let floor = c.saturating_sub(VOTE_WINDOW_SLOTS);
         st.links.retain(|l, s| (l.target_slot >= floor || (s.proof && !s.done)) && l.epoch >= root.epoch);
         st.by_slot.retain(|k, _| k.2 >= floor);
+        // Retain by_voter across the full EXTREMES_EPOCHS window (bounded per voter) so Casper FFG
+        // surround-vote equivocations spanning > VOTE_WINDOW_SLOTS are always caught.
         st.by_voter.retain(|k, m| {
-            m.retain(|&s, _| s >= floor);
+            while m.len() > 1_024 {
+                m.pop_first();
+            }
             !m.is_empty() && k.0.saturating_add(EXTREMES_EPOCHS) >= root.epoch
         });
         st.extremes.retain(|k, _| k.0.saturating_add(EXTREMES_EPOCHS) >= root.epoch);
@@ -441,10 +445,27 @@ impl VotePool {
         let Some(committee) = chain.mined_at(root.epoch.saturating_mul(lp.epoch_len))?.map(|x| x.0) else {
             return Ok(None);
         };
-        let target = match chain.end_block_of(root.epoch)? {
+        let mut target = match chain.end_block_of(root.epoch)? {
             Some((id, _)) => id,
             None => tip,
         };
+        // Under allowed +1s clock skew, tip may already be at slot c + 1; walk back to the latest
+        // ancestor with slot <= c so VoteGuard never signs an invalid link with target_slot < target.slot.
+        loop {
+            let Some(te) = chain.tindex(&target)? else {
+                return Ok(None);
+            };
+            if te.slot <= c {
+                break;
+            }
+            if te.ledger_height == 0 || target == root.block {
+                return Ok(None);
+            }
+            target = te.parent;
+        }
+        if target == root.block {
+            return Ok(None);
+        }
         let (mut source, mut source_slot) = (root.block, root.slot);
         if let Some(m) = st.justified.get(&root.epoch) {
             for (b, slots) in m {

@@ -812,7 +812,15 @@ pub async fn serve(l: tokio::net::TcpListener, b: Arc<Bridge>) {
             Some(ip.to_string())
         }
     });
-    if let Err(e) = bombyx_channel::server::serve_http(l, router_with_host(b, bound_host), 128, std::time::Duration::from_secs(15)).await {
+    if let Err(e) = bombyx_channel::server::serve_http_with_life(
+        l,
+        router_with_host(b, bound_host),
+        128,
+        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(660),
+    )
+    .await
+    {
         eprintln!("[client] http: {e}");
     }
 }

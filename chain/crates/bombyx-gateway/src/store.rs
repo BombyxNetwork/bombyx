@@ -1142,7 +1142,7 @@ impl Store {
     pub fn has_any_order(&self, who: &Address) -> bool {
         [Party::Customer, Party::Provider, Party::Arbitrator]
             .into_iter()
-            .any(|p| self.orders_of(p, who, None, 1).is_ok_and(|v| !v.is_empty()))
+            .any(|p| self.orders_of(p, who, None, 16).is_ok_and(|v| v.iter().any(|(_, r)| r.customer != r.provider)))
     }
 
     pub fn orders_of(&self, party: Party, who: &Address, after: Option<&Hash48>, limit: usize) -> Result<Vec<(Hash48, OrderRecord)>> {

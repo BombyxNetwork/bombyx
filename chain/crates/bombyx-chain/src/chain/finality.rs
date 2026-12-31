@@ -351,12 +351,57 @@ impl Chain {
         Ok(Some(u64::from_be_bytes(bytes)))
     }
 
+    fn offence_tag(ev: &Evidence) -> [u8; 9] {
+        let mut b = [0u8; 9];
+        match ev {
+            Evidence::Votes(a, _) => {
+                b[0] = 1;
+                b[1..].copy_from_slice(&a.link.epoch.to_be_bytes());
+            }
+            Evidence::Blocks((h, _), _) => {
+                b[0] = 2;
+                b[1..].copy_from_slice(&h.slot.to_be_bytes());
+            }
+        }
+        b
+    }
+
+    fn offence_slashed_r(&self, txn: &ReadTransaction, ev: &Evidence) -> Result<bool, ChainError> {
+        let key = ev.offender();
+        let want = Self::offence_tag(ev);
+        let t = txn.open_table(SLASHED).map_err(st)?;
+        let lo = slashed_key(&key, 0);
+        let hi = slashed_key(&key, u64::MAX);
+        for item in t.range(lo.as_slice()..=hi.as_slice()).map_err(st)? {
+            let (_, v) = item.map_err(st)?;
+            if v.value() == want.as_slice() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn offence_slashed_w(&self, txn: &WriteTransaction, ev: &Evidence) -> Result<bool, ChainError> {
+        let key = ev.offender();
+        let want = Self::offence_tag(ev);
+        let t = txn.open_table(SLASHED).map_err(st)?;
+        let lo = slashed_key(&key, 0);
+        let hi = slashed_key(&key, u64::MAX);
+        for item in t.range(lo.as_slice()..=hi.as_slice()).map_err(st)? {
+            let (_, v) = item.map_err(st)?;
+            if v.value() == want.as_slice() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn slot_at_mh_r(&self, txn: &ReadTransaction, mh: u64) -> Result<Option<u64>, ChainError> {
         let mactive = txn.open_table(MACTIVE).map_err(st)?;
         let Some(v) = mactive.get(mh).map_err(st)? else {
             return Ok(None);
         };
-        let lh = u64::from_be_bytes(v.value().get(48..56).ok_or_else(|| st("mactive len"))?.try_into().map_err(st)?);
+        let (_, lh) = store::decode_mactive(v.value()).map_err(st)?;
         let active = txn.open_table(ACTIVE).map_err(st)?;
         let Some(fid) = active.get(lh).map_err(st)? else {
             return Ok(None);
@@ -378,6 +423,9 @@ impl Chain {
 
     fn needs_slash_r(&self, txn: &ReadTransaction, ev: &Evidence, tip_mh: u64) -> Result<bool, ChainError> {
         let key = ev.offender();
+        if self.offence_slashed_r(txn, ev)? {
+            return Ok(false);
+        }
         if let Evidence::Blocks((h, _), _) = ev
             && rget(txn, VOIDED, &voided_key(h.slot, &h.leader_key))?.is_some()
         {
@@ -409,6 +457,9 @@ impl Chain {
 
     pub(super) fn needs_slash(&self, txn: &WriteTransaction, ev: &Evidence, tip_mh: u64) -> Result<bool, ChainError> {
         let key = ev.offender();
+        if self.offence_slashed_w(txn, ev)? {
+            return Ok(false);
+        }
         if let Evidence::Blocks((h, _), _) = ev
             && get(txn, VOIDED, &voided_key(h.slot, &h.leader_key))?.is_some()
         {
@@ -492,7 +543,7 @@ impl Chain {
                 }
                 let floor_mh = tip.mining_height.saturating_sub(mat);
                 if let Some(floor_slot) = self.slot_at_mh_r(&txn, floor_mh)?
-                    && h.slot < floor_slot
+                    && h.slot <= floor_slot
                 {
                     return Ok(false);
                 }
@@ -544,6 +595,12 @@ impl Chain {
         if link.target_slot != s.sample_slot {
             return Ok(Err("target slot is not the sampled slot"));
         }
+        if link.source_slot >= link.target_slot {
+            return Ok(Err("malformed link"));
+        }
+        if !s.voting.contains(&link.epoch) {
+            return Ok(Err("epoch was not voted on"));
+        }
         let key = partvote_key(k, &v.key);
         if get(txn, PARTVOTES, &key)?.is_some() {
             return Ok(Err("key already counted for this epoch"));
@@ -558,6 +615,9 @@ impl Chain {
             return Ok(None);
         };
         if !ev.verify(&self.params.chain_id, &pk) {
+            return Ok(None);
+        }
+        if !is_voidable && self.offence_slashed_w(txn, ev)? {
             return Ok(None);
         }
         let lp = self.params.ledger;
@@ -597,7 +657,7 @@ impl Chain {
                     && let Some(floor_id) = active_w(txn, floor_lh)?
                 {
                     let floor_slot = tindex_of(txn, &floor_id)?.slot;
-                    if hb.slot < floor_slot && !is_voidable {
+                    if hb.slot <= floor_slot && !is_voidable {
                         return Ok(None);
                     }
                 }
@@ -607,7 +667,7 @@ impl Chain {
         if get(txn, SLASHED, &key)?.is_some() {
             return Ok(None);
         }
-        put(txn, SLASHED, &key, &[])?;
+        put(txn, SLASHED, &key, &Self::offence_tag(ev))?;
         Ok(Some(key))
     }
 
@@ -848,9 +908,11 @@ impl Chain {
             h += 1;
         }
         set_meta(txn, META_PRUNED, &h.to_be_bytes())?;
+        // Retain SLASHED entries for an extra epoch_len + 1 past maturity so local finality pruning
+        // can never delete an active offence dedup record before record_evidence's maturity floor expires.
         txn.open_table(SLASHED)
             .map_err(st)?
-            .retain(|k, _| decode_u64(&k[48..]).map_or(true, |x| x.saturating_add(mat) > final_mh))
+            .retain(|k, _| decode_u64(&k[48..]).map_or(true, |x| x.saturating_add(mat).saturating_add(l).saturating_add(1) > final_mh))
             .map_err(st)?;
         Ok(())
     }

@@ -150,7 +150,7 @@ pub fn router(app: Arc<App>) -> Router {
 async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
     if let Some(peer) = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()) {
         let ip = bombyx_channel::server::rate_limit_ip(peer);
-        if !ip.is_loopback() && !app.channel_rate.allow(ip) {
+        if !bombyx_channel::server::is_private(peer) && !app.channel_rate.allow(ip) {
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return (StatusCode::TOO_MANY_REQUESTS, "err too many requests\n").into_response();
         }
@@ -273,13 +273,15 @@ fn commit_replay(app: &App, pending: PendingReplay, now: u64) -> Result<(), ApiE
 }
 
 fn should_record_replay(app: &App, method: &Method, path: &str, who: &Address) -> bool {
-    // Only mutating requests (POST/PUT/DELETE) consume replay slots; idempotent GET requests
-    // are authenticated over the ML-KEM channel within MAX_CLOCK_SKEW_SECS and cannot mutate state.
-    if *method == Method::GET {
+    // Only state-changing non-streaming routes consume global replay slots:
+    // - GET is read-only/idempotent;
+    // - /v1/proposals* is already keyed/deduped by order_id in redb (excluding it prevents zero-BOMX
+    //   POST+DELETE loops from filling the global replay cache);
+    // - /chunks is high-frequency append-only streaming output from a busy provider (protected by in-flight dedup).
+    if *method == Method::GET || path.starts_with("/v1/proposals") || path.ends_with("/chunks") {
         return false;
     }
     path.starts_with("/v1/orders/")
-        || path.starts_with("/v1/proposals")
         || path == "/v1/provider/manifests"
         || app.store.has_any_order(who)
 }
@@ -296,11 +298,11 @@ async fn run(
     let r = Req { method, path, headers, body };
     let res = tokio::task::spawn_blocking(move || {
         let t = now();
-        let pending = verify_auth(&app, &r, t)?;
+        let mut pending = verify_auth(&app, &r, t)?;
         let who = pending.who;
         let record = should_record_replay(&app, &r.method, &r.path, &who);
         if record {
-            app.replay.check_capacity(&who, t).map_err(|e| match e {
+            app.replay.reserve(&mut pending, t).map_err(|e| match e {
                 AuthError::Unauthorized(m) => ApiError(StatusCode::UNAUTHORIZED, m),
                 AuthError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
             })?;

@@ -187,7 +187,7 @@ impl Mempool {
                 return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
             }
         } else if matches!(tx, Transaction::Order { .. })
-            && (!tx.signed_inputs().is_empty() || size > 32_768)
+            && (tx.signed_inputs().len() > 8 || size > 32_768)
             && fee.atoms() < min
         {
             return Err(MempoolError::FeeTooLow { fee: fee.atoms(), min, size });

@@ -79,7 +79,7 @@ impl Net {
         let (_, end_slot) = self.block_at_mh(2 * k + 2);
         let seed = self.c.mined_at(2 * (k + 1)).unwrap().unwrap().0;
         let t = participation_slot(&self.c.params().chain_id, &seed, first_slot, end_slot);
-        Link { epoch: 2, committee: self.committee_id(2), source: first, source_slot: first_slot, target: first, target_slot: t }
+        Link { epoch: 2, committee: self.committee_id(2), source: first, source_slot: first_slot.saturating_sub(1), target: first, target_slot: t }
     }
 
     fn settled(&self, m: u64) -> bool {
@@ -202,7 +202,7 @@ fn participation_vote_rules() {
     let err = |vote, reason| Err(ChainError::Participation { vote, reason });
     assert_eq!(one(vec![n.vote(0, link), n.vote(0, link)]), err(1, "key already counted for this epoch"));
     let mut off = link;
-    off.target_slot = if link.target_slot > link.source_slot { link.source_slot } else { link.source_slot + 1 };
+    off.target_slot = if link.target_slot > link.source_slot + 1 { link.source_slot + 1 } else { link.source_slot + 2 };
     assert_eq!(one(vec![n.vote(0, off)]), err(0, "target slot is not the sampled slot"));
     let mut wrong = link;
     wrong.committee = Hash48::ZERO;
@@ -520,4 +520,35 @@ fn fresh_post_slash_equivocation_forfeits_newly_mined_seat() {
     // Advance past settlement of seat 13 (13 + 30 = 43) and verify seat 13 is forfeited!
     n.until(44);
     assert!(!n.settled(13), "seat mined after an earlier slash must still be forfeited by fresh equivocation");
+}
+
+#[test]
+fn in_epoch_vote_evidence_replay_and_historical_partvote_rejected() {
+    let n = Net::new(30);
+    // Advance into epoch 5 (mh = 10, epoch_len = 2, epoch 5 spans mh 10..=11, epoch_end = 12).
+    n.until(10);
+    let committee_5 = n.committee_id(5);
+    let (tip_id, tip_e) = n.c.tip().unwrap();
+    let l1 = Link { epoch: 5, committee: committee_5, source: tip_id, source_slot: tip_e.slot, target: tip_id, target_slot: tip_e.slot + 1 };
+    let mut l2 = l1;
+    l2.target = n.block_at_mh(4).0;
+    let (v1, v2) = (n.vote(1, l1), n.vote(1, l2));
+    let ev = if v1.encode() < v2.encode() { Evidence::Votes(v1, v2) } else { Evidence::Votes(v2, v1) };
+    // First inclusion inside epoch 5 (at mh = 11 < epoch_end = 12) succeeds.
+    n.step(Aux { evidence: vec![ev.clone()], ..Aux::default() }).unwrap();
+    assert_eq!(n.c.tip().unwrap().1.mining_height, 11);
+    // Replaying the EXACT same in-epoch vote evidence at mh = 12 (still within epoch_end = 12) must fail!
+    assert_eq!(n.build(Aux { evidence: vec![ev], ..Aux::default() }).map(|_| ()), Err(ChainError::Evidence(0)));
+
+    // Advance final_epochs to 3 via epoch 2 final proof so subsequent epoch summaries only vote on epoch 3,
+    // NOT historical epoch 2; then verify historical epoch 2 participation hijack is rejected.
+    n.step(Aux { final_proof: Some(n.proof(2, &[0, 1, 2])), ..Aux::default() }).unwrap();
+    n.until(16);
+    let mut stale_link = n.sample_link(6);
+    stale_link.epoch = 2;
+    stale_link.committee = n.committee_id(2);
+    assert_eq!(
+        n.build(Aux { votes: vec![n.vote(0, stale_link)], ..Aux::default() }).map(|_| ()),
+        Err(ChainError::Participation { vote: 0, reason: "epoch was not voted on" })
+    );
 }
