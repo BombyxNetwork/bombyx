@@ -138,20 +138,29 @@ fn is_commit(s: &str) -> bool {
 fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(a) => {
+            let o = a.octets();
             a.is_loopback()
                 || a.is_private()
                 || a.is_link_local()
                 || a.is_unspecified()
                 || a.is_multicast()
                 || a.is_broadcast()
-                || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64)
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240
         }
         std::net::IpAddr::V6(a) => {
+            let s = a.segments();
             a.is_loopback()
                 || a.is_unspecified()
                 || a.is_multicast()
-                || (a.segments()[0] & 0xfe00) == 0xfc00
-                || (a.segments()[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
         }
     }
 }
@@ -193,22 +202,119 @@ fn check_repo(s: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_repo_public(s: &str) -> Result<()> {
+fn check_repo_public(s: &str) -> Result<(String, u16, Vec<std::net::SocketAddr>)> {
     use std::net::ToSocketAddrs;
     check_repo(s)?;
     let (host, port) = repo_host_port(s)?;
     let addrs = (host, port).to_socket_addrs().map_err(|_| "code: failed to resolve repo host".to_string())?;
-    let mut any = false;
+    let mut pinned = Vec::new();
     for sa in addrs {
-        any = true;
         if is_forbidden_ip(sa.ip()) {
             return Err("code: repo host resolves to a non-public IP address".into());
         }
+        pinned.push(sa);
     }
-    if !any {
+    if pinned.is_empty() {
         return Err("code: repo host did not resolve".into());
     }
-    Ok(())
+    Ok((host.to_string(), port, pinned))
+}
+
+/// Ephemeral loopback HTTP CONNECT proxy that forwards only to pre-validated public SocketAddrs,
+/// preventing DNS rebinding TOCTOU between `check_repo_public` and libcurl inside `git fetch`.
+struct PinnedConnectProxy {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PinnedConnectProxy {
+    fn start(expected_host: String, expected_port: u16, targets: Vec<std::net::SocketAddr>) -> Result<Self> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("code proxy bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("code proxy addr: {e}"))?;
+        let _ = listener.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let expected_auth = format!("{expected_host}:{expected_port}").to_ascii_lowercase();
+        let expected_bracketed = format!("[{expected_host}]:{expected_port}").to_ascii_lowercase();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut client, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = client.set_nonblocking(false);
+                let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
+                let mut reader = BufReader::new(match client.try_clone() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                });
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("").to_ascii_lowercase();
+                if !method.eq_ignore_ascii_case("CONNECT") || (target != expected_auth && target != expected_bracketed) {
+                    let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                loop {
+                    let mut hdr = String::new();
+                    let n = reader.read_line(&mut hdr).unwrap_or(0);
+                    if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                        break;
+                    }
+                }
+                let mut upstream = None;
+                for &sa in &targets {
+                    if let Ok(s) = TcpStream::connect_timeout(&sa, Duration::from_secs(10)) {
+                        upstream = Some(s);
+                        break;
+                    }
+                }
+                let Some(mut up) = upstream else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let _ = up.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = up.set_write_timeout(Some(Duration::from_secs(60)));
+                if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+                    continue;
+                }
+                let Ok(mut up_r) = up.try_clone() else { continue };
+                let Ok(mut cl_w) = client.try_clone() else { continue };
+                let t1 = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut reader, &mut up);
+                    let _ = up.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut up_r, &mut cl_w);
+                let _ = cl_w.shutdown(std::net::Shutdown::Write);
+                let _ = t1.join();
+            }
+        });
+        Ok(Self { addr, stop, handle: Some(handle) })
+    }
+}
+
+impl Drop for PinnedConnectProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn check_path(p: &str) -> Result<()> {
@@ -566,18 +672,22 @@ impl Live {
     }
 
     fn fetch_commit(&self, repo: &str, commit: &str) -> Result<PathBuf> {
-        if self.protocol == "https" {
-            check_repo_public(repo)?;
-        }
         let dir = self.repo(commit)?;
         let key = format!("{repo} {commit}");
         if !self.fetched.borrow().contains(&key) {
-            git(
-                &dir,
-                &["-c", "http.followRedirects=false", "fetch", "-q", "--depth=1", "--no-tags", "--", repo, commit],
-                self.protocol,
-                usize::MAX,
-            )?;
+            let _proxy;
+            let proxy_cfg;
+            let mut args: Vec<&str> = vec!["-c", "http.followRedirects=false"];
+            if self.protocol == "https" {
+                let (host, port, pinned) = check_repo_public(repo)?;
+                let p = PinnedConnectProxy::start(host, port, pinned)?;
+                proxy_cfg = format!("http.proxy=http://{}", p.addr);
+                _proxy = Some(p);
+                args.push("-c");
+                args.push(&proxy_cfg);
+            }
+            args.extend(["fetch", "-q", "--depth=1", "--no-tags", "--", repo, commit]);
+            git(&dir, &args, self.protocol, usize::MAX)?;
             let got = git(&dir, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"], self.protocol, 1024)?;
             if String::from_utf8_lossy(&got).trim() != commit {
                 return Err(format!("code: {repo} returned a different commit than {commit}"));

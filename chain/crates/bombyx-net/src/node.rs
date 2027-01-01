@@ -731,7 +731,7 @@ impl Core {
     }
 
     fn retry_fallback(&mut self, it: InvItem, avoid: u64) {
-        if it.kind == InvKind::Block || self.req.contains_key(&it) {
+        if self.req.contains_key(&it) {
             return;
         }
         let Some(mut fallbacks) = self.inv_fallbacks.remove(&it) else { return };
@@ -754,12 +754,27 @@ impl Core {
     }
 
     fn ban(&mut self, id: u64, why: &str) {
-        if let Some(p) = self.peers.get(&id) {
+        let banned_norm = if let Some(p) = self.peers.get(&id) {
             self.sh.ban(p.addr.ip());
             let addr = p.addr;
             self.log(|| format!("ban {addr}: {why}"));
+            Some(normalize_ip(addr.ip()))
+        } else {
+            None
+        };
+        if let Some(norm) = banned_norm {
+            let siblings: Vec<u64> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| normalize_ip(p.addr.ip()) == norm)
+                .map(|(pid, _)| *pid)
+                .collect();
+            for pid in siblings {
+                self.drop_peer(pid, why);
+            }
+        } else {
+            self.drop_peer(id, why);
         }
-        self.drop_peer(id, why);
     }
 
     fn announce(&mut self, item: InvItem, except: Option<u64>) {
@@ -842,12 +857,12 @@ impl Core {
             self.drop_peer(id, "request timeout");
         }
         // Drive INV_STALL_FALLBACK proactively on tick so a single peer front-running Inv and sitting
-        // silent for 58s cannot blackhole votes, txs, mined blocks, or final proofs until REQUEST_TIMEOUT.
+        // silent for 58s cannot blackhole blocks, votes, txs, mined blocks, or final proofs until REQUEST_TIMEOUT.
         let mut stalled_items: Vec<(u64, InvItem, bool, bool)> = Vec::new();
         for (&pid, p) in &self.peers {
             let idle = p.last_rx.elapsed() >= INV_STALL_FALLBACK;
             for (&it, &(t, announced)) in &p.inflight {
-                if it.kind != InvKind::Block && t.elapsed() >= INV_STALL_FALLBACK && self.inv_fallbacks.contains_key(&it) {
+                if t.elapsed() >= INV_STALL_FALLBACK && self.inv_fallbacks.contains_key(&it) {
                     stalled_items.push((pid, it, announced, idle));
                 }
             }
@@ -863,27 +878,31 @@ impl Core {
             if self.req.get(&it) == Some(&pid) {
                 self.req.remove(&it);
             }
-            // Only strike peers that are genuinely idle (not actively streaming other items over a slow WAN link).
-            if announced && idle {
+            // Strike peers that stall announced blocks (which pause IBD/pump) or are idle across other kinds.
+            if announced && (idle || it.kind == InvKind::Block) {
                 struck_peers.insert(pid);
             }
             self.retry_fallback(it, pid);
         }
+        for (&pid, p) in &mut self.peers {
+            let before = p.recent_inflight.len();
+            p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
+            if p.recent_inflight.len() < before {
+                struck_peers.insert(pid);
+            }
+        }
         for pid in struck_peers {
             self.strike_peer(pid, "stalled announced item past fallback window");
         }
-        for p in self.peers.values_mut() {
-            p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
-        }
-        // Periodic IBD recovery: if a peer is ahead and idle (e.g. a prior GetBlocks was rate-limited
-        // or a gap block was evicted from pending), re-request locators from our current tip.
+        // Periodic IBD recovery: if a peer is ahead and idle (or paused on crowded orphans waiting for a gap block),
+        // re-request locators from our current tip.
         if !self.synced() {
             let local_h = self.chain.tip().map(|(_, e)| e.ledger_height).unwrap_or(0);
             let retry: Vec<u64> = self
                 .peers
                 .iter()
-                .filter(|(_, p)| {
-                    p.want.is_empty()
+                .filter(|(pid, p)| {
+                    (p.want.is_empty() || self.gossip.pending.crowded_for(**pid))
                         && p.inflight_of(InvKind::Block) == 0
                         && p.best_height > local_h
                         && p.last_getblocks.is_none_or(|t| t.elapsed() >= IBD_RETRY_INTERVAL)
@@ -937,7 +956,7 @@ impl Core {
             Message::NotFound(items) => {
                 let mut strike = false;
                 for it in &items {
-                    if let Some(announced) = self.take_inflight(id, it.kind, &it.id) {
+                    if let Some(announced) = self.take_inflight_miss(id, it.kind, &it.id) {
                         // Only strike on NotFound for durable items the peer actually announced;
                         // speculative fallback requests (announced == false) and evictable Tx/Vote never strike.
                         if announced && matches!(it.kind, InvKind::Block | InvKind::Mined | InvKind::FinalProof) {
@@ -951,49 +970,14 @@ impl Core {
                 }
                 self.pump(id);
             }
-            Message::Block(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_block(id, &bytes);
-            }
-            Message::Tx(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_tx(id, &bytes);
-            }
-            Message::Mined(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_mined_msg(id, &bytes);
-            }
-            Message::Compact(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_compact_msg(id, &bytes);
-            }
+            Message::Block(bytes) => self.on_block(id, &bytes),
+            Message::Tx(bytes) => self.on_tx(id, &bytes),
+            Message::Mined(bytes) => self.on_mined_msg(id, &bytes),
+            Message::Compact(bytes) => self.on_compact_msg(id, &bytes),
             Message::GetBlockTxn { id: b, txs, votes } => self.on_get_block_txn(id, b, &txs, &votes),
-            Message::BlockTxn { id: b, txs, votes } => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_block_txn(id, b, txs, votes);
-            }
-            Message::Vote(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_vote_msg(id, &bytes);
-            }
-            Message::FinalProof(bytes) => {
-                if let Some(p) = self.peers.get_mut(&id) {
-                    p.last_rx = Instant::now();
-                }
-                self.on_final_proof_msg(id, &bytes);
-            }
+            Message::BlockTxn { id: b, txs, votes } => self.on_block_txn(id, b, txs, votes),
+            Message::Vote(bytes) => self.on_vote_msg(id, &bytes),
+            Message::FinalProof(bytes) => self.on_final_proof_msg(id, &bytes),
             Message::Evidence(bytes) => self.on_evidence_msg(id, &bytes),
             Message::GetJustified { epoch, block, slot } => self.on_get_justified(id, epoch, block, slot),
             Message::Justified(bytes) => self.on_justified_msg(id, &bytes),
@@ -1043,7 +1027,7 @@ impl Core {
                         .and_then(|p| p.inflight.get(&it))
                         .is_some_and(|(t, _)| t.elapsed() >= INV_STALL_FALLBACK);
                 if !stalled {
-                    if owner != id && it.kind != InvKind::Block {
+                    if owner != id {
                         if self.inv_fallbacks.len() >= 4_096 {
                             self.inv_fallbacks.retain(|k, _| self.req.contains_key(k));
                         }
@@ -1500,8 +1484,8 @@ impl Core {
             }
             Local::Ban { ip, until, reply } => {
                 self.sh.ban_until(ip, until);
-                let ip = ip.to_canonical();
-                let hit: Vec<u64> = self.peers.iter().filter(|(_, p)| p.addr.ip().to_canonical() == ip).map(|(id, _)| *id).collect();
+                let norm = normalize_ip(ip);
+                let hit: Vec<u64> = self.peers.iter().filter(|(_, p)| normalize_ip(p.addr.ip()) == norm).map(|(id, _)| *id).collect();
                 for id in hit {
                     self.drop_peer(id, "banned by operator");
                 }
@@ -1932,7 +1916,7 @@ impl NodeHandle {
 
     pub fn unban(&self, ip: IpAddr) -> bool {
         let mut b = self.sh.bans();
-        b.remove(&ip.to_canonical()).is_some_and(|until| Instant::now() < until)
+        b.remove(&normalize_ip(ip)).is_some_and(|until| Instant::now() < until)
     }
 
     pub fn banned(&self) -> Vec<(IpAddr, Duration)> {

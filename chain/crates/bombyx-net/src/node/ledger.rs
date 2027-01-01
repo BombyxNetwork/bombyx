@@ -671,6 +671,15 @@ impl Core {
         let it = InvItem { kind, id: *id };
         let p = self.peers.get_mut(&peer)?;
         let (_, announced) = p.inflight.remove(&it)?;
+        p.last_rx = Instant::now();
+        self.req.remove(&it);
+        Some(announced)
+    }
+
+    pub(super) fn take_inflight_miss(&mut self, peer: u64, kind: InvKind, id: &Hash48) -> Option<bool> {
+        let it = InvItem { kind, id: *id };
+        let p = self.peers.get_mut(&peer)?;
+        let (_, announced) = p.inflight.remove(&it)?;
         self.req.remove(&it);
         Some(announced)
     }
@@ -911,6 +920,9 @@ impl Core {
         };
         if !p.asked {
             return self.drop_peer(peer, "unsolicited blocktxn");
+        }
+        if let Some(peer_state) = self.peers.get_mut(&peer) {
+            peer_state.last_rx = Instant::now();
         }
         for raw in &txs {
             let Ok(t) = Transaction::decode(raw) else { return self.ban(peer, "malformed tx in blocktxn") };

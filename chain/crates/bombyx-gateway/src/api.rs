@@ -70,7 +70,10 @@ pub struct App {
     public_read: IpRateLimiter,
     public_model: IpRateLimiter,
     channel_rate: IpRateLimiter,
-    large_body_slots: Arc<tokio::sync::Semaphore>,
+    result_body_slots: Arc<tokio::sync::Semaphore>,
+    batch_body_slots: Arc<tokio::sync::Semaphore>,
+    manifest_body_slots: Arc<tokio::sync::Semaphore>,
+    order_probe_slots: Arc<tokio::sync::Semaphore>,
     large_body_by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
@@ -90,7 +93,10 @@ impl App {
             public_model: IpRateLimiter::new(10, 10),
             // 2,400 req/min == 40 req/s (burst 80) per remote IP /64 on the channel router.
             channel_rate: IpRateLimiter::new(2_400, 80),
-            large_body_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            result_body_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            batch_body_slots: Arc::new(tokio::sync::Semaphore::new(12)),
+            manifest_body_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            order_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             large_body_by_ip: std::sync::Mutex::default(),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
@@ -196,25 +202,56 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     if !time_ok || !nonce_ok || !auth_ok {
         return ApiError(StatusCode::UNAUTHORIZED, "missing or malformed auth headers".into()).into_response();
     }
-    if let Some(rest) = path.strip_prefix("/v1/orders/") {
+    enum BodyPool {
+        Manifest,
+        Batch,
+        Result,
+    }
+    let body_pool = if path == "/v1/provider/manifests" {
+        BodyPool::Manifest
+    } else if let Some(rest) = path.strip_prefix("/v1/orders/") {
         let mut segs = rest.split('/');
         let oid_str = segs.next().unwrap_or("");
         let Ok(order) = parse_hash(oid_str) else {
             return bad("invalid order id").into_response();
         };
-        // Result uploads must reference an already-accepted batch in the store before acquiring a body slot.
-        if segs.next() == Some("batches")
-            && let Some(seq_str) = segs.next()
-            && segs.next() == Some("result")
-        {
-            let Ok(seq) = seq_str.parse::<u64>() else {
+        let seg1 = segs.next();
+        let seg2 = segs.next();
+        let seg3 = segs.next();
+        let seg4 = segs.next();
+        if seg1 == Some("batches") && seg2.is_some() && seg3 == Some("result") && seg4.is_none() {
+            // Result uploads must reference an already-accepted batch in the store before acquiring a body slot.
+            let Ok(seq) = seg2.unwrap_or("").parse::<u64>() else {
                 return bad("invalid batch seq").into_response();
             };
             if app.store.batch(&order, seq).ok().flatten().is_none() {
                 return not_found(format!("no batch {seq} for order {order}")).into_response();
             }
+            BodyPool::Result
+        } else if seg1 == Some("batches") && seg2.is_none() {
+            // Batch uploads must reference a known order (in local store, proposal, or on-chain)
+            // before acquiring a multi-MB body slot or buffering any payload bytes.
+            let known_local = app.store.order(&order).ok().flatten().is_some()
+                || app.store.proposal(&order).ok().flatten().is_some();
+            if !known_local {
+                let Ok(_probe_permit) = app.order_probe_slots.clone().try_acquire_owned() else {
+                    return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway busy".into()).into_response();
+                };
+                let probe_app = app.clone();
+                match tokio::task::spawn_blocking(move || probe_app.chain.order(&order)).await {
+                    Ok(Ok((_, Some(_), _))) => {}
+                    Ok(Ok((_, None, _))) => return not_found(format!("unknown order {order}")).into_response(),
+                    Ok(Err(e)) => return ApiError(StatusCode::BAD_GATEWAY, e).into_response(),
+                    Err(_) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "order lookup task failed".into()).into_response(),
+                }
+            }
+            BodyPool::Batch
+        } else {
+            return not_found("unknown upload route").into_response();
         }
-    }
+    } else {
+        return not_found("unknown upload route").into_response();
+    };
     struct IpUploadGuard {
         app: Arc<App>,
         ip: std::net::IpAddr,
@@ -248,13 +285,17 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     } else {
         None
     };
-    let Ok(_permit) = app.large_body_slots.clone().try_acquire_owned() else {
+    let pool_sem = match body_pool {
+        BodyPool::Result => app.result_body_slots.clone(),
+        BodyPool::Batch => app.batch_body_slots.clone(),
+        BodyPool::Manifest => app.manifest_body_slots.clone(),
+    };
+    let Ok(_permit) = pool_sem.try_acquire_owned() else {
         return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
     };
-    let max_len = if path == "/v1/provider/manifests" {
-        rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10)
-    } else {
-        body_limit(&app.store)
+    let max_len = match body_pool {
+        BodyPool::Manifest => rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10),
+        BodyPool::Batch | BodyPool::Result => body_limit(&app.store),
     };
     let (parts, body) = req.into_parts();
     let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, max_len)).await {

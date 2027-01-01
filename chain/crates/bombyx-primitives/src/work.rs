@@ -84,6 +84,9 @@ pub fn round_to_compact(t: Target) -> Target {
 }
 
 pub fn block_work(target: Target) -> U256 {
+    if target.is_zero() {
+        return U256::MAX;
+    }
     if target == U256::MAX {
         return U256::one();
     }

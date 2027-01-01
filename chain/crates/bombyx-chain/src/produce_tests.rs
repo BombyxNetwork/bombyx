@@ -27,6 +27,15 @@ fn mined_path_follows_heaviest_includable_branch() {
     assert_eq!(c.mined_path(&t.id, &[t.last_m]).unwrap(), Vec::<Hash48>::new());
     let older = c.tindex(&t.id).unwrap().unwrap().parent;
     assert_eq!(c.mined_path(&older, &[m1, m2]).unwrap(), Vec::<Hash48>::new());
+
+    // Future-timestamped mined hijack on a frontier must be ignored by mined_path_before,
+    // preserving both timely sibling branches and timely prefixes beneath a future child.
+    let timely_ts = c.mindex(&m1).unwrap().unwrap().timestamp;
+    let future_root = mine_m_at(&c, &t.id, &t.last_m, &payee(), 3_600, voter()).id();
+    let future_child = mine_m_at(&c, &t.id, &m1, &payee(), 3_600, voter()).id();
+    assert_eq!(c.mined_path_before(&t.id, &[future_root], Some(timely_ts + 10)).unwrap(), Vec::<Hash48>::new());
+    assert_eq!(c.mined_path_before(&t.id, &[future_root, m1], Some(timely_ts + 10)).unwrap(), vec![m1]);
+    assert_eq!(c.mined_path_before(&t.id, &[future_child], Some(timely_ts + 10)).unwrap(), vec![m1]);
 }
 
 #[test]

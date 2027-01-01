@@ -157,15 +157,20 @@ impl Draft {
             let sigs = vec![Vec::new(); spent.len()];
             Ok(Self { policy: policy.clone(), tx: Transaction::Transfer { inputs, outputs }, spent, sigs })
         };
-        let fee = match fee {
-            Some(f) => f,
-            None => {
-                let probe = build(Amount::from_atoms(100_000).map_err(|e| e.to_string())?)?;
-                let size = u64::try_from(probe.tx.encode().len()).map_err(|_| "tx size")?;
-                Amount::from_atoms(size.checked_mul(FEE_PER_BYTE).ok_or("fee overflow")?).map_err(|e| e.to_string())?
+        if let Some(f) = fee {
+            return Ok((build(f)?, f));
+        }
+        let mut f = Amount::ZERO;
+        for _ in 0..4 {
+            let draft = build(f)?;
+            let size = u64::try_from(draft.tx.encode().len()).map_err(|_| "tx size")?;
+            let want = Amount::from_atoms(size.checked_mul(FEE_PER_BYTE).ok_or("fee overflow")?).map_err(|e| e.to_string())?;
+            if want <= f {
+                return Ok((draft, f));
             }
-        };
-        Ok((build(fee)?, fee))
+            f = want;
+        }
+        Err("fee did not converge".into())
     }
 
     pub fn check(&self) -> Result<()> {

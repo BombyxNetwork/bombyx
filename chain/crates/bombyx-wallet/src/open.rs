@@ -145,13 +145,23 @@ pub fn accept_from(coins: Vec<(bombyx_tx::OutPoint, TxOut)>, chain: &ChainId, pr
         nd.spent.extend(picked.into_iter().map(|(_, o)| o));
         Ok(nd)
     };
-    let size = build(atoms(100_000)?)?.tx.encode().len() as u64;
-    let fee_atoms = size.saturating_mul(OPEN_FEE_PER_BYTE);
-    if fee_atoms > MAX_OPEN_FEE_ATOMS {
-        return Err(format!("open transaction fee {fee_atoms} exceeds safety cap {MAX_OPEN_FEE_ATOMS} atoms"));
+    let mut fee = Amount::ZERO;
+    let mut built = None;
+    for _ in 0..4 {
+        let cand = build(fee)?;
+        let size = u64::try_from(cand.tx.encode().len()).map_err(|_| "tx size")?;
+        let fee_atoms = size.checked_mul(OPEN_FEE_PER_BYTE).ok_or("fee overflow")?;
+        if fee_atoms > MAX_OPEN_FEE_ATOMS {
+            return Err(format!("open transaction fee {fee_atoms} exceeds safety cap {MAX_OPEN_FEE_ATOMS} atoms"));
+        }
+        let want = atoms(fee_atoms)?;
+        if want <= fee {
+            built = Some(cand);
+            break;
+        }
+        fee = want;
     }
-    let fee = atoms(fee_atoms)?;
-    d = build(fee)?;
+    d = built.ok_or("open transaction fee did not converge")?;
     d.tx.check_sanity().map_err(|e| e.to_string())?;
     for i in n_cust..d.spent.len() {
         sign_input(chain, &mut d.tx, &d.spent, i, prov).map_err(|e| e.to_string())?;

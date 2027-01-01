@@ -320,12 +320,12 @@ async fn ws_rpc(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let Ok(ws) = ws else {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    };
     if !authorized(&ctx.cfg, &headers) {
         return unauthorized();
     }
+    let Ok(ws) = ws else {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::CONNECTION, "close")]).into_response();
+    };
     let max = ctx.cfg.limits.max_body;
     ws.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| ws_session(socket, ctx, slot))
 }

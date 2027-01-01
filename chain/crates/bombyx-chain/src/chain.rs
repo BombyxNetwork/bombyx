@@ -523,7 +523,7 @@ struct Seat {
 struct SideCaps {
     mined_per_parent_key: std::collections::HashMap<(Hash48, Hash48), (u64, u16)>,
     mined_per_height_key: std::collections::HashMap<(u64, Hash48), u16>,
-    mined_per_parent: std::collections::HashMap<Hash48, (u64, u16)>,
+    mined_per_parent: std::collections::HashMap<Hash48, (u64, Vec<U256>)>,
     /// Tracks top chainworks accepted at each unfinalized side mined height so higher-work honest forks
     /// always displace cheaper attacker spam instead of hitting a blind global cap.
     mined_per_height: std::collections::HashMap<u64, Vec<U256>>,
@@ -1304,8 +1304,9 @@ impl Chain {
         if self.slot_time(h.slot)? > now.saturating_add(self.params.ledger.max_slot_ahead_secs) {
             return Err(ChainError::TimeTooNew);
         }
-        let primary = self.primary_seat(&txn, &p, h.slot)?.map(|s| s.key).filter(|k| *k != Hash48::ZERO);
-        let allow_backup = primary.is_none() || h.slot - p.slot >= self.params.ledger.backup_after_slots;
+        let primary_seat = self.primary_seat(&txn, &p, h.slot)?;
+        let allow_backup = primary_seat.is_none() || h.slot - p.slot >= self.params.ledger.backup_after_slots;
+        let primary = primary_seat.map(|s| s.key).filter(|k| *k != Hash48::ZERO);
         if !allow_backup && primary != Some(h.leader_key) {
             return Err(ChainError::Leader);
         }
@@ -1420,7 +1421,7 @@ impl Chain {
         // before running expensive PoW/ZK verification or writing to disk.
         const MAX_MINED_PER_PARENT_KEY: u16 = 8;
         const MAX_MINED_PER_HEIGHT_KEY: u16 = 16;
-        const MAX_MINED_PER_PARENT_GLOBAL: u16 = 32;
+        const MAX_MINED_PER_PARENT_GLOBAL: usize = 32;
         const MAX_MINED_PER_HEIGHT_GLOBAL: usize = 64;
         let final_entry = tindex_of(&txn, &meta_hash(&txn, META_FINAL)?)?;
         let tip_entry = tindex_of(&txn, &tip_w(&txn)?)?;
@@ -1478,9 +1479,13 @@ impl Chain {
                     v.len() >= MAX_MINED_PER_HEIGHT_GLOBAL
                         && v.iter().copied().min().is_none_or(|min_cw| chainwork <= min_cw)
                 });
+                let parent_full = g.mined_per_parent.get(&h.parent).is_some_and(|(_, v)| {
+                    v.len() >= MAX_MINED_PER_PARENT_GLOBAL
+                        && v.iter().copied().min().is_none_or(|min_cw| chainwork <= min_cw)
+                });
                 if g.mined_per_parent_key.get(&(h.parent, h.vote_key)).map_or(0, |v| v.1) >= MAX_MINED_PER_PARENT_KEY
                     || g.mined_per_height_key.get(&(h.height, h.vote_key)).copied().unwrap_or(0) >= MAX_MINED_PER_HEIGHT_KEY
-                    || g.mined_per_parent.get(&h.parent).map_or(0, |v| v.1) >= MAX_MINED_PER_PARENT_GLOBAL
+                    || parent_full
                     || height_full
                 {
                     return Err(ChainError::NotAfterFinal);
@@ -1531,7 +1536,14 @@ impl Chain {
             }
             g.mined_per_parent_key.entry((h.parent, h.vote_key)).and_modify(|e| e.1 = e.1.saturating_add(1)).or_insert((h.height, 1));
             *g.mined_per_height_key.entry((h.height, h.vote_key)).or_insert(0) += 1;
-            g.mined_per_parent.entry(h.parent).and_modify(|e| e.1 = e.1.saturating_add(1)).or_insert((h.height, 1));
+            let pw = &mut g.mined_per_parent.entry(h.parent).or_insert_with(|| (h.height, Vec::new())).1;
+            if pw.len() < MAX_MINED_PER_PARENT_GLOBAL {
+                pw.push(chainwork);
+            } else if let Some((idx, _)) = pw.iter().enumerate().min_by_key(|(_, cw)| **cw)
+                && chainwork > pw[idx]
+            {
+                pw[idx] = chainwork;
+            }
             let hw = g.mined_per_height.entry(h.height).or_default();
             if hw.len() < MAX_MINED_PER_HEIGHT_GLOBAL {
                 hw.push(chainwork);

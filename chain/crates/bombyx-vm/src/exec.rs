@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bombyx_crypto::{Address, PublicKey, Signature, mldsa};
-use bombyx_primitives::{Hash32, ID_LEN, MAX_AMOUNT, TaggedHasher, domain};
+use bombyx_primitives::{Hash32, Hash48, ID_LEN, MAX_AMOUNT, TaggedHasher, domain};
 use wasmi::{
     Caller, CompilationMode, Config, Engine, EnforcedLimits, Error, Extern, Linker, Memory, Module, ResourceLimiter, Store,
     TrapCode,
@@ -100,9 +100,8 @@ struct Runtime {
 }
 
 struct Shared {
-    rt: Arc<Runtime>,
     slots: Vec<Slot>,
-    modules: Vec<Option<Module>>,
+    modules: Vec<Option<(Arc<Runtime>, Module)>>,
     tx_signers: Vec<Hash32>,
     withdrawals: Vec<(Address, u64)>,
     logs: Vec<Log>,
@@ -209,16 +208,64 @@ fn classify(e: &Error) -> Failure {
     Failure::Trap(e.to_string())
 }
 
-fn shared_runtime() -> Arc<Runtime> {
-    static RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
-    Arc::clone(RUNTIME.get_or_init(|| Arc::new(runtime())))
+const MAX_CACHED_MODULES: usize = 128;
+const MAX_COMPILED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENGINE_COMPILATIONS: usize = 256;
+
+struct ModuleCache {
+    rt: Arc<Runtime>,
+    entries: std::collections::HashMap<Hash48, Module>,
+    compiled_bytes: usize,
+    compilations: usize,
+}
+
+fn compile_cached(code: &[u8]) -> Result<(Arc<Runtime>, Module), Failure> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ModuleCache>> = std::sync::OnceLock::new();
+    let hash = bombyx_primitives::tagged_hash(b"bombyx/vm/module-cache/v1", code);
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ModuleCache {
+            rt: Arc::new(runtime()),
+            entries: std::collections::HashMap::new(),
+            compiled_bytes: 0,
+            compilations: 0,
+        })
+    });
+    let rt = {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = c.entries.get(&hash) {
+            return Ok((Arc::clone(&c.rt), m.clone()));
+        }
+        // Rotate the underlying wasmi::Engine periodically so its append-only CodeMap
+        // memory is reclaimed and lifetime function allocations never hit MAX_FUNCS.
+        if c.entries.len() >= MAX_CACHED_MODULES
+            || c.compilations >= MAX_ENGINE_COMPILATIONS
+            || c.compiled_bytes.saturating_add(code.len()) > MAX_COMPILED_BYTES
+        {
+            c.rt = Arc::new(runtime());
+            c.entries.clear();
+            c.compiled_bytes = 0;
+            c.compilations = 0;
+        }
+        c.compilations = c.compilations.saturating_add(1);
+        c.compiled_bytes = c.compiled_bytes.saturating_add(code.len());
+        Arc::clone(&c.rt)
+    };
+    let module = Module::new(&rt.engine, code).map_err(|e| Failure::BadModule(e.to_string()))?;
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&c.rt, &rt) {
+            c.entries.insert(hash, module.clone());
+        }
+    }
+    Ok((rt, module))
 }
 
 pub fn validate_code(code: &[u8]) -> Result<(), Failure> {
     if code.len() > MAX_CODE_BYTES {
         return Err(Failure::Limit("code too large"));
     }
-    let rt = shared_runtime();
+    // Always validate in an ephemeral Engine so rejected or one-off deploys never leak CodeMap memory.
+    let rt = runtime();
     let module = Module::new(&rt.engine, code).map_err(|e| Failure::BadModule(e.to_string()))?;
     let mem = module
         .get_export("memory")
@@ -291,7 +338,6 @@ pub fn execute(mut call: Call) -> Outcome {
     let n = slots.len();
     let signers = call.signers;
     let sh = Box::new(Shared {
-        rt: shared_runtime(),
         slots,
         modules: vec![None; n],
         tx_signers: signers.clone(),
@@ -423,21 +469,20 @@ fn run_frame(
     let Ok(mut gas) = take(gas, gas::FRAME_BASE.saturating_add(per_bytes(code_len))) else {
         return (Some(sh), 0, Err(Failure::OutOfGas));
     };
-    let rt = sh.rt.clone();
-    let module = match sh.modules.get(program).cloned().flatten() {
-        Some(m) => m,
+    let (rt, module) = match sh.modules.get(program).cloned().flatten() {
+        Some(pair) => pair,
         None => {
             let Ok(f) = take(gas, gas::LOAD_PER_BYTE.saturating_mul(code_len as u64)) else {
                 return (Some(sh), 0, Err(Failure::OutOfGas));
             };
             gas = f;
             let code = sh.slots[program].account.as_ref().map(|a| a.data.as_slice()).unwrap_or_default();
-            let m = match Module::new(&rt.engine, code) {
-                Ok(m) => m,
-                Err(e) => return (Some(sh), gas, Err(Failure::BadModule(e.to_string()))),
+            let pair = match compile_cached(code) {
+                Ok(pair) => pair,
+                Err(f) => return (Some(sh), gas, Err(f)),
             };
-            sh.modules[program] = Some(m.clone());
-            m
+            sh.modules[program] = Some(pair.clone());
+            pair
         }
     };
     if module.get_export("memory").is_none_or(|t| t.memory().is_none()) {

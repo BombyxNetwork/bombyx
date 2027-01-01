@@ -69,6 +69,7 @@ pub struct Checked {
     policies: HashMap<Address, SpendPolicy>,
     owners: Vec<Option<Address>>,
     refs: Vec<bool>,
+    zero_fee_order: Option<Hash48>,
 }
 
 fn with_refs_from(
@@ -98,6 +99,7 @@ pub struct Mempool {
     txs: HashMap<Hash48, Entry>,
     wtx: HashMap<Hash48, (Hash48, Vec<bool>)>,
     spends: HashMap<OutPoint, Hash48>,
+    zero_fee_order_ops: HashMap<Hash48, u32>,
     bytes: usize,
     max_bytes: usize,
     seq: u64,
@@ -111,7 +113,15 @@ impl Default for Mempool {
 
 impl Mempool {
     pub fn new(max_bytes: usize) -> Self {
-        Self { txs: HashMap::new(), wtx: HashMap::new(), spends: HashMap::new(), bytes: 0, max_bytes, seq: 0 }
+        Self {
+            txs: HashMap::new(),
+            wtx: HashMap::new(),
+            spends: HashMap::new(),
+            zero_fee_order_ops: HashMap::new(),
+            bytes: 0,
+            max_bytes,
+            seq: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -167,6 +177,14 @@ impl Mempool {
                 wtxids.push(w);
                 self.wtx.insert(w, (c.txid, refs));
             }
+        }
+        if memo.is_none()
+            && let Some(oid) = c.zero_fee_order
+        {
+            if self.zero_fee_order_ops.len() >= 4_096 && !self.zero_fee_order_ops.contains_key(&oid) {
+                self.zero_fee_order_ops.clear();
+            }
+            *self.zero_fee_order_ops.entry(oid).or_insert(0) += 1;
         }
         self.txs.insert(
             c.txid,
@@ -232,25 +250,53 @@ impl Mempool {
         };
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
         let bf = bombyx_chain::byte_fee(&canonical, pre_fee);
+        let mut zero_fee_order = None;
         if let Some(byte_fee) = bf {
             if byte_fee < min {
                 return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
             }
         } else if let Transaction::Order { action, funding, outputs, .. } = &canonical {
             // Keep zero-fee liveness strictly for compact unfunded order transitions (no funding inputs,
-            // <= 4 outputs, <= 24 KiB). Require normal byte fees for padded/funded txs and tiny-delta
-            // Challenge spam (+1 atom loops) so attackers cannot bloat the chain for free.
-            let tiny_challenge = match action {
-                bombyx_tx::OrderAction::Challenge { receipt, .. } => {
-                    spent.first().and_then(|e| match &e.out.lock {
-                        bombyx_tx::Lock::Escrow(es) => es.closing.map(|c| {
+            // <= 4 outputs, <= 24 KiB). Require normal byte fees for optional Checkpoints (preventing
+            // +1 atom permanent UTXO bloat), padded/funded txs, tiny-delta Challenge loops, and
+            // zero-deposit / repeated Deliver -> Dispute -> Ruling(penalty=0) spam loops.
+            const MAX_ZERO_FEE_ORDER_OPS: u32 = 8;
+            let escrow = spent.first().and_then(|e| match &e.out.lock {
+                bombyx_tx::Lock::Escrow(es) => Some(es.as_ref()),
+                _ => None,
+            });
+            let order_ops = escrow.and_then(|es| self.zero_fee_order_ops.get(&es.order_id).copied()).unwrap_or(0);
+            let spam_blocked = match action {
+                bombyx_tx::OrderAction::Checkpoint { receipt, .. } => {
+                    escrow.is_none_or(|es| {
+                        es.terms.budget.atoms() < 100_000
+                            || receipt.cumulative.atoms().saturating_sub(es.settled.atoms()) < 1_000
+                    }) || order_ops >= MAX_ZERO_FEE_ORDER_OPS
+                }
+                bombyx_tx::OrderAction::Challenge { receipt, .. } => escrow
+                    .and_then(|es| {
+                        es.closing.map(|c| {
                             // Always allow an unfunded first challenge (closing.cumulative == settled, even for small
                             // tool batches); require normal byte fees for repeated tiny-delta Challenge spam loops.
                             c.cumulative > es.settled
                                 && receipt.cumulative.atoms().saturating_sub(c.cumulative.atoms()) < 10_000
-                        }),
-                        _ => None,
-                    }).unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false),
+                bombyx_tx::OrderAction::Deliver { batch, .. } => {
+                    batch.price.atoms() < 10_000
+                        || escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000)
+                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
+                }
+                bombyx_tx::OrderAction::Dispute { .. } => {
+                    escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000 || es.terms.dispute_deposit.atoms() == 0)
+                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
+                }
+                bombyx_tx::OrderAction::Ruling { for_provider, penalty, .. } => {
+                    (!*for_provider
+                        && penalty.atoms() == 0
+                        && escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000 || es.terms.dispute_deposit.atoms() == 0))
+                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
                 }
                 _ => false,
             };
@@ -262,9 +308,21 @@ impl Mempool {
                 bombyx_tx::OrderAction::Finalize | bombyx_tx::OrderAction::CoopClose { .. } => 5,
                 _ => 4,
             };
-            let zero_fee_ok = funding_ok && outputs.len() <= max_outputs && size <= 24 * 1024 && !tiny_challenge;
+            let zero_fee_ok = funding_ok && outputs.len() <= max_outputs && size <= 24 * 1024 && !spam_blocked;
             if !zero_fee_ok && pre_fee.atoms() < min {
                 return Err(MempoolError::FeeTooLow { fee: pre_fee.atoms(), min, size });
+            }
+            if zero_fee_ok
+                && pre_fee.atoms() < min
+                && matches!(
+                    action,
+                    bombyx_tx::OrderAction::Checkpoint { .. }
+                        | bombyx_tx::OrderAction::Deliver { .. }
+                        | bombyx_tx::OrderAction::Dispute { .. }
+                        | bombyx_tx::OrderAction::Ruling { .. }
+                )
+            {
+                zero_fee_order = escrow.map(|es| es.order_id);
             }
         }
         // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
@@ -282,7 +340,7 @@ impl Mempool {
             ops.into_iter().zip(spent).filter_map(|(op, e)| e.out.lock.signer().map(|a| (op, a))).collect();
         let owners = canonical.signed_inputs().iter().map(|i| owner_map.get(&i.prev).copied()).collect();
         let refs = canonical.signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
-        Ok(Checked { txid, fee: rank_fee, size, evict, sigs, canonical, policies, owners, refs })
+        Ok(Checked { txid, fee: rank_fee, size, evict, sigs, canonical, policies, owners, refs, zero_fee_order })
     }
 
     fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {

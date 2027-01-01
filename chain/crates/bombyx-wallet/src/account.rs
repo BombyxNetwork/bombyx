@@ -199,15 +199,20 @@ pub fn build_payment_many(
         }
         build_signed_transfer(chain, &spends, outs).map(|tx| canonical(tx, registered)).map_err(|e| e.to_string())
     };
-    let fee = match fee {
-        Some(f) => f,
-        None => {
-            let size = u64::try_from(build(Amount::from_atoms(100_000).map_err(|e| e.to_string())?)?.encode().len())
-                .map_err(|_| "tx size")?;
-            Amount::from_atoms(size.checked_mul(FEE_PER_BYTE).ok_or("fee overflow")?).map_err(|e| e.to_string())?
+    if let Some(f) = fee {
+        return Ok((build(f)?, f));
+    }
+    let mut f = Amount::ZERO;
+    for _ in 0..4 {
+        let tx = build(f)?;
+        let size = u64::try_from(tx.encode().len()).map_err(|_| "tx size")?;
+        let want = Amount::from_atoms(size.checked_mul(FEE_PER_BYTE).ok_or("fee overflow")?).map_err(|e| e.to_string())?;
+        if want <= f {
+            return Ok((tx, f));
         }
-    };
-    Ok((build(fee)?, fee))
+        f = want;
+    }
+    Err("fee did not converge".into())
 }
 
 #[cfg(test)]

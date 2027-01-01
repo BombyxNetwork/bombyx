@@ -63,6 +63,7 @@ pub struct App {
     read_by_ip: IpRateLimiter,
     read_slots: Arc<tokio::sync::Semaphore>,
     verify_slots: Arc<tokio::sync::Semaphore>,
+    web_verify_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
     shares_accepted: AtomicU64,
     shares_rejected: AtomicU64,
@@ -80,6 +81,7 @@ impl App {
     }
 
     pub fn with_web_limits(pool: Pool, l: Limits, wl: WebLimits) -> Arc<Self> {
+        let cpus = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get).clamp(2, 16);
         Arc::new(Self {
             pool,
             replay: ReplayGuard::new(MAX_REPLAY_ENTRIES),
@@ -89,9 +91,8 @@ impl App {
             native_job_by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
             read_by_ip: IpRateLimiter::new(120, 60),
             read_slots: Arc::new(tokio::sync::Semaphore::new(32)),
-            verify_slots: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get).clamp(2, 16),
-            )),
+            verify_slots: Arc::new(tokio::sync::Semaphore::new(cpus)),
+            web_verify_slots: Arc::new(tokio::sync::Semaphore::new((cpus / 4).max(1))),
             by_miner: Limiter::new(l.rate, l.burst),
             shares_accepted: AtomicU64::new(0),
             shares_rejected: AtomicU64::new(0),
@@ -500,25 +501,27 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
         app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
     }
+    let (who, worker) = match web_params(parts.uri.query(), app.pool.net) {
+        Ok(v) => v,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+    };
     let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
     };
-    let Ok(_verify_permit) = app.verify_slots.clone().try_acquire_owned() else {
+    match crate::pool::parse_share(&body) {
+        Ok((_, cert)) if cert.version == bombyx_pouw::plain::SHARE_PLAIN => {}
+        Ok(_) => return fail(StatusCode::BAD_REQUEST, "web-share requires plain share (0x8005)"),
+        Err(Reject::Invalid(m)) => return fail(StatusCode::BAD_REQUEST, m),
+        Err(Reject::Duplicate) => return fail(StatusCode::CONFLICT, "duplicate share"),
+        Err(Reject::Stale) => return fail(StatusCode::CONFLICT, "stale job"),
+    }
+    // Isolate unauthenticated browser PoUW verification from native miner verify_slots
+    // so zero-PoW web-share floods can never starve native miners or winning blocks.
+    let Ok(_verify_permit) = app.web_verify_slots.clone().try_acquire_owned() else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "pool verification busy");
     };
     blocking(move || {
         let t = now();
-        let (who, worker) = match web_params(parts.uri.query(), app.pool.net) {
-            Ok(v) => v,
-            Err(e) => return fail(StatusCode::BAD_REQUEST, e),
-        };
-        match crate::pool::parse_share(&body) {
-            Ok((_, cert)) if cert.version == bombyx_pouw::plain::SHARE_PLAIN => {}
-            Ok(_) => return fail(StatusCode::BAD_REQUEST, "web-share requires plain share (0x8005)"),
-            Err(Reject::Invalid(m)) => return fail(StatusCode::BAD_REQUEST, m),
-            Err(Reject::Duplicate) => return fail(StatusCode::CONFLICT, "duplicate share"),
-            Err(Reject::Stale) => return fail(StatusCode::CONFLICT, "stale job"),
-        }
         // Do not charge per-miner limit before PoW/job validation on unauthenticated web_share,
         // otherwise an attacker can lock out any victim address with dummy requests.
         share_reply(&app, who, worker, &body, t, true)
@@ -537,15 +540,12 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
     }
-    let Ok(_verify_permit) = app.verify_slots.clone().try_acquire_owned() else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "pool verification busy");
+    let worker = match worker_of(parts.uri.query()) {
+        Ok(w) => w,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
     };
     blocking(move || {
         let t = now();
-        let worker = match worker_of(parts.uri.query()) {
-            Ok(w) => w,
-            Err(e) => return fail(StatusCode::BAD_REQUEST, e),
-        };
         let path = parts.uri.path_and_query().map_or("/v1/share", |p| p.as_str());
         let get = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
         let p = &app.pool;
@@ -565,6 +565,9 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this miner");
         }
+        let Ok(_verify_permit) = app.verify_slots.clone().try_acquire_owned() else {
+            return fail(StatusCode::SERVICE_UNAVAILABLE, "pool verification busy");
+        };
         let resp = share_reply(&app, who, worker, &body, t, false);
         if resp.status().is_success()
             && let Err(e) = app.replay.commit(pending, t)

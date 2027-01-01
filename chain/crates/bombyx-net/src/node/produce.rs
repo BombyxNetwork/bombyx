@@ -160,8 +160,8 @@ impl Core {
         }
         let lp = self.chain.params().ledger;
         let cands: Vec<Hash48> = self.gossip.frontier.iter().map(|(_, id)| *id).collect();
-        let path = self.chain.mined_path(&tip, &cands)?;
         let limit = self.chain.params().genesis_timestamp.saturating_add(c.saturating_mul(lp.slot_secs)).saturating_add(lp.max_mined_ahead_secs);
+        let path = self.chain.mined_path_before(&tip, &cands, Some(limit))?;
         let last_epoch = (te.mining_height / lp.epoch_len).saturating_add(1);
         let mut mined: Vec<MEntry> = Vec::new();
         for id in path.iter().take(MAX_MENTRIES) {
@@ -287,8 +287,10 @@ impl Core {
         let run = || -> Result<MinedTemplate, ChainError> {
             let (tip, te) = self.chain.tip()?;
             let cands: Vec<Hash48> = self.gossip.frontier.iter().map(|(_, id)| *id).collect();
-            let parent = self.chain.mined_path(&tip, &cands)?.last().copied().unwrap_or(te.last_mined);
-            let (header, coinbase) = self.chain.mined_template(&tip, &parent, payee, kp.public_key().key_id(), now())?;
+            let t_now = now();
+            let limit = t_now.saturating_add(self.chain.params().ledger.max_mined_ahead_secs);
+            let parent = self.chain.mined_path_before(&tip, &cands, Some(limit))?.last().copied().unwrap_or(te.last_mined);
+            let (header, coinbase) = self.chain.mined_template(&tip, &parent, payee, kp.public_key().key_id(), t_now)?;
             Ok(MinedTemplate { header, coinbase, vote_pk: kp.public_key().clone() })
         };
         run().map_err(|e| e.to_string())

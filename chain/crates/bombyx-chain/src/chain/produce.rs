@@ -1,4 +1,4 @@
-use bombyx_consensus::ledger::{MAX_EVIDENCE, MAX_PARTICIPATION_VOTES};
+use bombyx_consensus::ledger::{MAX_EVIDENCE, MAX_PARTICIPATION_VOTES, MAX_TBLOCK_PAYLOAD, pay_bytes};
 use bombyx_consensus::{Evidence, FinalProof, Vote};
 use bombyx_primitives::U256;
 
@@ -7,6 +7,10 @@ use super::*;
 
 impl Chain {
     pub fn mined_path(&self, parent: &Hash48, candidates: &[Hash48]) -> Result<Vec<Hash48>, ChainError> {
+        self.mined_path_before(parent, candidates, None)
+    }
+
+    pub fn mined_path_before(&self, parent: &Hash48, candidates: &[Hash48], max_timestamp: Option<u64>) -> Result<Vec<Hash48>, ChainError> {
         let txn = self.db.begin_write().map_err(st)?;
         let p = tindex_w(&txn, parent)?.ok_or(ChainError::UnknownParent)?;
         let start = mindex_w(&txn, &p.last_mined)?.ok_or_else(|| st("missing last mined block"))?;
@@ -23,18 +27,31 @@ impl Chain {
                 if id == p.last_mined {
                     break true;
                 }
-                if cur.height <= start.height || bad.contains(&id) || cur.status != Status::Valid || !self.is_ancestor(&txn, &mblock_header(&txn, &id)?.anchor, parent)? {
+                if cur.height <= start.height
+                    || bad.contains(&id)
+                    || cur.status != Status::Valid
+                    || !self.is_ancestor(&txn, &mblock_header(&txn, &id)?.anchor, parent)?
+                {
                     break false;
                 }
-                path.push(id);
+                path.push((id, cur.timestamp, cur.chainwork));
                 id = cur.parent;
                 cur = mindex_w(&txn, &id)?.ok_or_else(|| st("mined block not indexed"))?;
             };
-            if good {
-                path.reverse();
-                best = Some((e.chainwork, *c, path));
-            } else {
-                bad.extend(path);
+            if !good {
+                bad.extend(path.into_iter().map(|(bid, _, _)| bid));
+                continue;
+            }
+            path.reverse();
+            if let Some(max_ts) = max_timestamp
+                && let Some(cut) = path.iter().position(|(_, ts, _)| *ts > max_ts)
+            {
+                path.truncate(cut);
+            }
+            if let Some(&(tip_id, _, tip_work)) = path.last()
+                && best.as_ref().is_none_or(|(w, id, _)| (tip_work, tip_id) > (*w, *id))
+            {
+                best = Some((tip_work, tip_id, path.into_iter().map(|(bid, _, _)| bid).collect()));
             }
         }
         txn.abort().map_err(st)?;
@@ -83,9 +100,6 @@ impl Chain {
             aux_root: Hash48::ZERO,
         };
         let mh = mined.last().map_or(p.mining_height, |m| m.header.height);
-        for m in mined {
-            txn.open_table(MACTIVE).map_err(st)?.insert(m.header.height, store::encode_mactive(&m.id(), h.ledger_height).as_slice()).map_err(st)?;
-        }
         let mut aux = Aux::default();
         if let Some(fp) = proof {
             let probe = Aux { final_proof: Some(fp), ..Aux::default() };
@@ -95,13 +109,25 @@ impl Chain {
                 Err(e) => return Err(e),
             }
         }
+        for m in mined {
+            txn.open_table(MACTIVE).map_err(st)?.insert(m.header.height, store::encode_mactive(&m.id(), h.ledger_height).as_slice()).map_err(st)?;
+        }
         let mut cx = AuxCtx::new(&h, &p, self.params.ledger.epoch_len);
         for v in votes {
             if aux.votes.len() >= MAX_PARTICIPATION_VOTES {
                 break;
             }
-            if self.record_partvote(&txn, &mut cx, &v)?.is_ok() {
-                aux.votes.push(v);
+            aux.votes.push(v);
+            if pay_bytes(&[], &aux.votes) > MAX_TBLOCK_PAYLOAD {
+                aux.votes.pop();
+                break;
+            }
+            let accepted = {
+                let last = aux.votes.last().expect("just pushed");
+                self.record_partvote(&txn, &mut cx, last)?.is_ok()
+            };
+            if !accepted {
+                aux.votes.pop();
             }
         }
         for ev in evidence {
