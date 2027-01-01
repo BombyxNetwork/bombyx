@@ -272,3 +272,67 @@ fn serve_http_rejects_excess_connections_with_503() {
     let n = second.read(&mut buf).unwrap();
     assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 503"));
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn abrupt_disconnect_mid_body_releases_slot_immediately() {
+    use crate::server::{ServerConfig, serve};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = l.local_addr().unwrap();
+    let k = key(9);
+    let expected = addr_of(&k);
+    let slots = Arc::new(Semaphore::new(1));
+    let s_route = Arc::clone(&slots);
+    let router = Router::new().route(
+        "/upload",
+        post(move |body: Body| {
+            let s = Arc::clone(&s_route);
+            async move {
+                let Ok(_permit) = s.try_acquire_owned() else {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                };
+                match axum::body::to_bytes(body, 256 << 10).await {
+                    Ok(_) => StatusCode::OK,
+                    Err(_) => StatusCode::BAD_REQUEST,
+                }
+            }
+        }),
+    );
+    let mut cfg = ServerConfig::new(k);
+    cfg.idle_timeout = Duration::from_secs(60);
+    cfg.max_lifetime = Duration::from_secs(600);
+    std::thread::spawn(move || rt.block_on(serve(l, router, cfg)));
+
+    // Send an incomplete HTTP body over the encrypted channel, then drop TCP abruptly without a close frame.
+    let mut c1 = SecureStream::connect(TcpStream::connect(addr).unwrap(), Some(expected)).unwrap();
+    c1.write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\na").unwrap();
+    c1.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(c1);
+
+    // The single handler slot must be released immediately on EOF (well under idle_timeout/max_lifetime).
+    let start = Instant::now();
+    loop {
+        if slots.available_permits() == 1 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "slot stayed leaked after abrupt client disconnect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut c2 = SecureStream::connect(TcpStream::connect(addr).unwrap(), Some(expected)).unwrap();
+    c2.write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+    c2.flush().unwrap();
+    let mut resp = Vec::new();
+    let _ = c2.read_to_end(&mut resp);
+    assert!(std::str::from_utf8(&resp).unwrap().starts_with("HTTP/1.1 200"));
+}

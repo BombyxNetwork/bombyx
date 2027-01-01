@@ -94,22 +94,29 @@ async fn handshake(tcp: &mut TcpStream, key: Arc<Keypair>, handshakes: Arc<Semap
 }
 
 async fn pump_in(mut tcp: OwnedReadHalf, mut rx: CipherState, mut out: tokio::io::WriteHalf<DuplexStream>, idle: Duration) -> Result<(), ChannelError> {
-    loop {
-        let frame = timed(idle, async {
-            let mut enc = [0u8; LEN_BYTES];
-            tcp.read_exact(&mut enc).await.map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { ChannelError::Truncated } else { io(e) })?;
-            let need = rx.frame_len(&enc, MAX_CHUNK)?;
-            let mut body = vec![0u8; need];
-            tcp.read_exact(&mut body).await.map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { ChannelError::Truncated } else { io(e) })?;
-            Ok(rx.open(&enc, body)?)
-        })
-        .await?;
-        if frame.is_empty() {
-            out.shutdown().await.map_err(io)?;
-            return Ok(());
+    let res = async {
+        loop {
+            let frame = timed(idle, async {
+                let mut enc = [0u8; LEN_BYTES];
+                tcp.read_exact(&mut enc).await.map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { ChannelError::Truncated } else { io(e) })?;
+                let need = rx.frame_len(&enc, MAX_CHUNK)?;
+                let mut body = vec![0u8; need];
+                tcp.read_exact(&mut body).await.map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { ChannelError::Truncated } else { io(e) })?;
+                Ok(rx.open(&enc, body)?)
+            })
+            .await?;
+            if frame.is_empty() {
+                return Ok(());
+            }
+            timed(idle, async { out.write_all(&frame).await.map_err(io) }).await?;
         }
-        timed(idle, async { out.write_all(&frame).await.map_err(io) }).await?;
     }
+    .await;
+    // Always shut down the duplex write half on exit (including abrupt TCP EOF/error)
+    // so hyper immediately observes EOF instead of hanging until max_lifetime while pump_out
+    // still holds the paired ReadHalf Arc.
+    let _ = out.shutdown().await;
+    res
 }
 
 async fn pump_out(mut tcp: OwnedWriteHalf, mut tx: CipherState, mut inp: tokio::io::ReadHalf<DuplexStream>, idle: Duration) -> Result<(), ChannelError> {
@@ -211,7 +218,9 @@ async fn connection(
         .header_read_timeout(cfg.handshake_timeout)
         .serve_connection(TokioIo::new(app), svc);
     let r = http.await;
-    let _ = pout.await;
+    if r.is_ok() {
+        let _ = tokio::time::timeout(cfg.handshake_timeout, pout).await;
+    }
     pin.abort();
     r.map_err(|e| ChannelError::Io(e.to_string()))
 }
