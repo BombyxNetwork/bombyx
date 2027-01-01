@@ -1339,3 +1339,62 @@ fn attacker_side_block_flood_does_not_block_honest_reorg() {
     assert_eq!(after_tip.0, hpos.id);
     assert!(after_tip.1.mining_height > before_tip.1.mining_height);
 }
+
+#[test]
+fn deep_single_producer_fork_reorgs_past_side_cap() {
+    use crate::testkit::sign;
+    for depth in [80u64, 120u64] {
+        let p = committee_params();
+        let c = chain_with(p.clone());
+        let prod_a = bombyx_crypto::VoteKeypair::from_seed(&[0xE1; 32]);
+        let prod_b = bombyx_crypto::VoteKeypair::from_seed(&[0xE2; 32]);
+
+        // Seed a 4-seat committee where both prod_a and prod_b hold seats (finality stays at genesis).
+        for h in 1..=6u64 {
+            let pos = tip_pos(&c);
+            let k = if h % 2 == 0 { &prod_a } else { &prod_b };
+            let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, k);
+            let s = slot_after(&pos, std::slice::from_ref(&m));
+            let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), k);
+            c.accept_tblock(&b, NOW).unwrap();
+        }
+        let fork_pos = tip_pos(&c);
+
+        // Build active branch A of `depth` empty-mined tblocks by prod_a.
+        let key_a = prod_a.public_key().key_id();
+        let mut pos_a = fork_pos;
+        for _ in 0..depth {
+            let mut next_slot = pos_a.slot + 1;
+            while !c.leader_keys(&pos_a.id, next_slot, &[]).unwrap().contains(&key_a) {
+                next_slot += 1;
+            }
+            let b = sign(raw_t(&c, &pos_a, next_slot, vec![], vec![]), &prod_a);
+            assert!(matches!(c.accept_tblock(&b, NOW).unwrap(), AcceptOutcome::NewTip { .. }));
+            pos_a = advance(&pos_a, &b);
+        }
+        assert_eq!(c.tip().unwrap().1.ledger_height, fork_pos.lh + depth);
+
+        // Build competing single-producer branch B of `depth + 1` empty-mined tblocks by prod_b
+        // (well past MAX_EMPTY_SIDE_PER_KEY = 64); every block must be accepted and the last must reorg cleanly.
+        let key_b = prod_b.public_key().key_id();
+        let mut pos_b = fork_pos;
+        for i in 0..=depth {
+            let mut next_slot = pos_b.slot + 1;
+            while !c.leader_keys(&pos_b.id, next_slot, &[]).unwrap().contains(&key_b) {
+                next_slot += 1;
+            }
+            let b = sign(raw_t(&c, &pos_b, next_slot, vec![], vec![]), &prod_b);
+            let out = c
+                .accept_tblock(&b, NOW)
+                .unwrap_or_else(|e| panic!("depth={depth} step={i} rejected: {e}"));
+            pos_b = advance(&pos_b, &b);
+            if i < depth {
+                assert_eq!(out, AcceptOutcome::SideChain, "depth={depth} step={i}");
+            } else {
+                assert_eq!(out, AcceptOutcome::NewTip { disconnected: depth as usize }, "depth={depth}");
+            }
+        }
+        assert_eq!(c.tip().unwrap().0, pos_b.id);
+        assert_eq!(c.tip().unwrap().1.ledger_height, fork_pos.lh + depth + 1);
+    }
+}
