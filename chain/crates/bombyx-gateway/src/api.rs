@@ -71,6 +71,7 @@ pub struct App {
     public_model: IpRateLimiter,
     channel_rate: IpRateLimiter,
     large_body_slots: Arc<tokio::sync::Semaphore>,
+    large_body_by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
     results_delivered: AtomicU64,
@@ -90,6 +91,7 @@ impl App {
             // 2,400 req/min == 40 req/s (burst 80) per remote IP /64 on the channel router.
             channel_rate: IpRateLimiter::new(2_400, 80),
             large_body_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            large_body_by_ip: std::sync::Mutex::default(),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -163,19 +165,91 @@ async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, nex
 }
 
 async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    const MAX_LARGE_BODY_PER_IP: usize = 2;
+    const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     if req.method() == Method::GET {
         return next.run(req).await;
     }
-    if req.uri().path() == "/v1/provider/manifests" && !app.store.gw.allow_provider_manifests {
+    let path = req.uri().path();
+    if path == "/v1/provider/manifests" && !app.store.gw.allow_provider_manifests {
         return bad("provider manifest registration is disabled on this gateway").into_response();
     }
-    if !req.headers().contains_key("x-bombyx-auth") {
-        return ApiError(StatusCode::UNAUTHORIZED, "missing x-bombyx-auth".into()).into_response();
+    // Pre-validate auth header syntax & clock skew before reserving any upload slot or reading multi-MB bodies.
+    let t = now();
+    let time_ok = req
+        .headers()
+        .get(HDR_TIME)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|ts| ts.abs_diff(t) <= MAX_CLOCK_SKEW_SECS);
+    let nonce_ok = req
+        .headers()
+        .get(HDR_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some();
+    let auth_ok = req
+        .headers()
+        .get(HDR_AUTH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.len() >= 128 && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !time_ok || !nonce_ok || !auth_ok {
+        return ApiError(StatusCode::UNAUTHORIZED, "missing or malformed auth headers".into()).into_response();
     }
+    if let Some(rest) = path.strip_prefix("/v1/orders/")
+        && let Some(oid_str) = rest.split('/').next()
+        && parse_hash(oid_str).is_err()
+    {
+        return bad("invalid order id").into_response();
+    }
+    struct IpUploadGuard {
+        app: Arc<App>,
+        ip: std::net::IpAddr,
+    }
+    impl Drop for IpUploadGuard {
+        fn drop(&mut self) {
+            if let Ok(mut m) = self.app.large_body_by_ip.lock()
+                && let Some(c) = m.get_mut(&self.ip)
+            {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    m.remove(&self.ip);
+                }
+            }
+        }
+    }
+    let _ip_guard = if let Some(peer) = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip())
+        && !bombyx_channel::server::is_private(peer)
+    {
+        let ip = bombyx_channel::server::rate_limit_ip(peer);
+        let Ok(mut m) = app.large_body_by_ip.lock() else {
+            return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
+        };
+        let cur = m.get(&ip).copied().unwrap_or(0);
+        if cur >= MAX_LARGE_BODY_PER_IP {
+            app.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return (StatusCode::TOO_MANY_REQUESTS, "err too many concurrent uploads from this IP\n").into_response();
+        }
+        m.insert(ip, cur + 1);
+        Some(IpUploadGuard { app: app.clone(), ip })
+    } else {
+        None
+    };
     let Ok(_permit) = app.large_body_slots.clone().try_acquire_owned() else {
         return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
     };
-    next.run(req).await
+    let max_len = if path == "/v1/provider/manifests" {
+        rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10)
+    } else {
+        body_limit(&app.store)
+    };
+    let (parts, body) = req.into_parts();
+    let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, max_len)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()).into_response(),
+        Err(_) => return ApiError(StatusCode::REQUEST_TIMEOUT, "request body read timed out".into()).into_response(),
+    };
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 async fn public_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {

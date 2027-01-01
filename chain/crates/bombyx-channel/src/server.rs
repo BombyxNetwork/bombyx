@@ -193,9 +193,11 @@ async fn connection(
     cfg: ServerConfig,
     handshakes: Arc<Semaphore>,
     pre_handshake: tokio::sync::OwnedSemaphorePermit,
+    pre_ip_guard: Option<PerIpGuard>,
 ) -> Result<(), ChannelError> {
     let (tx, rx) = timed(cfg.handshake_timeout, handshake(&mut tcp, cfg.identity.clone(), handshakes)).await?;
     drop(pre_handshake);
+    drop(pre_ip_guard);
     let (app, ours) = tokio::io::duplex(2 * MAX_CHUNK);
     let (ours_r, ours_w) = tokio::io::split(ours);
     let (tr, tw) = tcp.into_split();
@@ -215,6 +217,7 @@ async fn connection(
 }
 
 const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
+const MAX_PRE_HANDSHAKE_PER_IP: usize = 8;
 
 struct PerIpGuard {
     key: u128,
@@ -255,7 +258,9 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
     let handshakes = Arc::new(Semaphore::new(cfg.max_handshakes.max(1)));
     let limiter = HandshakeLimiter::new(cfg.handshake_rate, cfg.handshake_burst);
     let per_ip: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pre_per_ip: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let max_per_ip = DEFAULT_MAX_CONNS_PER_IP.min(max_conns);
+    let max_pre_per_ip = MAX_PRE_HANDSHAKE_PER_IP.min(max_per_ip);
     loop {
         let (tcp, peer) = accept_resilient(&listener).await;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -270,11 +275,15 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
             drop(tcp);
             continue;
         }
-        let ip_guard = if is_private(peer.ip()) {
-            None
+        let (ip_guard, pre_ip_guard) = if is_private(peer.ip()) {
+            (None, None)
         } else {
+            let Some(pg) = try_acquire_ip(&pre_per_ip, peer.ip(), max_pre_per_ip) else {
+                drop(tcp);
+                continue;
+            };
             match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
-                Some(g) => Some(g),
+                Some(g) => (Some(g), Some(pg)),
                 None => {
                     drop(tcp);
                     continue;
@@ -288,7 +297,7 @@ pub async fn serve(listener: TcpListener, router: Router, cfg: ServerConfig) -> 
             let _ip_guard = ip_guard;
             let _ = tcp.set_nodelay(true);
             let life = cfg.max_lifetime;
-            let _ = tokio::time::timeout(life, connection(tcp, router, cfg, hs, pre_permit)).await;
+            let _ = tokio::time::timeout(life, connection(tcp, router, cfg, hs, pre_permit, pre_ip_guard)).await;
         });
     }
 }

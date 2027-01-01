@@ -201,7 +201,10 @@ impl VotePool {
         let others = st.extremes.get(&(l.epoch, vote.key)).map(|x| [x.last.clone(), x.max_source.clone()]);
         let voter_votes = st.by_voter.get(&(l.epoch, vote.key)).into_iter().flat_map(|m| m.values().cloned());
         if let Some(other) = prior.into_iter().chain(voter_votes).chain(others.into_iter().flatten()).find(|o| o.link.conflicts(&l)) {
-            Self::push_evidence(st, evidence_of(other, vote));
+            let ev = evidence_of(other, vote);
+            if chain.evidence_useful(&ev).unwrap_or(false) {
+                Self::push_evidence(st, ev);
+            }
             return Ok(VoteOutcome::Equivocation);
         }
         let (Some(source), Some(target)) = (chain.tindex(&l.source)?, chain.tindex(&l.target)?) else {
@@ -209,7 +212,10 @@ impl VotePool {
                 return Ok(VoteOutcome::Duplicate);
             }
             if let Some(other) = st.orphans.iter().find(|o| o.key == vote.key && o.link.epoch == l.epoch && o.link.conflicts(&l)).cloned() {
-                Self::push_evidence(st, evidence_of(other, vote));
+                let ev = evidence_of(other, vote);
+                if chain.evidence_useful(&ev).unwrap_or(false) {
+                    Self::push_evidence(st, ev);
+                }
                 return Ok(VoteOutcome::Equivocation);
             }
             if st.orphans.len() >= ORPHAN_CAP {
@@ -249,25 +255,39 @@ impl VotePool {
     }
 
     fn push_evidence(st: &mut State, ev: Evidence) {
-        const MAX_EVIDENCE_PER_OFFENDER: usize = 4;
+        const MAX_BLOCK_EVIDENCE_PER_OFFENDER: usize = 4;
+        const MAX_VOTE_EVIDENCE_PER_OFFENDER: usize = 2;
         let scope = evidence_scope(&ev);
         if st.evidence.iter().any(|e| evidence_scope(e) == scope) {
             return;
         }
         let offender = ev.offender();
-        let own_count = st.evidence.iter().filter(|e| e.offender() == offender).count();
-        if own_count >= MAX_EVIDENCE_PER_OFFENDER {
+        let is_vote = matches!(ev, Evidence::Votes(..));
+        let own_same_kind = st
+            .evidence
+            .iter()
+            .filter(|e| e.offender() == offender && matches!(e, Evidence::Votes(..)) == is_vote)
+            .count();
+        let cap = if is_vote { MAX_VOTE_EVIDENCE_PER_OFFENDER } else { MAX_BLOCK_EVIDENCE_PER_OFFENDER };
+        if own_same_kind >= cap {
             return;
         }
+        let own_count = st.evidence.iter().filter(|e| e.offender() == offender).count();
         if st.evidence.len() < EVIDENCE_CAP {
             st.evidence.push(ev);
-        } else if own_count == 0 {
-            // If the pool is full, allow a fresh offender to evict a duplicate slot from an offender holding >1 entry.
+        } else if is_vote || own_count == 0 {
+            // If the pool is full, allow vote-equivocation evidence or a fresh offender to evict
+            // a redundant block-equivocation slot from an offender holding >1 entries.
             let mut counts: HashMap<Hash48, usize> = HashMap::new();
             for e in &st.evidence {
                 *counts.entry(e.offender()).or_insert(0) += 1;
             }
-            if let Some(idx) = st.evidence.iter().position(|e| counts.get(&e.offender()).copied().unwrap_or(0) > 1) {
+            let victim = st
+                .evidence
+                .iter()
+                .position(|e| matches!(e, Evidence::Blocks(..)) && counts.get(&e.offender()).copied().unwrap_or(0) > 1)
+                .or_else(|| st.evidence.iter().position(|e| counts.get(&e.offender()).copied().unwrap_or(0) > 1));
+            if let Some(idx) = victim {
                 st.evidence[idx] = ev;
             }
         }

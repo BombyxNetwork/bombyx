@@ -98,14 +98,33 @@ impl Pending {
         }
         let size = b.encode().len();
         if !verified {
-            let unverified_global = self.blocks.values().filter(|v| !v.4).count();
-            if unverified_global >= MAX_UNVERIFIED_ORPHAN_GLOBAL {
-                return;
-            }
             if let Some(peer) = from {
                 let unverified_peer = self.blocks.values().filter(|v| v.1 == Some(peer) && !v.4).count();
                 if unverified_peer >= MAX_UNVERIFIED_ORPHAN_PER_PEER {
                     return;
+                }
+            }
+            let unverified_global = self.blocks.values().filter(|v| !v.4).count();
+            if unverified_global >= MAX_UNVERIFIED_ORPHAN_GLOBAL {
+                // Evict the oldest unverified orphan from the peer holding the largest unverified footprint
+                // so 3 connections from one attacker cannot lock out honest IBD orphans.
+                let mut unv_by_peer: HashMap<Option<u64>, usize> = HashMap::new();
+                for v in self.blocks.values().filter(|v| !v.4) {
+                    *unv_by_peer.entry(v.1).or_insert(0) += 1;
+                }
+                let victim = self
+                    .blocks
+                    .iter()
+                    .filter(|(_, v)| !v.4)
+                    .max_by(|(_, a), (_, b)| {
+                        let ac = unv_by_peer.get(&a.1).copied().unwrap_or(0);
+                        let bc = unv_by_peer.get(&b.1).copied().unwrap_or(0);
+                        ac.cmp(&bc).then_with(|| b.3.cmp(&a.3))
+                    })
+                    .map(|(k, _)| *k);
+                let Some(vid) = victim else { return };
+                if let Some(old) = self.blocks.remove(&vid) {
+                    self.bytes -= old.2;
                 }
             }
         }
@@ -502,9 +521,9 @@ impl Core {
                 };
                 let missing = self.missing_mined(&b);
                 let orphan = matches!(r, Err(ChainError::UnknownParent));
-                // Known-parent blocks waiting only on `MinedUnknown` are anchored to our chain (not unauthenticated orphans),
-                // so never throttle them under the unverified-orphan cap during IBD from genesis.
-                self.gossip.pending.insert(b, from, verified || !orphan);
+                // Only treat a pending block as `verified` if its leader signature actually verified against
+                // a known vote key; unauthenticated MinedUnknown blocks must remain subject to unverified caps.
+                self.gossip.pending.insert(b, from, verified);
                 if let Some(f) = from {
                     self.request(f, InvKind::Mined, &missing);
                     if orphan {
@@ -836,23 +855,48 @@ impl Core {
         if txs.is_empty() && votes.is_empty() {
             return;
         }
-        if !self.peers.get_mut(&peer).is_some_and(|p| p.take_data_tokens(8)) {
+        // Only serve compact-block reconstructions for recent unfinalized blocks or pending orphans,
+        // and charge proportional read/decode + response tokens BEFORE deserializing multi-MB blocks.
+        let (pending_hit, raw_len) = match self.gossip.pending.get(&id) {
+            Some(b) => (Some(b.clone()), b.encode().len()),
+            None => {
+                let Ok(Some(e)) = self.chain.tindex(&id) else { return };
+                let final_h = self.chain.final_block().map(|(_, f)| f.ledger_height).unwrap_or(0);
+                if e.ledger_height <= final_h && e.slot.saturating_add(FRESH_SLOTS.saturating_mul(4)) < self.slot_now() {
+                    return;
+                }
+                let Ok(Some(raw)) = self.chain.block_bytes(&id) else { return };
+                (None, raw.len())
+            }
+        };
+        let decode_cost = ((raw_len as u64) / 4096).max(64);
+        if !self.peers.get_mut(&peer).is_some_and(|p| p.take_data_tokens(decode_cost)) {
             return;
         }
-        let block = match self.chain.block(&id) {
-            Ok(Some(b)) => Some(b),
-            _ => self.gossip.pending.get(&id).cloned(),
+        let block = match pending_hit {
+            Some(b) => Some(b),
+            None => self.chain.block(&id).ok().flatten(),
         };
         let Some(b) = block else { return };
         let mut out_txs = Vec::with_capacity(txs.len());
+        let mut out_bytes = 0usize;
         for i in txs {
             let Some(t) = b.txs.get(usize::from(*i)) else { return self.ban(peer, "getblocktxn index out of range") };
-            out_txs.push(t.encode());
+            let enc = t.encode();
+            out_bytes = out_bytes.saturating_add(enc.len());
+            out_txs.push(enc);
         }
         let mut out_votes = Vec::with_capacity(votes.len());
         for i in votes {
             let Some(v) = block_vote(&b, usize::from(*i)) else { return self.ban(peer, "getblocktxn index out of range") };
-            out_votes.push(v.encode());
+            let enc = v.encode();
+            out_bytes = out_bytes.saturating_add(enc.len());
+            out_votes.push(enc);
+        }
+        if out_bytes > 4096
+            && let Some(p) = self.peers.get_mut(&peer)
+        {
+            p.data_tokens = p.data_tokens.saturating_sub((out_bytes as u64) / 4096);
         }
         self.send(peer, &Message::BlockTxn { id, txs: out_txs, votes: out_votes });
     }

@@ -62,6 +62,7 @@ pub struct App {
     native_job_by_ip: Limiter<IpAddr>,
     read_by_ip: IpRateLimiter,
     read_slots: Arc<tokio::sync::Semaphore>,
+    verify_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
     shares_accepted: AtomicU64,
     shares_rejected: AtomicU64,
@@ -88,6 +89,9 @@ impl App {
             native_job_by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
             read_by_ip: IpRateLimiter::new(120, 60),
             read_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            verify_slots: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get).clamp(2, 16),
+            )),
             by_miner: Limiter::new(l.rate, l.burst),
             shares_accepted: AtomicU64::new(0),
             shares_rejected: AtomicU64::new(0),
@@ -153,16 +157,25 @@ async fn public_read_limit(State(app): State<Arc<App>>, req: Request<Body>, next
             app.rate_limited.fetch_add(1, Ordering::Relaxed);
             return fail(StatusCode::TOO_MANY_REQUESTS, "too many requests from this IP");
         }
-        let Ok(_permit) = app.read_slots.clone().try_acquire_owned() else {
-            return fail(StatusCode::SERVICE_UNAVAILABLE, "pool busy");
-        };
+        // Keep /v1/job isolated from heavy analytics DB scans (/v1/miner, /v1/blocks, /v1/stats)
+        // so dashboard/miner-scan bursts cannot 503 browser miners fetching jobs.
+        if req.uri().path() != "/v1/job" {
+            let Ok(_permit) = app.read_slots.clone().try_acquire_owned() else {
+                return fail(StatusCode::SERVICE_UNAVAILABLE, "pool busy");
+            };
+            return next.run(req).await;
+        }
         return next.run(req).await;
     }
     next.run(req).await
 }
 
-async fn metrics(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
-    if headers.contains_key("x-bombyx-ip") || headers.contains_key("x-forwarded-for") {
+async fn metrics(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, req: Request<Body>) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    if headers.contains_key("x-bombyx-ip")
+        || headers.contains_key("x-forwarded-for")
+        || peer.is_some_and(|ip| !bombyx_channel::server::is_private(ip))
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     blocking(move || {
@@ -490,6 +503,9 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
     let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
     };
+    let Ok(_verify_permit) = app.verify_slots.clone().try_acquire_owned() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "pool verification busy");
+    };
     blocking(move || {
         let t = now();
         let (who, worker) = match web_params(parts.uri.query(), app.pool.net) {
@@ -521,6 +537,9 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many shares from this IP");
     }
+    let Ok(_verify_permit) = app.verify_slots.clone().try_acquire_owned() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "pool verification busy");
+    };
     blocking(move || {
         let t = now();
         let worker = match worker_of(parts.uri.query()) {

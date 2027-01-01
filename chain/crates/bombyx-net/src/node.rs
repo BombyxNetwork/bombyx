@@ -166,7 +166,7 @@ impl Shared {
     }
 
     pub fn is_banned(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
+        let ip = normalize_ip(ip);
         let mut b = self.bans();
         match b.get(&ip) {
             Some(until) if Instant::now() < *until => true,
@@ -193,7 +193,7 @@ impl Shared {
                 }
             }
         }
-        let e = b.entry(ip.to_canonical()).or_insert(until);
+        let e = b.entry(normalize_ip(ip)).or_insert(until);
         *e = (*e).max(until);
     }
 
@@ -840,6 +840,34 @@ impl Core {
         let stale: Vec<u64> = self.peers.iter().filter(|(_, p)| p.inflight.values().any(|(t, _)| t.elapsed() > REQUEST_TIMEOUT)).map(|(k, _)| *k).collect();
         for id in stale {
             self.drop_peer(id, "request timeout");
+        }
+        // Drive INV_STALL_FALLBACK proactively on tick so a single peer front-running Inv and sitting
+        // silent for 58s cannot blackhole votes, txs, mined blocks, or final proofs until REQUEST_TIMEOUT.
+        let mut stalled_items: Vec<(u64, InvItem, bool)> = Vec::new();
+        for (&pid, p) in &self.peers {
+            for (&it, &(t, announced)) in &p.inflight {
+                if it.kind != InvKind::Block && t.elapsed() >= INV_STALL_FALLBACK && self.inv_fallbacks.contains_key(&it) {
+                    stalled_items.push((pid, it, announced));
+                }
+            }
+        }
+        let mut struck_peers: HashSet<u64> = HashSet::new();
+        for (pid, it, announced) in stalled_items {
+            if let Some(p) = self.peers.get_mut(&pid)
+                && p.inflight.remove(&it).is_some()
+            {
+                p.recent_inflight.insert(it, Instant::now());
+            }
+            if self.req.get(&it) == Some(&pid) {
+                self.req.remove(&it);
+            }
+            if announced {
+                struck_peers.insert(pid);
+            }
+            self.retry_fallback(it, pid);
+        }
+        for pid in struck_peers {
+            self.strike_peer(pid, "stalled announced item past fallback window");
         }
         for p in self.peers.values_mut() {
             p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
@@ -1491,31 +1519,83 @@ impl Core {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => IpAddr::V4(a),
+        IpAddr::V6(a) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(a) & !u128::from(u64::MAX))),
+    }
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+        IpAddr::V6(a) => a.is_loopback() || (a.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+struct PreIpDrop {
+    ip: IpAddr,
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for PreIpDrop {
+    fn drop(&mut self) {
+        let mut pm = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = pm.get_mut(&self.ip) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                pm.remove(&self.ip);
+            }
+        }
+    }
+}
+
 async fn accept_loop(l: TcpListener, sh: Arc<Shared>, events: mpsc::Sender<Event>, max_inbound: usize) {
+    const MAX_PRE_HANDSHAKE_PER_IP: usize = 2;
+    let pre_handshakes = Arc::new(tokio::sync::Semaphore::new((max_inbound + INBOUND_SLACK).max(16)));
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pre_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let Ok((s, addr)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let ip = addr.ip().to_canonical();
-        if sh.is_banned(ip) || sh.inbound.load(Ordering::Relaxed) >= max_inbound + INBOUND_SLACK {
+        let ip = normalize_ip(addr.ip());
+        let private = is_private_ip(addr.ip());
+        if sh.is_banned(ip) {
             continue;
         }
-        let tracked = !ip.is_loopback();
-        if tracked {
+        // Keep private/backbone peers (e.g. mine/node -> seed) able to reconnect even if public inbound
+        // slots are saturated, and track pre-handshake sockets separately from established inbound slots.
+        if !private && sh.inbound.load(Ordering::Relaxed) >= max_inbound + INBOUND_SLACK {
+            continue;
+        }
+        let pre_guard: Option<Box<dyn Send>> = if private {
+            None
+        } else {
+            let Ok(pre_permit) = pre_handshakes.clone().try_acquire_owned() else {
+                continue;
+            };
+            let mut pm = pre_per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pcur = pm.get(&ip).copied().unwrap_or(0);
+            if pcur >= MAX_PRE_HANDSHAKE_PER_IP {
+                continue;
+            }
             let mut m = per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let cur = m.get(&ip).copied().unwrap_or(0);
             if cur >= MAX_INBOUND_PER_IP {
                 continue;
             }
+            pm.insert(ip, pcur + 1);
             m.insert(ip, cur + 1);
-        }
-        sh.inbound.fetch_add(1, Ordering::Relaxed);
+            Some(Box::new(PreIpDrop { ip, map: pre_per_ip.clone(), _permit: pre_permit }))
+        };
+        let tracked = !private;
+        let count_inbound = !private;
         let (sh, events, per_ip) = (sh.clone(), events.clone(), per_ip.clone());
         tokio::spawn(async move {
-            let _ = run_peer(s, addr, true, sh.clone(), events).await;
-            sh.inbound.fetch_sub(1, Ordering::Relaxed);
+            let _ = run_peer(s, addr, true, sh.clone(), events, pre_guard, count_inbound).await;
             if tracked {
                 let mut m = per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(c) = m.get_mut(&ip) {
@@ -1533,7 +1613,7 @@ async fn connector(addr: SocketAddr, sh: Arc<Shared>, events: mpsc::Sender<Event
     loop {
         if !sh.is_banned(addr.ip())
             && let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
-            && let Err(NetError::SelfConnect) = run_peer(s, addr, false, sh.clone(), events.clone()).await
+            && let Err(NetError::SelfConnect) = run_peer(s, addr, false, sh.clone(), events.clone(), None, false).await
         {
             return;
         }
@@ -1544,7 +1624,7 @@ async fn connector(addr: SocketAddr, sh: Arc<Shared>, events: mpsc::Sender<Event
 async fn dial(addr: SocketAddr, sh: Arc<Shared>, events: mpsc::Sender<Event>) {
     let mut self_connect = false;
     if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
-        self_connect = matches!(run_peer(s, addr, false, sh, events.clone()).await, Err(NetError::SelfConnect));
+        self_connect = matches!(run_peer(s, addr, false, sh, events.clone(), None, false).await, Err(NetError::SelfConnect));
     }
     let _ = events.send(Event::DialDone { addr, self_connect }).await;
 }

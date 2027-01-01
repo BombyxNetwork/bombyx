@@ -125,11 +125,26 @@ pub(crate) async fn run_peer(
     inbound: bool,
     sh: Arc<Shared>,
     events: mpsc::Sender<Event>,
+    pre_guard: Option<Box<dyn Send>>,
+    count_inbound: bool,
 ) -> Result<(), NetError> {
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = stream.into_split();
     let (sess, version) =
         timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, inbound, &sh)).await.map_err(|_| NetError::Timeout)??;
+    drop(pre_guard);
+    struct InboundCount(Arc<Shared>, bool);
+    impl Drop for InboundCount {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.inbound.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if count_inbound {
+        sh.inbound.fetch_add(1, Ordering::Relaxed);
+    }
+    let _inbound_count = InboundCount(sh.clone(), count_inbound);
     let peer = sh.next_peer.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Vec<u8>>(OUT_QUEUE);
     let queued = Arc::new(AtomicUsize::new(0));

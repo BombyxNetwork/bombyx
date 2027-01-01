@@ -120,6 +120,7 @@ impl World {
         let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
         let policy = Policy {
             arbitrators: vec![address_of(&kp(5))],
+            min_budget: Amount::ZERO,
             max_budget: bomx(10_000),
             max_bond_ratio_permille: 500,
             max_bond_total: bomx(1_000),
@@ -146,6 +147,7 @@ impl World {
         let (rpc, prov, stop, dev_fund) = (self.rpc.clone(), self.prov.clone(), self.stop.clone(), self.p.dev_fund);
         let policy = Policy {
             arbitrators: vec![address_of(&kp(5))],
+            min_budget: Amount::ZERO,
             max_budget: bomx(10_000),
             max_bond_ratio_permille: 500,
             max_bond_total: bomx(1_000),
@@ -456,6 +458,7 @@ fn auto_receipt_splits_reuses_order_and_bills() {
     assert_eq!(post_as(1, 2_001).status, 409);
     let policy = Policy {
         arbitrators: vec![address_of(&kp(5))],
+        min_budget: Amount::ZERO,
         max_budget: bomx(10_000),
         max_bond_ratio_permille: 500,
         max_bond_total: bomx(1_000),

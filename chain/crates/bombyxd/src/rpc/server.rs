@@ -154,6 +154,8 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
     let router = Router::new()
         .route("/", post(http_rpc).get(ws_rpc))
         .route("/metrics", get(http_metrics))
+        .fallback(|| async { (StatusCode::NOT_FOUND, [(header::CONNECTION, "close")], "") })
+        .method_not_allowed_fallback(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::CONNECTION, "close")], "") })
         .with_state(ctx);
     loop {
         let (mut tcp, peer) = match listener.accept().await {

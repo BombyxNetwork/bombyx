@@ -849,6 +849,33 @@ impl Bridge {
                 Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_some() => {
                     self.store.update_order(&o.order, |r| r.dispute = Some(DisputeWatch { submitted: true, ..w }))?;
                 }
+                Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height < d) && !st.pending_in_mempool => {
+                    // Submit arbitrator ruling on-chain as soon as it is posted so provider bond penalties
+                    // are enforced before arb_deadline (Expire sets penalty = 0).
+                    if let Ok(gw) = cli::connect(&self.cfg.conn)
+                        && let Ok(resp) = gw.call("GET", &format!("/v1/orders/{oid}/batches/{}/ruling", p.seq), b"")
+                        && resp.status == 200
+                        && let Ok(txt) = std::str::from_utf8(&resp.body)
+                        && let Ok(af) = bombyx_wallet::auth::AuthFile::decode(txt)
+                        && af.order == oid
+                        && af.kind == "ruling"
+                        && af.u64("seq").ok() == Some(p.seq)
+                        && af.bool("for_provider").ok() == Some(false)
+                        && let Ok(penalty) = af.amount("penalty")
+                    {
+                        let act = bombyx_tx::OrderAction::Ruling { for_provider: false, penalty, auth: af.auth };
+                        let (tx, _, _) = bombyx_wallet::action::build_action(
+                            &self.cfg.rpc,
+                            &self.cfg.params.chain_id,
+                            self.cfg.params.dev_fund,
+                            &oid,
+                            &act,
+                            None,
+                        )?;
+                        let txid = submit_tx(&self.cfg.rpc, &tx)?;
+                        eprintln!("[client] order {}: submitted arbitrator ruling on batch {} (tx {txid})", o.order, p.seq);
+                    }
+                }
                 Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height >= d) && !st.pending_in_mempool => {
                     let (tx, _, _) = bombyx_wallet::action::build_action(
                         &self.cfg.rpc,

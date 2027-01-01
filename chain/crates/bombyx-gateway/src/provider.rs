@@ -29,6 +29,7 @@ const MAX_REJECTED_CACHE: usize = 4_096;
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub arbitrators: Vec<Address>,
+    pub min_budget: Amount,
     pub max_budget: Amount,
     pub max_bond_ratio_permille: u32,
     pub max_bond_total: Amount,
@@ -38,6 +39,8 @@ pub struct Policy {
     pub max_review_blocks: u32,
     pub max_arb_blocks: u32,
 }
+
+pub const DEFAULT_MIN_BUDGET_ATOMS: u64 = 10_000_000; // 0.1 BOMX floor to prevent 1-atom open-fee drain
 
 pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms, committed: Amount) -> Result<()> {
     if t.provider != *me {
@@ -51,6 +54,9 @@ pub fn check_policy(p: &Policy, me: &Address, gateway: &Address, t: &OrderTerms,
     }
     if t.budget == Amount::ZERO {
         return Err("budget must be positive".into());
+    }
+    if t.budget < p.min_budget {
+        return Err(format!("budget {} is below --min-budget {}", t.budget.atoms(), p.min_budget.atoms()));
     }
     if t.bond_required == Amount::ZERO {
         return Err("bond_required must be positive".into());
@@ -102,6 +108,44 @@ pub struct Committed {
 }
 
 pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
+    committed_with_revoker(rpc, dir, me, None)
+}
+
+fn try_revoke_draft(rpc: &Rpc, chain: &bombyx_tx::ChainId, kp: &bombyx_crypto::Keypair, me: Address, d: &Draft) -> Result<()> {
+    let Some((inp, out)) = d.tx.signed_inputs().iter().zip(&d.spent).find(|(_, o)| o.lock.signer() == Some(me)) else {
+        return Ok(());
+    };
+    let fee = Amount::from_atoms(20_000).map_err(|e| e.to_string())?;
+    let Ok(change) = out.value.checked_sub(fee) else {
+        return Ok(());
+    };
+    let mut tx = bombyx_tx::build_signed_transfer(
+        chain,
+        &[(inp.prev, out.clone(), kp)],
+        if change > Amount::ZERO { vec![bombyx_tx::TxOut::pay(change, me)] } else { vec![] },
+    )
+    .map_err(|e| e.to_string())?;
+    let exact_fee = Amount::from_atoms((tx.encode().len() as u64).saturating_mul(2).max(2_000)).map_err(|e| e.to_string())?;
+    if exact_fee > fee
+        && let Ok(change2) = out.value.checked_sub(exact_fee)
+    {
+        tx = bombyx_tx::build_signed_transfer(
+            chain,
+            &[(inp.prev, out.clone(), kp)],
+            if change2 > Amount::ZERO { vec![bombyx_tx::TxOut::pay(change2, me)] } else { vec![] },
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = submit_tx(rpc, &tx)?;
+    Ok(())
+}
+
+fn committed_with_revoker(
+    rpc: &Rpc,
+    dir: &Path,
+    me: &Address,
+    revoker: Option<(&bombyx_tx::ChainId, &bombyx_crypto::Keypair)>,
+) -> Result<Committed> {
     let mut c = Committed::default();
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -125,23 +169,26 @@ pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
                 std::fs::rename(&p, &done).map_err(|e| format!("rename {}: {e}", p.display()))?;
             }
             TxCheck::Missing => {
-                // Expire unbroadcast .accepted drafts after 10 minutes (instead of 24h) so a non-broadcasting
-                // customer cannot starve --max-bond-total or lock the provider's largest UTXOs all day.
+                // Never release reserved UTXOs or bond quota off-chain while the signed open tx is still
+                // valid on-chain (otherwise an attacker can bypass --max-bond-total or double-spend honest orders).
+                // After 10 minutes unbroadcast, broadcast a self-spend revocation of one provider input so
+                // tx_check transitions to TxCheck::Conflicted and cryptographically invalidates the draft.
                 const UNBROADCAST_RESERVE_TTL_SECS: u64 = 600;
                 let stale = std::fs::metadata(&p)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age.as_secs() >= UNBROADCAST_RESERVE_TTL_SECS);
-                if stale {
-                    let expired = p.with_extension("accepted.expired");
-                    std::fs::rename(&p, &expired).map_err(|e| format!("rename {}: {e}", p.display()))?;
-                } else {
-                    add(&mut c.bonds, e.terms.bond_required)?;
-                    let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
-                    c.reserved.extend(mine);
-                    *c.unbroadcast_by_customer.entry(e.terms.customer).or_insert(0) += 1;
+                if stale
+                    && let Some((chain, kp)) = revoker
+                    && let Err(err) = try_revoke_draft(rpc, chain, kp, *me, &d)
+                {
+                    eprintln!("[provider] revoke expired draft {}: {err}", e.order_id);
                 }
+                add(&mut c.bonds, e.terms.bond_required)?;
+                let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
+                c.reserved.extend(mine);
+                *c.unbroadcast_by_customer.entry(e.terms.customer).or_insert(0) += 1;
             }
             TxCheck::Mempool => add(&mut c.bonds, e.terms.bond_required)?,
             TxCheck::Confirmed { .. } => {
@@ -170,7 +217,8 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
             return Err(format!("gateway returned a draft for another order than {o}"));
         }
         let terms = d.escrow()?.terms;
-        let held = committed(rpc, &conn.dir, &me)?;
+        let kp = c.signer.keypair()?;
+        let held = committed_with_revoker(rpc, &conn.dir, &me, Some((&c.chain, kp)))?;
         let in_sum = d.spent.iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
         let out_sum = d.tx.outputs().iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
         let funded_ok = matches!((in_sum, out_sum), (Ok(i), Ok(o)) if i >= o);
@@ -397,6 +445,26 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
         return Ok(None);
     }
     if let Some(p) = e.pending {
+        // Before arb_deadline, check if the arbitrator posted a provider-favorable ruling on the gateway
+        // and submit OrderAction::Ruling on-chain so the provider never loses a won dispute via Expire.
+        if let Some(d) = p.arb_deadline
+            && st.mining_height < d
+            && let Ok(resp) = c.call("GET", &format!("/v1/orders/{order}/batches/{}/ruling", p.seq), b"")
+            && resp.status == 200
+            && let Ok(txt) = std::str::from_utf8(&resp.body)
+            && let Ok(af) = AuthFile::decode(txt)
+            && af.order == *order
+            && af.kind == "ruling"
+            && af.u64("seq").ok() == Some(p.seq)
+            && af.bool("for_provider").ok() == Some(true)
+            && let Ok(penalty) = af.amount("penalty")
+        {
+            let act = OrderAction::Ruling { for_provider: true, penalty, auth: af.auth };
+            let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &act, None)?;
+            let id = submit_tx(rpc, &tx)?;
+            println!("submitted arbitrator ruling for batch {} on order {order}, txid {id}", p.seq);
+            return Ok(Some(id));
+        }
         let expirable = match p.arb_deadline {
             None => st.mining_height >= p.review_deadline,
             Some(d) => st.mining_height >= d,
@@ -710,7 +778,18 @@ fn worker(i: u32, conn: Conn, cmd: String, models: Arc<Vec<Served>>, rx: Arc<Mut
             Ok(h) => println!("done {o} {s} avail_after {h}"),
             Err(e) => {
                 eprintln!("[provider] worker {i}: {o} {s}: {e}");
-                sh.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+                let transient = e.contains("503")
+                    || e.contains("502")
+                    || e.contains("504")
+                    || e.contains("429")
+                    || e.contains("408")
+                    || e.contains("busy")
+                    || e.contains("timed out")
+                    || e.contains("timeout")
+                    || e.contains("connection");
+                if !transient {
+                    sh.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+                }
             }
         }
         sh.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&job);
@@ -838,6 +917,7 @@ mod tests {
     fn policy() -> Policy {
         Policy {
             arbitrators: vec![a(5)],
+            min_budget: amt(100),
             max_budget: amt(1_000),
             max_bond_ratio_permille: 200,
             max_bond_total: amt(500),

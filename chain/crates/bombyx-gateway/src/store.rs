@@ -803,11 +803,16 @@ impl Store {
             (bombyx_wallet::service::result_commitment(order, batch.seq, &batch.input_commitment, &stored), String::new())
         };
         // Require uploading at least AVAIL_GRACE_BLOCKS + MIN_ONCHAIN_DELIVER_BLOCKS before deliver_by
-        // to earn provider-side avail release; otherwise set release_at = u64::MAX so a malicious provider
-        // cannot wait until `deliver_by - 10` to strip the customer's 30-block grace period and force a
-        // full-quote on-chain Deliver. (Customer/arbitrator still see the signed avail commitment.)
-        let has_grace = tip.saturating_add(rules::AVAIL_GRACE_BLOCKS + rules::MIN_ONCHAIN_DELIVER_BLOCKS) <= batch.deliver_by;
-        let release_at = if has_grace { rules::avail_release(&batch, tip) } else { u64::MAX };
+        // so both parties are protected: a malicious provider cannot strip the customer's 30-block grace period,
+        // and an honest provider is not trapped into delivering free compute without an avail release.
+        let min_needed = rules::AVAIL_GRACE_BLOCKS + rules::MIN_ONCHAIN_DELIVER_BLOCKS;
+        if tip.saturating_add(min_needed) > batch.deliver_by {
+            return Err(format!(
+                "batch {seq} is too close to deliver_by {} at tip {tip} (need at least {min_needed} blocks for avail grace)",
+                batch.deliver_by
+            ));
+        }
+        let release_at = rules::avail_release(&batch, tip);
         let r = StoredResult { blob, commitment, avail: avail_text, release_at };
         self.write(|txn| {
             let mut br = Self::batch_w(txn, order, seq)?.ok_or_else(|| format!("no batch {seq} for order {order}"))?;
@@ -1685,7 +1690,8 @@ mod tests {
         s.submit_proposal(&other_oid, cust_addr, t.prov, "draft-o", 2805).unwrap();
         assert!(s.proposal(&delayed_oid).unwrap().is_some(), "accepted proposal must survive 900s from accepted_at, not created");
 
-        // 4) Late result upload (<40 blocks before deliver_by) sets release_at = u64::MAX so provider cannot bypass AVAIL_GRACE_BLOCKS.
+        // 4) Late result upload (<40 blocks before deliver_by) is rejected so neither party is trapped
+        // (malicious provider cannot strip customer's 30-block grace; honest provider cannot deliver free compute).
         let late_oid = Hash48([0xE1; 48]);
         let mut le = t.e;
         le.order_id = late_oid;
@@ -1693,9 +1699,12 @@ mod tests {
         let req = AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 100, input: ic };
         let f = sign(&t.gw.chain, &t.cust, late_oid, req).unwrap();
         s.submit_batch(&le, 10, &f, &t.m, inp, false, 3000).unwrap();
-        let late_res = s.submit_result(&late_oid, 1, &result(), 90, 3010).unwrap();
-        assert_eq!(late_res.release_at, u64::MAX, "late upload at deliver_by - 10 must withhold provider avail release");
-        assert!(!late_res.avail.is_empty(), "customer/arbitrator still receive signed avail commitment");
+        assert!(
+            s.submit_result(&late_oid, 1, &result(), 90, 3010).is_err(),
+            "late upload at deliver_by - 10 must be rejected"
+        );
+        let ok_res = s.submit_result(&late_oid, 1, &result(), 50, 3011).unwrap();
+        assert_eq!(ok_res.release_at, 50 + crate::rules::AVAIL_GRACE_BLOCKS);
 
         // 5) Provider-winning ruling (for_provider=true) must NOT increment provider's disputed counter.
         let before_disputed = s.provider_metrics(&t.prov).unwrap().disputed;

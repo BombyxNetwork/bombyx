@@ -54,6 +54,8 @@ struct Entry {
     seq: u64,
     sigs: SigMemo,
     wtxids: Vec<Hash48>,
+    policies: HashMap<Address, SpendPolicy>,
+    owners: Vec<Option<Address>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,15 +65,26 @@ pub struct Checked {
     pub size: usize,
     evict: Vec<Hash48>,
     sigs: SigMemo,
-    inline: Transaction,
+    canonical: Transaction,
+    policies: HashMap<Address, SpendPolicy>,
+    owners: Vec<Option<Address>>,
     refs: Vec<bool>,
 }
 
-fn with_refs(tx: &Transaction, refs: &[bool]) -> Transaction {
-    let mut t = tx.clone();
-    for (inp, r) in t.signed_inputs_mut().iter_mut().zip(refs) {
+fn with_refs_from(
+    canonical: &Transaction,
+    refs: &[bool],
+    owners: &[Option<Address>],
+    policies: &HashMap<Address, SpendPolicy>,
+) -> Transaction {
+    let mut t = canonical.clone();
+    for ((inp, r), owner) in t.signed_inputs_mut().iter_mut().zip(refs).zip(owners) {
         if *r {
             inp.witness = inp.witness.to_reference();
+        } else if inp.witness.is_reference()
+            && let Some(p) = owner.as_ref().and_then(|a| policies.get(a))
+        {
+            inp.witness.policy = Some(p.clone());
         }
     }
     t
@@ -127,7 +140,8 @@ impl Mempool {
 
     pub fn get_wtx(&self, wtxid: &Hash48) -> Option<Transaction> {
         let (txid, refs) = self.wtx.get(wtxid)?;
-        self.get(txid).map(|t| with_refs(t, refs))
+        let e = self.txs.get(txid)?;
+        Some(with_refs_from(&e.tx, refs, &e.owners, &e.policies))
     }
 
     pub fn accept(&mut self, chain: &Chain, tx: Transaction) -> Result<Hash48, MempoolError> {
@@ -136,7 +150,7 @@ impl Mempool {
 
     fn accept_memo(&mut self, chain: &Chain, tx: Transaction, memo: Option<&SigMemo>, extra: &HashMap<Address, SpendPolicy>) -> Result<Hash48, MempoolError> {
         let c = self.check_memo(chain, &tx, memo, extra)?;
-        let tx = c.inline;
+        let tx = c.canonical;
         for id in &c.evict {
             self.remove(id);
         }
@@ -148,13 +162,16 @@ impl Mempool {
         let n = tx.signed_inputs().len();
         let mut wtxids = Vec::with_capacity(3);
         for refs in [vec![false; n], c.refs, vec![true; n]] {
-            let w = with_refs(&tx, &refs).wtxid();
+            let w = with_refs_from(&tx, &refs, &c.owners, &c.policies).wtxid();
             if !wtxids.contains(&w) {
                 wtxids.push(w);
                 self.wtx.insert(w, (c.txid, refs));
             }
         }
-        self.txs.insert(c.txid, Entry { tx, size: c.size, fee: c.fee, seq: self.seq, sigs: c.sigs, wtxids });
+        self.txs.insert(
+            c.txid,
+            Entry { tx, size: c.size, fee: c.fee, seq: self.seq, sigs: c.sigs, wtxids, policies: c.policies, owners: c.owners },
+        );
         Ok(c.txid)
     }
 
@@ -184,22 +201,44 @@ impl Mempool {
             spent.push(chain.utxo(op)?.ok_or(MempoolError::Missing(*op))?);
         }
         let inline = expand(chain, tx, &spent, extra)?;
-        let mut canonical = inline.clone();
+        let mut policies: HashMap<Address, SpendPolicy> = HashMap::new();
+        for inp in inline.signed_inputs() {
+            if let Some(p) = &inp.witness.policy {
+                policies.entry(p.address()).or_insert_with(|| p.clone());
+            }
+        }
+        let mut canonical = inline;
         chain.canonicalize(std::slice::from_mut(&mut canonical))?;
         let size = canonical.encode().len();
-        if size > self.max_bytes {
+        // A block payload carries a 4-byte tx-count header, so txs above MAX_TBLOCK_PAYLOAD - 4 can never be mined.
+        let max_mineable = crate::message::MAX_TX_BYTES.saturating_sub(4);
+        if size > self.max_bytes || size > max_mineable {
             return Err(MempoolError::Full);
         }
-        let (fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
+        // Pre-validate fee adequacy and mempool eviction BEFORE expensive ML-DSA-65 verification and 512 KiB
+        // Wasm validate_code so zero-fee/under-priced spam cannot burn single-threaded Core CPU without bans.
+        let in_sum = Amount::sum(spent.iter().map(|e| e.out.value)).map_err(ChainError::from)?;
+        let out_sum = Amount::sum(canonical.outputs().iter().map(|o| o.value)).map_err(ChainError::from)?;
+        let raw_fee = in_sum.checked_sub(out_sum).map_err(|_| ChainError::InsufficientInputs { tx: 0 })?;
+        let pre_fee = match &canonical {
+            Transaction::Deploy { code, .. } => {
+                let deposit = Amount::from_atoms(bombyx_vm::deploy_deposit(code.len())).map_err(ChainError::from)?;
+                raw_fee.checked_sub(deposit).map_err(|_| ChainError::InsufficientInputs { tx: 0 })?
+            }
+            Transaction::Call { call, .. } => {
+                raw_fee.checked_sub(call.deposit_amount()).map_err(|_| ChainError::InsufficientInputs { tx: 0 })?
+            }
+            _ => raw_fee,
+        };
         let min = (size as u64).saturating_mul(MIN_FEE_PER_BYTE);
-        let bf = bombyx_chain::byte_fee(tx, fee);
+        let bf = bombyx_chain::byte_fee(&canonical, pre_fee);
         if let Some(byte_fee) = bf {
             if byte_fee < min {
                 return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
             }
-        } else if let Transaction::Order { action, funding, outputs, .. } = tx {
+        } else if let Transaction::Order { action, funding, outputs, .. } = &canonical {
             // Keep zero-fee liveness strictly for compact unfunded order transitions (no funding inputs,
-            // <= 4 outputs, <= 16 KiB). Require normal byte fees for padded/funded txs and tiny-delta
+            // <= 4 outputs, <= 24 KiB). Require normal byte fees for padded/funded txs and tiny-delta
             // Challenge spam (+1 atom loops) so attackers cannot bloat the chain for free.
             let tiny_challenge = match action {
                 bombyx_tx::OrderAction::Challenge { receipt, .. } => {
@@ -220,8 +259,8 @@ impl Mempool {
                 _ => funding.is_empty(),
             };
             let zero_fee_ok = funding_ok && outputs.len() <= 4 && size <= 24 * 1024 && !tiny_challenge;
-            if !zero_fee_ok && fee.atoms() < min {
-                return Err(MempoolError::FeeTooLow { fee: fee.atoms(), min, size });
+            if !zero_fee_ok && pre_fee.atoms() < min {
+                return Err(MempoolError::FeeTooLow { fee: pre_fee.atoms(), min, size });
             }
         }
         // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
@@ -229,13 +268,17 @@ impl Mempool {
         let rank_fee = match &canonical {
             Transaction::Call { call, .. } => {
                 let non_refund = bf.unwrap_or(0).saturating_add(call.min_gas_limit().saturating_mul(call.gas_price));
-                Amount::from_atoms(non_refund.min(fee.atoms())).unwrap_or(fee)
+                Amount::from_atoms(non_refund.min(pre_fee.atoms())).unwrap_or(pre_fee)
             }
-            _ => fee,
+            _ => pre_fee,
         };
         let evict = self.plan_eviction(rank_fee, size)?;
+        let (_fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
+        let owner_map: HashMap<OutPoint, Address> =
+            ops.into_iter().zip(spent).filter_map(|(op, e)| e.out.lock.signer().map(|a| (op, a))).collect();
+        let owners = canonical.signed_inputs().iter().map(|i| owner_map.get(&i.prev).copied()).collect();
         let refs = canonical.signed_inputs().iter().map(|i| i.witness.is_reference()).collect();
-        Ok(Checked { txid, fee: rank_fee, size, evict, sigs, inline, refs })
+        Ok(Checked { txid, fee: rank_fee, size, evict, sigs, canonical, policies, owners, refs })
     }
 
     fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {
@@ -291,7 +334,7 @@ impl Mempool {
         let readded: Vec<Hash48> = reconnect.into_iter().filter_map(|tx| self.accept_memo(chain, tx, None, &extra).ok()).collect();
         let mut dropped = 0;
         for e in old {
-            match self.accept_memo(chain, e.tx, Some(&e.sigs), &HashMap::new()) {
+            match self.accept_memo(chain, e.tx, Some(&e.sigs), &e.policies) {
                 Ok(_) | Err(MempoolError::Known) => {}
                 Err(_) => dropped += 1,
             }
@@ -548,10 +591,11 @@ mod tests {
         let fee = as_reference(pay(&c, &a, &addr(&b), 20_000)).encode().len() as u64;
         let cheap = pay(&c, &a, &addr(&b), fee);
         let id = mp.accept(&c, as_reference(cheap.clone())).unwrap();
-        assert_eq!(mp.get(&id), Some(&cheap));
+        let reference = as_reference(cheap.clone());
+        // Mempool::get returns canonical (reference-encoded) form so P2P relay / RPC never exceed MAX_TX_BYTES.
+        assert_eq!(mp.get(&id), Some(&reference));
         assert_eq!(mp.bytes(), cheap.encode().len() - pk);
         assert_eq!(mp.get_wtx(&cheap.wtxid()), Some(cheap.clone()));
-        let reference = as_reference(cheap.clone());
         assert_eq!(mp.get_wtx(&reference.wtxid()), Some(reference));
         assert_eq!(mp.accept(&c, cheap.clone()), Err(MempoolError::Known));
 

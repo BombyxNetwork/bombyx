@@ -589,12 +589,25 @@ impl Chain {
         let lp = self.params.ledger;
         let mat = self.params.coinbase_maturity;
         match ev {
-            Evidence::Votes(a, _) => {
-                if a.link.epoch.saturating_mul(lp.epoch_len) > tip.mining_height {
+            Evidence::Votes(a, b) => {
+                let c_mh = a.link.epoch.saturating_mul(lp.epoch_len);
+                if c_mh > tip.mining_height {
                     return Ok(false);
                 }
                 let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(lp.epoch_len);
                 if epoch_end.saturating_add(mat) <= tip.mining_height {
+                    return Ok(false);
+                }
+                // Match consensus record_evidence: only active-chain committees can be slashed on-chain,
+                // so orphan-committee evidence must never be treated as useful or shadow real evidence.
+                let active_comm = txn
+                    .open_table(MACTIVE)
+                    .map_err(st)?
+                    .get(c_mh)
+                    .map_err(st)?
+                    .map(|v| store::decode_mactive(v.value()).map_err(st).map(|x| x.0))
+                    .transpose()?;
+                if a.link.committee != b.link.committee || active_comm != Some(a.link.committee) {
                     return Ok(false);
                 }
                 if !self.committee_seats(&a.link.committee, a.link.epoch)?.is_some_and(|s| s.contains_key(&a.key)) {

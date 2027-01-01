@@ -254,6 +254,9 @@ pub struct AcceptArgs {
     /// Maximum unilateral-close challenge window (blocks)
     #[arg(long, default_value_t = crate::provider::DEFAULT_MAX_CHALLENGE_BLOCKS)]
     pub max_challenge_blocks: u32,
+    /// Minimum order budget (BOMX) to prevent asymmetric open-tx fee drain
+    #[arg(long, value_name = "BOMX")]
+    pub min_budget: Option<String>,
     /// Minimum customer dispute deposit (BOMX)
     #[arg(long, value_name = "BOMX")]
     pub min_dispute_deposit: Option<String>,
@@ -283,6 +286,12 @@ impl AcceptArgs {
         }
         let p = Policy {
             arbitrators: self.arbitrators.iter().map(|a| bombyx_wallet::parse_user_address(a, net)).collect::<Result<_>>()?,
+            min_budget: self
+                .min_budget
+                .as_deref()
+                .map(parse_bomx)
+                .transpose()?
+                .unwrap_or_else(|| Amount::from_atoms(crate::provider::DEFAULT_MIN_BUDGET_ATOMS).unwrap_or(Amount::ZERO)),
             max_budget: need(&self.max_budget, "--max-budget")?,
             max_bond_ratio_permille: ratio,
             max_bond_total: need(&self.max_bond_total, "--max-bond-total")?,
