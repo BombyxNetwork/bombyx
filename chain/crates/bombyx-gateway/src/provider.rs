@@ -117,20 +117,22 @@ fn try_revoke_draft(
     kp: &bombyx_crypto::Keypair,
     me: Address,
     d: &Draft,
-    live_spendable: &HashSet<OutPoint>,
+    live_spendable: &mut HashSet<OutPoint>,
 ) -> Result<()> {
-    // Pick the largest provider input still unspent (not already spent in mempool by a prior revocation).
-    let Some((inp, out)) = d
+    let prov_inputs: Vec<_> = d
         .tx
         .signed_inputs()
         .iter()
         .zip(&d.spent)
-        .filter(|(i, o)| o.lock.signer() == Some(me) && live_spendable.contains(&i.prev))
-        .max_by_key(|(_, o)| o.value)
-    else {
+        .filter(|(_, o)| o.lock.signer() == Some(me))
+        .collect();
+    // Since tx_check returned Missing, all confirmed inputs still exist; if ANY provider input is absent
+    // from live_spendable, a revocation/spend tx is already in the mempool invalidating this draft.
+    if prov_inputs.is_empty() || prov_inputs.iter().any(|(i, _)| !live_spendable.contains(&i.prev)) {
         return Ok(());
-    };
-    let mut fee = Amount::from_atoms(20_000).map_err(|e| e.to_string())?;
+    }
+    let (inp, out) = *prov_inputs.iter().max_by_key(|(_, o)| o.value).expect("non-empty");
+    let mut fee = Amount::from_atoms(12_000).map_err(|e| e.to_string())?;
     let mut change = out.value.checked_sub(fee).unwrap_or(Amount::ZERO);
     // Transfer must always carry >= 1 output (never build a 0-output tx).
     if change == Amount::ZERO {
@@ -149,6 +151,7 @@ fn try_revoke_draft(
             .map_err(|e| e.to_string())?;
     }
     let _ = submit_tx(rpc, &tx)?;
+    live_spendable.remove(&inp.prev);
     Ok(())
 }
 
@@ -193,7 +196,7 @@ fn committed_with_revoker(
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age.as_secs() >= UNBROADCAST_RESERVE_TTL_SECS);
                 if stale && let Some((chain, kp)) = revoker {
-                    let live = match &live_spendable {
+                    let live = match &mut live_spendable {
                         Some(s) => s,
                         None => {
                             let s: HashSet<OutPoint> = spendable(rpc, *me)?.into_iter().map(|(op, _)| op).collect();

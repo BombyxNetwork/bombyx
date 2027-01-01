@@ -298,9 +298,11 @@ impl Meter {
             return Err(at("seed must be an integer"));
         }
         if let Some(s) = body.get("stop") {
-            let ok = s.is_string() || s.as_array().is_some_and(|a| a.len() <= MAX_STOP && a.iter().all(Value::is_string));
+            const MAX_STOP_CHARS: usize = 128;
+            let short = |v: &Value| v.as_str().is_some_and(|x| x.chars().count() <= MAX_STOP_CHARS);
+            let ok = short(s) || s.as_array().is_some_and(|a| a.len() <= MAX_STOP && a.iter().all(short));
             if !ok {
-                return Err(at("stop must be a string or an array of at most 4 strings"));
+                return Err(at("stop must be a string or an array of at most 4 strings (<=128 chars each)"));
             }
         }
         if let Some(f) = body.get("response_format") {

@@ -476,49 +476,35 @@ impl Store {
             })?;
             return Ok((hash, name, false));
         }
-        let tok_blob = self.put_blob(&tok)?;
-        let sm = StoredManifest { owner, registered_at: now, manifest: manifest_bytes.to_vec(), tokenizer_blob: tok_blob };
-        let res = self.write(|txn| {
+        // Write tokenizer blob strictly inside the serialized redb write txn AFTER insert_community succeeds
+        // so concurrent registrations/removals sharing a tokenizer_blob can never race or delete a committed blob.
+        let inserted = self.write(|txn| {
             let inserted = self.gw.insert_community(owner, std::sync::Arc::clone(&model), now)?;
             if inserted {
-                Self::put(txn, MANIFESTS, hash.as_bytes(), &sm.encode())?;
+                let tok_blob = match self.put_blob(&tok) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.gw.remove_community(&hash);
+                        return Err(e);
+                    }
+                };
+                let sm = StoredManifest { owner, registered_at: now, manifest: manifest_bytes.to_vec(), tokenizer_blob: tok_blob };
+                if let Err(e) = Self::put(txn, MANIFESTS, hash.as_bytes(), &sm.encode()) {
+                    self.gw.remove_community(&hash);
+                    return Err(e);
+                }
             }
             Ok(inserted)
-        });
-        let inserted = match res {
-            Ok(v) => v,
-            Err(e) => {
-                // Avoid leaking an orphan tokenizer blob if insert_community failed under the write lock.
-                let referenced = self
-                    .db
-                    .begin_read()
-                    .map_err(se)
-                    .and_then(|txn| {
-                        let t = txn.open_table(MANIFESTS).map_err(se)?;
-                        for item in t.iter().map_err(se)? {
-                            let (_, v) = item.map_err(se)?;
-                            if StoredManifest::decode(v.value())?.tokenizer_blob == tok_blob {
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    })
-                    .unwrap_or(true);
-                if !referenced {
-                    let _ = std::fs::remove_file(self.blob_path(&tok_blob));
-                }
-                return Err(e);
-            }
-        };
+        })?;
         Ok((hash, name, inserted))
     }
 
     pub fn remove_manifest(&self, hash: &Hash48) -> Result<bool> {
-        let (removed_db, orphan_blob) = self.write(|txn| {
+        let removed_db = self.write(|txn| {
             let mut t = txn.open_table(MANIFESTS).map_err(se)?;
             let prev = t.remove(hash.as_bytes().as_slice()).map_err(se)?.map(|v| StoredManifest::decode(v.value())).transpose()?;
             let Some(prev) = prev else {
-                return Ok((false, None));
+                return Ok(false);
             };
             let mut still_referenced = false;
             for item in t.iter().map_err(se)? {
@@ -528,12 +514,12 @@ impl Store {
                     break;
                 }
             }
-            Ok((true, (!still_referenced).then_some(prev.tokenizer_blob)))
+            if !still_referenced {
+                let _ = fs::remove_file(self.blob_path(&prev.tokenizer_blob));
+            }
+            Ok(true)
         })?;
         let removed_mem = self.gw.remove_community(hash);
-        if let Some(blob) = orphan_blob {
-            let _ = fs::remove_file(self.blob_path(&blob));
-        }
         Ok(removed_db || removed_mem)
     }
 
