@@ -95,6 +95,11 @@ impl App {
             rate_limited: AtomicU64::new(0),
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn replay_len(&self) -> usize {
+        self.replay.len()
+    }
 }
 
 fn read_routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
@@ -351,32 +356,20 @@ async fn job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             let path = parts.uri.path_and_query().map_or("/v1/job", |p| p.as_str());
             let get = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
             let p = &app.pool;
-            let mut pending = match app.replay.verify(&p.chain, &p.cfg.address, "GET", path, b"", get, t) {
+            let pending = match app.replay.verify(&p.chain, &p.cfg.address, "GET", path, b"", get, t) {
                 Ok(w) => w,
                 Err(AuthError::Unauthorized(m)) => return fail(StatusCode::UNAUTHORIZED, m),
                 Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
             };
             let who = pending.who;
-            if let Err(e) = app.replay.reserve(&mut pending, t) {
-                return match e {
-                    AuthError::Unauthorized(m) => fail(StatusCode::UNAUTHORIZED, m),
-                    AuthError::Busy(m) => fail(StatusCode::SERVICE_UNAVAILABLE, m),
-                };
-            }
             if !app.by_miner.allow(&who) {
                 app.rate_limited.fetch_add(1, Ordering::Relaxed);
                 return fail(StatusCode::TOO_MANY_REQUESTS, "too many job requests from this miner");
             }
-            let job_res = app.pool.job_for(Some((who, worker)), t);
-            if job_res.is_ok()
-                && let Err(e) = app.replay.commit(pending, t)
-            {
-                return match e {
-                    AuthError::Unauthorized(m) => fail(StatusCode::UNAUTHORIZED, m),
-                    AuthError::Busy(m) => fail(StatusCode::SERVICE_UNAVAILABLE, m),
-                };
-            }
-            job_res
+            // Idempotent GET /v1/job is verified, rate-limited (IP + miner), and bounded in vardiff,
+            // so it must not commit to the global ReplayGuard shared with POST /v1/share (otherwise
+            // unfunded zero-PoW keys could fill the 500k replay cache and DoS honest share submissions).
+            app.pool.job_for(Some((who, worker)), t)
         } else {
             let who = match job_params(parts.uri.query(), app.pool.net) {
                 Ok(v) => v,

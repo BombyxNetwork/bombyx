@@ -1719,6 +1719,25 @@ fn authenticated_job_registers_worker_and_small_surplus_payout_succeeds() {
     let (_, honest_eased) = app.pool.job_for(Some((honest_m, honest_w)), 1600).unwrap();
     assert!(honest_eased > SHIFT, "honest slow miner must remain in pending and ease despite attacker worker spam");
 
+    // Unfunded zero-PoW keys spamming authenticated GET /v1/job and invalid POST /v1/share must
+    // NOT consume any global ReplayGuard slots (only valid PoW POST /v1/share commits a slot).
+    for seed in 120u8..160u8 {
+        let free_k = Keypair::from_seed(&[seed; 32]);
+        let free_c = Client { addr: Endpoint::Plain(addr), chain, service: owner, signer: free_k.into() };
+        let _ = bombyx_prover::pool_job_auth(&free_c, "free-rig").unwrap();
+        let bad = free_c.call("POST", "/v1/share?worker=free-rig", b"not-a-valid-share").unwrap();
+        assert_eq!(bad.status, 400);
+    }
+    assert_eq!(app.replay_len(), 0, "authenticated GET /v1/job and invalid POST /v1/share must not populate ReplayGuard");
+
+    // Valid PoW share from an honest miner still succeeds (never 503) and records 1 replay slot.
+    let (honest_job, _) = app.pool.job_for(None, bombyx_wallet::http::now()).unwrap();
+    let mut nonce = 0u64;
+    let (h, c) = find(&honest_job, &mut nonce, false);
+    let ok_share = client.call("POST", "/v1/share?worker=slow-cpu", &encode_share(&h, &c)).unwrap();
+    assert_eq!(ok_share.status, 200);
+    assert_eq!(app.replay_len(), 1, "valid PoW share must commit exactly 1 ReplayGuard entry");
+
     drop(rt);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
