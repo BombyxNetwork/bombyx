@@ -376,6 +376,9 @@ struct Peer {
     inflight: HashMap<InvItem, Instant>,
     recent_inflight: HashMap<InvItem, Instant>,
     progress: bool,
+    last_side: Option<(u64, Hash48)>,
+    last_getblocks: Option<Instant>,
+    last_rx: Instant,
     vote_tokens: u64,
     vote_refill: Instant,
     evidence_tokens: u64,
@@ -387,12 +390,15 @@ struct Peer {
     stall_strikes: u8,
 }
 
-const DATA_TOKENS_MAX: u64 = 4096;
-const DATA_TOKENS_PER_SEC: u64 = 1024;
+const DATA_TOKENS_MAX: u64 = 32_768;
+const DATA_TOKENS_PER_SEC: u64 = 16_384;
 const INV_STALL_FALLBACK: Duration = Duration::from_secs(5);
 const MAX_STALL_STRIKES: u8 = 8;
 const MAX_INV_FALLBACKS: usize = 4;
 const MAX_INBOUND_PER_IP: usize = 4;
+const RECENT_INFLIGHT_CAP: usize = 1_536;
+const ORPHAN_GETBLOCKS_COOLDOWN: Duration = Duration::from_secs(1);
+const IBD_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Peer {
     fn inflight_of(&self, kind: InvKind) -> usize {
@@ -562,6 +568,9 @@ impl Core {
                 inflight: HashMap::new(),
                 recent_inflight: HashMap::new(),
                 progress: false,
+                last_side: None,
+                last_getblocks: None,
+                last_rx: at,
                 vote_tokens: ledger::VOTE_TOKENS_MAX,
                 vote_refill: at,
                 evidence_tokens: ledger::EVIDENCE_TOKENS_MAX,
@@ -751,11 +760,29 @@ impl Core {
     }
 
     fn get_blocks(&mut self, id: u64) {
-        match self.chain.locator() {
+        let side = self.peers.get(&id).and_then(|p| p.last_side).map(|(_, h)| h);
+        let loc = match side {
+            Some(h) => self.chain.locator_from(&h),
+            None => self.chain.locator(),
+        };
+        match loc {
             Ok(loc) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_getblocks = Some(Instant::now());
+                }
                 self.send(id, &Message::GetBlocks(loc));
             }
             Err(e) => self.log(|| format!("locator: {e}")),
+        }
+    }
+
+    pub(super) fn get_blocks_throttled(&mut self, id: u64) {
+        let ok = self
+            .peers
+            .get(&id)
+            .is_some_and(|p| p.last_getblocks.is_none_or(|t| t.elapsed() >= ORPHAN_GETBLOCKS_COOLDOWN));
+        if ok {
+            self.get_blocks(id);
         }
     }
 
@@ -763,14 +790,14 @@ impl Core {
         matches!(self.chain.tindex(h), Ok(Some(_))) || self.gossip.pending.contains(h) || self.req.contains_key(&InvItem { kind: InvKind::Block, id: *h })
     }
 
-    fn pump(&mut self, id: u64) {
+    pub(super) fn pump(&mut self, id: u64) {
         let mut req = Vec::new();
         let mut again = false;
         {
             let Some(p) = self.peers.get(&id) else { return };
             let mut want = p.want.clone();
             let mut n = p.inflight_of(InvKind::Block);
-            while n < BLOCKS_IN_FLIGHT && (n == 0 || !self.gossip.pending.crowded()) {
+            while n < BLOCKS_IN_FLIGHT && !self.gossip.pending.crowded_for(id) {
                 let Some(h) = want.pop_front() else { break };
                 if !self.known_block(&h) && !req.iter().any(|i: &InvItem| i.id == h) {
                     req.push(InvItem { kind: InvKind::Block, id: h });
@@ -806,6 +833,25 @@ impl Core {
         }
         for p in self.peers.values_mut() {
             p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
+        }
+        // Periodic IBD recovery: if a peer is ahead and idle (e.g. a prior GetBlocks was rate-limited), re-request.
+        if !self.synced() {
+            let local_h = self.chain.tip().map(|(_, e)| e.ledger_height).unwrap_or(0);
+            let retry: Vec<u64> = self
+                .peers
+                .iter()
+                .filter(|(pid, p)| {
+                    p.want.is_empty()
+                        && p.inflight_of(InvKind::Block) == 0
+                        && !self.gossip.pending.crowded_for(**pid)
+                        && p.best_height > local_h
+                        && p.last_getblocks.is_none_or(|t| t.elapsed() >= IBD_RETRY_INTERVAL)
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            for pid in retry {
+                self.get_blocks(pid);
+            }
         }
         self.tick_gossip();
         #[cfg(feature = "faults")]
@@ -863,14 +909,49 @@ impl Core {
                 }
                 self.pump(id);
             }
-            Message::Block(bytes) => self.on_block(id, &bytes),
-            Message::Tx(bytes) => self.on_tx(id, &bytes),
-            Message::Mined(bytes) => self.on_mined_msg(id, &bytes),
-            Message::Compact(bytes) => self.on_compact_msg(id, &bytes),
+            Message::Block(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_block(id, &bytes);
+            }
+            Message::Tx(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_tx(id, &bytes);
+            }
+            Message::Mined(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_mined_msg(id, &bytes);
+            }
+            Message::Compact(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_compact_msg(id, &bytes);
+            }
             Message::GetBlockTxn { id: b, txs, votes } => self.on_get_block_txn(id, b, &txs, &votes),
-            Message::BlockTxn { id: b, txs, votes } => self.on_block_txn(id, b, txs, votes),
-            Message::Vote(bytes) => self.on_vote_msg(id, &bytes),
-            Message::FinalProof(bytes) => self.on_final_proof_msg(id, &bytes),
+            Message::BlockTxn { id: b, txs, votes } => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_block_txn(id, b, txs, votes);
+            }
+            Message::Vote(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_vote_msg(id, &bytes);
+            }
+            Message::FinalProof(bytes) => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    p.last_rx = Instant::now();
+                }
+                self.on_final_proof_msg(id, &bytes);
+            }
             Message::Evidence(bytes) => self.on_evidence_msg(id, &bytes),
             Message::GetJustified { epoch, block, slot } => self.on_get_justified(id, epoch, block, slot),
             Message::Justified(bytes) => self.on_justified_msg(id, &bytes),
@@ -987,15 +1068,17 @@ impl Core {
             if let Some(op) = self.peers.get_mut(&owner)
                 && op.inflight.remove(&it).is_some()
             {
-                if op.recent_inflight.len() >= 256 {
+                if op.recent_inflight.len() >= RECENT_INFLIGHT_CAP {
                     op.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
                 }
-                if op.recent_inflight.len() < 256 {
+                if op.recent_inflight.len() < RECENT_INFLIGHT_CAP {
                     op.recent_inflight.insert(it, now_inst);
+                }
+                if op.last_rx.elapsed() >= INV_STALL_FALLBACK {
+                    stalled_owners.insert(owner);
                 }
             }
             self.req.remove(&it);
-            stalled_owners.insert(owner);
         }
         for owner in stalled_owners {
             self.strike_peer(owner, "stalled announced item");
@@ -1038,8 +1121,8 @@ impl Core {
                 _ => 1,
             };
             if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(cost)) {
-                missing.push(it);
-                continue;
+                // Never lie with NotFound when rate-limited; stop serving this batch cleanly.
+                break;
             }
             let m = match it.kind {
                 InvKind::Block => match self.chain.tindex(&it.id) {

@@ -134,10 +134,9 @@ pub fn pool_info(addr: impl Into<Endpoint>) -> Result<PoolInfo> {
     Ok(PoolInfo { pool: parse_address_hex(jstr(&v, "pool")?)?, chain: ChainId(parse_hash(jstr(&v, "chain_id")?)?), net })
 }
 
-pub fn pool_job(addr: impl Into<Endpoint>) -> Result<(Template, Target)> {
-    let v = http(addr, "GET", "/v1/job", &[], b"")?.json()?;
-    let t = template_of(jstr(&v, "header_hex")?, jstr(&v, "id")?, json_u64(&v, "height")?, jdec(&v, "reward_atoms")?)?;
-    let st = jstr(&v, "share_target")?;
+fn parse_pool_job(v: &Value) -> Result<(Template, Target)> {
+    let t = template_of(jstr(v, "header_hex")?, jstr(v, "id")?, json_u64(v, "height")?, jdec(v, "reward_atoms")?)?;
+    let st = jstr(v, "share_target")?;
     if st.len() != 64 {
         return Err("job share_target must be 32 bytes".into());
     }
@@ -146,6 +145,17 @@ pub fn pool_job(addr: impl Into<Endpoint>) -> Result<(Template, Target)> {
         return Err("job share_target below block target".into());
     }
     Ok((t, st))
+}
+
+pub fn pool_job(addr: impl Into<Endpoint>) -> Result<(Template, Target)> {
+    let v = http(addr, "GET", "/v1/job", &[], b"")?.json()?;
+    parse_pool_job(&v)
+}
+
+pub fn pool_job_auth(c: &Client, worker: &str) -> Result<(Template, Target)> {
+    let path = if worker.is_empty() { "/v1/job".to_string() } else { format!("/v1/job?worker={worker}") };
+    let v = c.call("GET", &path, b"")?.json()?;
+    parse_pool_job(&v)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +265,7 @@ struct PoolWork {
 
 impl Work for PoolWork {
     fn fetch(&self) -> Result<(Template, Target)> {
-        pool_job(self.client.addr.expecting(self.client.service))
+        pool_job_auth(&self.client, &self.worker)
     }
     fn submit(&self, _: &Template, h: &Header, cert: &Certificate, sealed: f64) -> Result<bool> {
         let r = pool_share(&self.client, &self.worker, h, cert)?;

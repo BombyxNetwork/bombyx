@@ -32,7 +32,7 @@ pub const EVIDENCE_TOKENS_PER_SEC: u64 = 4;
 pub const EVIDENCE_TOKENS_MAX: u64 = 16;
 pub const SYNC_LAG_SLOTS: u64 = 15;
 pub const FRESH_SLOTS: u64 = 15;
-pub const GOSSIP_VOTES_MAX: usize = 4_096;
+pub const GOSSIP_VOTES_MAX: usize = 20_480;
 pub const EVIDENCE_SENT_MAX: usize = 256;
 pub const FRONTIER_BACK: u64 = 60;
 pub const FRONTIER_KEEP: u64 = 720;
@@ -69,8 +69,18 @@ impl Pending {
         self.blocks.contains_key(id)
     }
 
-    pub fn crowded(&self) -> bool {
-        self.blocks.len() >= PENDING_MAX / 2
+    pub fn crowded_for(&self, peer: u64) -> bool {
+        if self.blocks.len() >= PENDING_MAX / 2 || self.bytes >= PENDING_BYTES / 2 {
+            return true;
+        }
+        let (mut peer_count, mut peer_bytes) = (0usize, 0usize);
+        for v in self.blocks.values() {
+            if v.1 == Some(peer) {
+                peer_count += 1;
+                peer_bytes += v.2;
+            }
+        }
+        peer_count >= PENDING_PER_PEER / 2 || peer_bytes >= PENDING_BYTES_PER_PEER / 2
     }
 
     pub fn get(&self, id: &Hash48) -> Option<&SignedTBlock> {
@@ -400,13 +410,25 @@ impl Core {
                 self.sh.metrics.blocks_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.sh.metrics.last_block_accept_us.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
                 self.log(|| format!("tblock {} slot {} {id} txs {} accept {elapsed_us} us -> {o:?}", b.header.ledger_height, b.header.slot, b.txs.len()));
-                if matches!(o, AcceptOutcome::NewTip { .. })
-                    && let Some(p) = from.and_then(|f| self.peers.get_mut(&f))
-                {
-                    p.progress = true;
-                    p.last_block = Some(Instant::now());
-                    p.best_height = p.best_height.max(b.header.ledger_height);
-                    p.stall_strikes = p.stall_strikes.saturating_sub(1);
+                if let Some(p) = from.and_then(|f| self.peers.get_mut(&f)) {
+                    match o {
+                        AcceptOutcome::NewTip { .. } => {
+                            p.progress = true;
+                            p.last_side = None;
+                            p.last_block = Some(Instant::now());
+                            p.best_height = p.best_height.max(b.header.ledger_height);
+                            p.stall_strikes = p.stall_strikes.saturating_sub(1);
+                        }
+                        AcceptOutcome::SideChain => {
+                            if p.last_side.is_none_or(|(lh, _)| b.header.ledger_height > lh) {
+                                p.progress = true;
+                                p.last_side = Some((b.header.ledger_height, id));
+                            }
+                            p.best_height = p.best_height.max(b.header.ledger_height);
+                            p.stall_strikes = p.stall_strikes.saturating_sub(1);
+                        }
+                        AcceptOutcome::AlreadyKnown => {}
+                    }
                 }
                 if let Err(e) = self.pool.on_block(&self.chain, &b, now()) {
                     self.log(|| format!("vote pool: {e}"));
@@ -447,7 +469,7 @@ impl Core {
                 if let Some(f) = from {
                     self.request(f, InvKind::Mined, &missing);
                     if orphan {
-                        self.get_blocks(f);
+                        self.get_blocks_throttled(f);
                     }
                 }
             }
@@ -483,6 +505,7 @@ impl Core {
     }
 
     pub(super) fn drain_pending(&mut self) {
+        let mut drained = false;
         loop {
             let ready: Vec<Hash48> = self
                 .gossip
@@ -496,12 +519,19 @@ impl Core {
                 .map(|(id, _)| *id)
                 .collect();
             if ready.is_empty() {
-                return;
+                break;
             }
+            drained = true;
             for id in ready {
                 if let Some((b, f)) = self.gossip.pending.take(&id) {
                     let _ = self.accept_t(b, f);
                 }
+            }
+        }
+        if drained {
+            let waiting: Vec<u64> = self.peers.iter().filter(|(_, p)| !p.want.is_empty()).map(|(id, _)| *id).collect();
+            for pid in waiting {
+                self.pump(pid);
             }
         }
     }
@@ -703,7 +733,7 @@ impl Core {
                 self.get_blocks(from);
                 return;
             }
-            Err(ChainError::TimeTooNew | ChainError::InvalidParent) => {
+            Err(ChainError::TimeTooNew | ChainError::InvalidParent | ChainError::NotAfterFinal) => {
                 self.gossip.parked.remove(key);
                 return;
             }
@@ -738,6 +768,22 @@ impl Core {
                 let Some(p) = self.gossip.parked.get_mut(key) else { return };
                 if p.asked || !m.mined.is_empty() {
                     return;
+                }
+                // Snapshot already-available mempool txs and gossip votes so an eviction during the
+                // GetBlockTxn RTT cannot invalidate the peer's response and trigger a false disconnect.
+                for w in &c.txs {
+                    if !p.txs.contains_key(w)
+                        && let Some(t) = self.mempool.get_wtx(w)
+                    {
+                        p.txs.insert(*w, t);
+                    }
+                }
+                for vid in c.votes.iter().chain(c.final_proof.iter().flat_map(|(_, vs)| vs.iter())) {
+                    if !p.votes.contains_key(vid)
+                        && let Some((v, _)) = self.gossip.votes.get(vid)
+                    {
+                        p.votes.insert(*vid, v.clone());
+                    }
                 }
                 p.asked = true;
                 self.send(from, &Message::GetBlockTxn { id, txs: m.txs, votes: m.votes });
@@ -839,6 +885,17 @@ impl Core {
                 Ok(VoteOutcome::Counted) => {
                     self.sh.metrics.votes_counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ts = v.link.target_slot;
+                    if self.gossip.votes.len() >= GOSSIP_VOTES_MAX
+                        && let Some(old_id) = self
+                            .gossip
+                            .votes
+                            .iter()
+                            .filter(|(_, (_, s))| *s != u64::MAX)
+                            .min_by_key(|(_, (_, s))| *s)
+                            .map(|(k, _)| *k)
+                    {
+                        self.gossip.votes.remove(&old_id);
+                    }
                     let stored = if self.gossip.votes.len() < GOSSIP_VOTES_MAX {
                         self.gossip.votes.insert(id, (v.clone(), ts));
                         true

@@ -692,7 +692,14 @@ fn serve_cmd(
         if let Err(e) = sweeper.store.sweep_proposals(now) {
             eprintln!("[gateway] proposals sweep: {e}");
         }
-        match sweeper.store.prune_community_manifests(now, crate::rules::COMMUNITY_MANIFEST_TTL_SECS) {
+        let live_manifests: std::collections::HashSet<Hash48> = sweeper
+            .presence
+            .live(now)
+            .into_iter()
+            .filter_map(|(_, b)| b.models)
+            .flatten()
+            .collect();
+        match sweeper.store.prune_community_manifests_except(now, crate::rules::COMMUNITY_MANIFEST_TTL_SECS, &live_manifests) {
             Ok(n) if n > 0 => eprintln!("[gateway] manifests sweep: expired {n} unused community manifests"),
             Err(e) => eprintln!("[gateway] manifests sweep: {e}"),
             _ => {}
@@ -985,7 +992,7 @@ pub fn fetch_result(conn: &Conn, rpc: &Rpc, order: &Hash48, seq: u64, receipt: b
     let avail_resp = c.call("GET", &opath(order, &format!("/batches/{seq}/avail")), b"")?;
     if avail_resp.status == 403 {
         let (_, usage) = receipt_preview(conn, order, seq, &result)?;
-        if usage.cost != Amount::ZERO || usage.succeeded != 0 {
+        if usage.cost > Amount::ZERO && usage.succeeded > 0 {
             return Err(format!("gateway refused availability proof for billable result: {}", avail_resp.text().unwrap_or_default()));
         }
         let view = order_view(&c, order)?.ok_or("gateway does not know the order")?;

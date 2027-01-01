@@ -299,8 +299,13 @@ impl Gateway {
     pub fn insert_community(&self, owner: Address, model: std::sync::Arc<Model>, registered_at: u64) -> Result<bool> {
         let hash = model.meter.hash();
         let mut c = self.community.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = c.get(&hash) {
-            return if existing.owner == owner { Ok(false) } else { Err(format!("manifest {hash} is already registered by another provider")) };
+        if let Some(existing) = c.get_mut(&hash) {
+            return if existing.owner == owner {
+                existing.registered_at = existing.registered_at.max(registered_at);
+                Ok(false)
+            } else {
+                Err(format!("manifest {hash} is already registered by another provider"))
+            };
         }
         if c.len() >= MAX_COMMUNITY_MANIFESTS {
             return Err(format!("gateway reached the limit of {MAX_COMMUNITY_MANIFESTS} community manifests"));

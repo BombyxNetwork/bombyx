@@ -1444,20 +1444,39 @@ fn job_endpoint_rate_limits_per_ip() {
     let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
     let app = App::new(pool);
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let addr = rt.block_on(async {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let a = l.local_addr().unwrap();
-        let r = crate::api::router(app.clone());
+    let (native_addr, public_addr) = rt.block_on(async {
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let r1 = crate::api::router(app.clone());
         tokio::spawn(async move {
-            axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+            axum::serve(l1, r1.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
         });
-        a
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let r2 = crate::api::public_mining_router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l2, r2.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        (a1, a2)
     });
     let m1 = miner(71).to_text(app.pool.net);
+    // Honest extreme: 80 native rigs behind one NAT IP polling /v1/job in a burst must all succeed under default Limits.
+    for i in 0..80 {
+        let r = bombyx_wallet::http::http(
+            bombyx_wallet::http::Endpoint::Plain(native_addr),
+            "GET",
+            &format!("/v1/job?address={m1}&worker=rig-{i}"),
+            &[],
+            b"",
+        )
+        .unwrap();
+        assert_eq!(r.status, 200, "native NAT burst rig-{i} should not be throttled");
+    }
+    // Attack: public mining /v1/job still rate-limits flooding from one IP (burst 60 -> 429 within 80).
     let mut got_429 = false;
     for i in 0..80 {
         let r = bombyx_wallet::http::http(
-            bombyx_wallet::http::Endpoint::Plain(addr),
+            bombyx_wallet::http::Endpoint::Plain(public_addr),
             "GET",
             &format!("/v1/job?address={m1}&worker=flood-{i}"),
             &[],
@@ -1470,8 +1489,9 @@ fn job_endpoint_rate_limits_per_ip() {
         }
         assert_eq!(r.status, 200);
     }
-    assert!(got_429, "GET /v1/job must rate-limit flooding from one IP");
+    assert!(got_429, "public GET /v1/job must rate-limit flooding from one IP");
     drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1612,5 +1632,76 @@ fn eased_vardiff_does_not_inflate_credit_and_readonly_job_does_not_mutate() {
     let credited = pool.store.miner(&m).unwrap().work - work_before;
     assert_eq!(credited, bombyx_primitives::block_work(eased_job.share_target));
     assert!(credited < bombyx_primitives::block_work(base_job.share_target));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn authenticated_job_registers_worker_and_small_surplus_payout_succeeds() {
+    use bombyx_primitives::Amount;
+    use bombyx_tx::{OutPoint, TxOut};
+    use bombyx_wallet::http::Endpoint;
+
+    let (node, rpc) = node();
+    let dir = std::env::temp_dir().join(format!("bombyx-pool-authjob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let owner = address_of(&pool_key());
+    let vd = crate::vardiff::VardiffConfig::enabled_defaults(SHIFT);
+    let cfg = Config { rpc, address: owner, share_shift: SHIFT, fee_bps: FEE_BPS, window_factor: 2, vardiff: vd };
+    let pool = Pool::new(cfg, Store::open(&dir.join("pool.redb")).unwrap(), Box::new(DevHashWork), MAT).unwrap();
+    let chain = pool.chain;
+    let app = App::new(pool);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let r = crate::api::router(app.clone());
+        tokio::spawn(async move {
+            axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        a
+    });
+
+    // Authenticated GET /v1/job via bombyx_prover::pool_job_auth registers the worker for vardiff;
+    // unsigned GET /v1/job remains read-only and never mutates vardiff.
+    let mk = Keypair::from_seed(&[95u8; 32]);
+    let ma = address_of(&mk);
+    let client = Client { addr: Endpoint::Plain(addr), chain, service: owner, signer: mk.into() };
+    let _ = bombyx_prover::pool_job_auth(&client, "slow-cpu").unwrap();
+    // Worker is now registered (pending), so a subsequent idle call eases its shift.
+    let (_, eased) = app.pool.job_for(Some((ma, crate::store::WorkerName::parse("slow-cpu").unwrap())), bombyx_wallet::http::now() + 600).unwrap();
+    assert!(eased > SHIFT, "authenticated /v1/job must register slow miner for vardiff easing, got {eased}");
+
+    // Unauthenticated GET /v1/job for another worker must NOT register or ease it.
+    let mk2 = Keypair::from_seed(&[96u8; 32]);
+    let ma2 = address_of(&mk2);
+    let r2 = bombyx_wallet::http::http(
+        Endpoint::Plain(addr),
+        "GET",
+        &format!("/v1/job?address={}&worker=unauth-rig", ma2.to_text(app.pool.net)),
+        &[],
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r2.status, 200);
+    let (_, ro_shift) = app.pool.job_for_readonly(Some((ma2, crate::store::WorkerName::parse("unauth-rig").unwrap())), bombyx_wallet::http::now() + 600).unwrap();
+    assert_eq!(ro_shift, SHIFT, "unauthenticated /v1/job must stay read-only");
+
+    // Small-surplus payout (e.g. 0.02 BOMX surplus over owed amount, far below worst-case 1 MiB fee reserve)
+    // must build a valid payout batch instead of falsely returning Ok(None).
+    let pk = pool_key();
+    let pool_addr = address_of(&pk);
+    let reg = std::collections::HashSet::from([pool_addr]);
+    let owed = Amount::from_atoms(100_000_000).unwrap(); // 1.00 BOMX
+    let coin_val = Amount::from_atoms(102_000_000).unwrap(); // only 0.02 BOMX surplus
+    let coins = vec![(OutPoint { txid: bombyx_primitives::Hash48([0x44; 48]), index: 0 }, TxOut::pay(coin_val, pool_addr))];
+    let batch = crate::payout::build_batch(&chain, &pk, &reg, pool_addr, coins, &[(ma, owed)], Amount::from_atoms(1_000_000).unwrap())
+        .unwrap()
+        .expect("small-surplus hot wallet must still build a payout batch");
+    assert_eq!(batch.pays, vec![(ma, owed)]);
+    assert!(batch.fee.atoms() < 2_000_000);
+
+    drop(rt);
+    drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

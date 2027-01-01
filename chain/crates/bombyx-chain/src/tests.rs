@@ -512,15 +512,30 @@ fn reorg_cannot_cross_the_final_block() {
     assert_eq!(c.accept_mined(&gside, &gcert, NOW), Err(ChainError::NotAfterFinal));
     assert!(c.mined(&gside.id()).unwrap().is_none());
 
-    // Even before finality activates (final_height == 0), a genesis-parent mined block far behind tip is rejected.
-    let pre = chain();
+    // Even before finality activates (final_height == 0), a genesis-parent mined block behind final_depth is rejected,
+    // while a legitimate pre-finality fork within final_depth (e.g. lag 70 < 100) is still accepted.
+    let mut pre_p = params();
+    pre_p.ledger.epoch_len = 50;
+    pre_p.ledger.final_depth = 100;
+    pre_p.coinbase_maturity = 400;
+    let pre = chain_with(pre_p);
     for _ in 0..70 {
         extend(&pre, &m, vec![]);
     }
     assert_eq!(pre.final_block().unwrap().1.mining_height, 0);
     let pgen_m = pre.mined_at(0).unwrap().unwrap().0;
     let pgen_t = pre.active_id(0).unwrap().unwrap();
-    let (mut ph, pcb) = pre.mined_template(&pgen_t, &pgen_m, addr(&kp(4)), voter().public_key().key_id(), mined_time(&pre, 1)).unwrap();
+    let (mut ph_ok, pcb_ok) = pre.mined_template(&pgen_t, &pgen_m, addr(&kp(4)), voter().public_key().key_id(), mined_time(&pre, 1) + 1).unwrap();
+    let pcert_ok = DevHashWork::mine(&mut ph_ok, 0, u64::MAX).unwrap();
+    let pside_ok = MEntry { header: ph_ok, coinbase: pcb_ok, vote_pk: voter().public_key().clone() };
+    assert_eq!(pre.accept_mined(&pside_ok, &pcert_ok, NOW), Ok(MinedOutcome::Accepted));
+
+    // Advance past final_depth (height 102 -> final_block advances past genesis): genesis-parent is now rejected.
+    for _ in 70..102 {
+        extend(&pre, &m, vec![]);
+    }
+    assert!(pre.final_block().unwrap().1.mining_height > 0);
+    let (mut ph, pcb) = pre.mined_template(&pgen_t, &pgen_m, addr(&kp(4)), voter().public_key().key_id(), mined_time(&pre, 1) + 2).unwrap();
     let pcert = DevHashWork::mine(&mut ph, 0, u64::MAX).unwrap();
     let pside = MEntry { header: ph, coinbase: pcb, vote_pk: voter().public_key().clone() };
     assert_eq!(pre.accept_mined(&pside, &pcert, NOW), Err(ChainError::NotAfterFinal));
@@ -1299,28 +1314,58 @@ fn attacker_side_block_flood_does_not_block_honest_reorg() {
     }
     let before_tip = c.tip().unwrap();
 
-    // Attacker floods empty side blocks on its committee primary slots until its per-key cap rejects further side blocks.
+    // Attacker floods empty side blocks on its committee primary slots:
+    // 1) Non-linear branching spam (siblings off the same parent) hits MAX_EMPTY_SIDE_PER_KEY = 64.
+    // 2) Linear stale-work empty run (entry.work < tip.work) hits max_stale_work_run (360 on devnet).
     let attacker_key = attacker.public_key().key_id();
-    let mut attacker_cur = fork_pos;
-    let mut capped = false;
+    let mut next_slot = fork_pos.slot;
+    let mut branch_capped = false;
     for _ in 0..70 {
-        let mut next_slot = attacker_cur.slot + 1;
-        while !c.leader_keys(&attacker_cur.id, next_slot, &[]).unwrap().contains(&attacker_key) {
+        next_slot += 1;
+        while !c.leader_keys(&fork_pos.id, next_slot, &[]).unwrap().contains(&attacker_key) {
             next_slot += 1;
         }
-        let sb = sign(raw_t(&c, &attacker_cur, next_slot, vec![], vec![]), &attacker);
+        let sb = sign(raw_t(&c, &fork_pos, next_slot, vec![], vec![]), &attacker);
+        match c.accept_tblock(&sb, NOW) {
+            Ok(AcceptOutcome::SideChain) => {}
+            Err(ChainError::NotAfterFinal) => {
+                branch_capped = true;
+                break;
+            }
+            other => panic!("unexpected attacker branching side block outcome: {other:?}"),
+        }
+    }
+    assert!(branch_capped, "attacker branching spam must hit its per-key 64-block cap");
+
+    // Linear stale-work empty run also hits its bounded cap (360 on devnet).
+    // Start linear chain from the first accepted side block off fork_pos.
+    let first_slot = {
+        let mut s = fork_pos.slot + 1;
+        while !c.leader_keys(&fork_pos.id, s, &[]).unwrap().contains(&attacker_key) {
+            s += 1;
+        }
+        s
+    };
+    let mut attacker_cur = advance(&fork_pos, &sign(raw_t(&c, &fork_pos, first_slot, vec![], vec![]), &attacker));
+    let mut linear_capped = false;
+    for _ in 0..400 {
+        let mut s = attacker_cur.slot + 1;
+        while !c.leader_keys(&attacker_cur.id, s, &[]).unwrap().contains(&attacker_key) {
+            s += 1;
+        }
+        let sb = sign(raw_t(&c, &attacker_cur, s, vec![], vec![]), &attacker);
         match c.accept_tblock(&sb, NOW) {
             Ok(AcceptOutcome::SideChain) => {
                 attacker_cur = advance(&attacker_cur, &sb);
             }
             Err(ChainError::NotAfterFinal) => {
-                capped = true;
+                linear_capped = true;
                 break;
             }
-            other => panic!("unexpected attacker side block outcome: {other:?}"),
+            other => panic!("unexpected attacker linear side block outcome: {other:?}"),
         }
     }
-    assert!(capped, "attacker must hit its per-key side block cap");
+    assert!(linear_capped, "attacker linear stale-work empty run must hit its bounded cap");
 
     // Honest leader builds a competing 3-mined-block branch from the exact same fork point;
     // the first two blocks are lower-ranked (SideChain), and the third must trigger a clean reorg.
@@ -1397,4 +1442,114 @@ fn deep_single_producer_fork_reorgs_past_side_cap() {
         assert_eq!(c.tip().unwrap().0, pos_b.id);
         assert_eq!(c.tip().unwrap().1.ledger_height, fork_pos.lh + depth + 1);
     }
+}
+
+#[test]
+fn deep_fork_side_caps_locator_and_mined_difficulty_liveness() {
+    use crate::testkit::sign;
+    let p = committee_params();
+    let c = chain_with(p.clone());
+    let prod_a = bombyx_crypto::VoteKeypair::from_seed(&[0xF1; 32]);
+    let prod_b = bombyx_crypto::VoteKeypair::from_seed(&[0xF2; 32]);
+
+    for h in 1..=6u64 {
+        let pos = tip_pos(&c);
+        let k = if h % 2 == 0 { &prod_a } else { &prod_b };
+        let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, k);
+        let s = slot_after(&pos, std::slice::from_ref(&m));
+        let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), k);
+        c.accept_tblock(&b, NOW).unwrap();
+    }
+    let fork_pos = tip_pos(&c);
+
+    // Active branch A advances 1 mined block + 10 empty blocks.
+    let m_a = mine_m_at(&c, &fork_pos.id, &fork_pos.last_m, &addr(&kp(2)), 0, &prod_a);
+    let s_a = slot_after(&fork_pos, std::slice::from_ref(&m_a));
+    let b_a0 = sign(raw_t(&c, &fork_pos, s_a, vec![m_a], vec![]), &prod_a);
+    c.accept_tblock(&b_a0, NOW).unwrap();
+    let key_a = prod_a.public_key().key_id();
+    let mut pos_a = advance(&fork_pos, &b_a0);
+    for _ in 0..10 {
+        let mut s = pos_a.slot + 1;
+        while !c.leader_keys(&pos_a.id, s, &[]).unwrap().contains(&key_a) {
+            s += 1;
+        }
+        let b = sign(raw_t(&c, &pos_a, s, vec![], vec![]), &prod_a);
+        c.accept_tblock(&b, NOW).unwrap();
+        pos_a = advance(&pos_a, &b);
+    }
+
+    // Earlier unrelated short side fork F1 from prod_b (high ledger_height) must NOT poison later fork F2.
+    let key_b = prod_b.public_key().key_id();
+    let mut pos_f1 = pos_a;
+    for _ in 0..5 {
+        let mut s = pos_f1.slot + 1;
+        while !c.leader_keys(&pos_f1.id, s, &[]).unwrap().contains(&key_b) {
+            s += 1;
+        }
+        let b = sign(raw_t(&c, &pos_f1, s, vec![], vec![]), &prod_b);
+        c.accept_tblock(&b, NOW).unwrap();
+        pos_f1 = advance(&pos_f1, &b);
+    }
+    // Wait: F1 extends pos_a so it becomes tip; advance prod_a past F1 so F1 is an active chain and build F2 off fork_pos.
+    let mut pos_f2 = fork_pos;
+    // Competing honest branch F2 starts at lower work with 80 empty blocks (> MAX_EMPTY_SIDE_PER_KEY=64),
+    // then mines 2 blocks to overtake active work and reorg cleanly.
+    for _ in 0..80 {
+        let mut s = pos_f2.slot + 1;
+        while !c.leader_keys(&pos_f2.id, s, &[]).unwrap().contains(&key_b) {
+            s += 1;
+        }
+        let b = sign(raw_t(&c, &pos_f2, s, vec![], vec![]), &prod_b);
+        assert_eq!(c.accept_tblock(&b, NOW).unwrap(), AcceptOutcome::SideChain);
+        pos_f2 = advance(&pos_f2, &b);
+    }
+
+    // Chain::locator_from on a deep SideChain tip must start at that side tip and step back to fork_pos and genesis.
+    let loc = c.locator_from(&pos_f2.id).unwrap();
+    assert_eq!(loc.first(), Some(&pos_f2.id));
+    assert!(loc.contains(&c.active_id(0).unwrap().unwrap()));
+
+    // Now F2 mines 2 blocks and cleanly overtakes active branch.
+    for step in 0..2 {
+        let m = mine_m_at(&c, &pos_f2.id, &pos_f2.last_m, &addr(&kp(3)), 20 + step, &prod_b);
+        let s = slot_after(&pos_f2, std::slice::from_ref(&m)) + p.ledger.backup_after_slots;
+        let b = sign(raw_t(&c, &pos_f2, s, vec![m], vec![]), &prod_b);
+        let out = c.accept_tblock(&b, NOW).unwrap();
+        pos_f2 = advance(&pos_f2, &b);
+        if step == 1 {
+            assert!(matches!(out, AcceptOutcome::NewTip { .. }), "expected reorg, got {out:?}");
+        }
+    }
+    assert_eq!(c.tip().unwrap().0, pos_f2.id);
+
+    // Mined-block difficulty guard: a single-step >64x ASERT collapse via huge timestamp jump on a side parent
+    // must be rejected (DoS protection), while a normal-timestamp fork block off the same parent is accepted.
+    let mut dp = params();
+    dp.asert.half_life_secs = 60;
+    dp.genesis_target = bombyx_primitives::round_to_compact(dp.asert.pow_limit >> 10);
+    dp.max_future_secs = 10_000;
+    let dc = chain_with(dp);
+    for _ in 0..5 {
+        extend(&dc, &addr(&kp(2)), vec![]);
+    }
+    let fork_m = dc.mined_at(2).unwrap().unwrap().0;
+    let fork_t = dc.active_id(2).unwrap().unwrap();
+    let base_ts = mined_time(&dc, 3);
+    // Normal timestamp fork block is accepted.
+    let (mut ok_h, ok_cb) = dc.mined_template(&fork_t, &fork_m, addr(&kp(4)), voter().public_key().key_id(), base_ts + 5).unwrap();
+    let ok_cert = DevHashWork::mine(&mut ok_h, 0, u64::MAX).unwrap();
+    let ok_m = MEntry { header: ok_h, coinbase: ok_cb, vote_pk: voter().public_key().clone() };
+    assert_eq!(dc.accept_mined(&ok_m, &ok_cert, NOW), Ok(MinedOutcome::Accepted));
+    // Extreme >64x single-step ASERT collapse (+700s with 60s half_life = >1000x easier than parent) is rejected.
+    // next_target_for uses parent.timestamp, so we first accept one block with +700s timestamp and then its child
+    // sees >64x collapsed target compared to parent -> rejected by the 64x parent-vs-child guard.
+    let (mut jump_h, jump_cb) = dc.mined_template(&fork_t, &fork_m, addr(&kp(4)), voter().public_key().key_id(), base_ts + 700).unwrap();
+    let jump_cert = DevHashWork::mine(&mut jump_h, 0, u64::MAX).unwrap();
+    let jump_m = MEntry { header: jump_h, coinbase: jump_cb, vote_pk: voter().public_key().clone() };
+    assert_eq!(dc.accept_mined(&jump_m, &jump_cert, NOW), Ok(MinedOutcome::Accepted));
+    let (mut col_h, col_cb) = dc.mined_template(&fork_t, &jump_m.id(), addr(&kp(4)), voter().public_key().key_id(), base_ts + 705).unwrap();
+    let col_cert = DevHashWork::mine(&mut col_h, 0, u64::MAX).unwrap();
+    let col_m = MEntry { header: col_h, coinbase: col_cb, vote_pk: voter().public_key().clone() };
+    assert_eq!(dc.accept_mined(&col_m, &col_cert, NOW), Err(ChainError::NotAfterFinal));
 }

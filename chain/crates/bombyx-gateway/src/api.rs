@@ -105,7 +105,7 @@ pub fn router(app: Arc<App>) -> Router {
     let limit = body_limit(&app.store);
     let small_limit = DefaultBodyLimit::max(64 << 10);
     let proposal_limit = DefaultBodyLimit::max(256 << 10);
-    let manifest_limit = DefaultBodyLimit::max(rules::MAX_TOKENIZER_BYTES + (256 << 10));
+    let manifest_limit = DefaultBodyLimit::max(rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10));
     let small = Router::new()
         .route("/v1/info", get(info))
         .route("/v1/models/{m}/manifest", get(model_manifest))
@@ -950,7 +950,11 @@ async fn delete_proposal(State(app): State<Arc<App>>, Path(o): Path<String>, m: 
     run(app, m, u, h, body, move |app, who, _, _| {
         let (order, p, is_customer) = proposal_for(app, &o, &who)?;
         if is_customer && p.accepted.is_some() {
-            return Err(ApiError(StatusCode::CONFLICT, "cannot delete an already-accepted proposal".into()));
+            let already_open = app.store.order(&order).map_err(bad)?.is_some()
+                || app.chain.order(&order).ok().is_some_and(|(_, escrow, _)| escrow.is_some());
+            if !already_open {
+                return Err(ApiError(StatusCode::CONFLICT, "cannot delete an already-accepted proposal".into()));
+            }
         }
         app.store.drop_proposal(&order).map_err(bad)?;
         Ok(json_resp(json!({ "order": order.to_string() })))

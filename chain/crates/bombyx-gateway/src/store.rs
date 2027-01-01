@@ -454,6 +454,18 @@ impl Store {
         let hash = model.meter.hash();
         let name = model.meter.name().to_string();
         if !is_new {
+            // Refresh registration timestamp in memory and on disk so active re-registration resets TTL across restarts.
+            self.write(|txn| {
+                let _ = self.gw.insert_community(owner, std::sync::Arc::clone(&model), now)?;
+                if let Some(raw) = Self::get(txn, MANIFESTS, hash.as_bytes())? {
+                    let mut sm = StoredManifest::decode(&raw)?;
+                    if sm.owner == owner && now > sm.registered_at {
+                        sm.registered_at = now;
+                        Self::put(txn, MANIFESTS, hash.as_bytes(), &sm.encode())?;
+                    }
+                }
+                Ok(())
+            })?;
             return Ok((hash, name, false));
         }
         let tok_blob = self.put_blob(&tok)?;
@@ -493,6 +505,15 @@ impl Store {
     }
 
     pub fn prune_community_manifests(&self, now: u64, ttl_secs: u64) -> Result<usize> {
+        self.prune_community_manifests_except(now, ttl_secs, &std::collections::HashSet::new())
+    }
+
+    pub fn prune_community_manifests_except(
+        &self,
+        now: u64,
+        ttl_secs: u64,
+        active_live: &std::collections::HashSet<Hash48>,
+    ) -> Result<usize> {
         let candidates = self.gw.expired_community(now, ttl_secs);
         if candidates.is_empty() {
             return Ok(0);
@@ -500,11 +521,11 @@ impl Store {
         let cutoff = now.saturating_sub(ttl_secs);
         let used: std::collections::HashSet<Hash48> = {
             let txn = self.db.begin_read().map_err(se)?;
-            let mut active = std::collections::HashSet::new();
+            let mut active = active_live.clone();
             for item in txn.open_table(BATCHES).map_err(se)?.iter().map_err(se)? {
                 let (k, v) = item.map_err(se)?;
                 let br = BatchRecord::decode(v.value())?;
-                if candidates.contains(&br.manifest) {
+                if candidates.contains(&br.manifest) && !active.contains(&br.manifest) {
                     let order = hash_at(k.value(), 0)?;
                     let seq = seq_of(k.value())?;
                     let last = self.events(&order, seq)?.last().map_or(0, |e| e.time);
@@ -733,6 +754,9 @@ impl Store {
             };
             Self::put(txn, ORDERS, order.as_bytes(), &rec.encode())?;
             Self::index_order(txn, &order, &rec)?;
+            if let Some(p) = Self::proposal_w(txn, &order)? {
+                Self::drop_proposal_w(txn, &order, &p)?;
+            }
             Self::put(txn, PROVIDER_TODO, &todo_key(&rec.provider, &order), &b.seq.to_be_bytes())?;
             let br = BatchRecord { auth: canon, manifest: *manifest, input: input_blob, result: None, receipt: None, ruling: None, forbid_plain };
             Self::put(txn, BATCHES, &batch_key(&order, b.seq), &br.encode())?;
@@ -937,13 +961,17 @@ impl Store {
                 .unwrap_or_default();
             let mut total = 0usize;
             let mut customer_total = 0usize;
-            let mut expired_global = Vec::new();
+            let mut stale_global = Vec::new();
+            const ACCEPTED_HANDOFF_TTL_SECS: u64 = 900;
             for item in txn.open_table(PROPOSALS).map_err(se)?.iter().map_err(se)? {
                 let (k, v) = item.map_err(se)?;
+                let oid = hash_at(k.value(), 0)?;
                 let p = Proposal::decode(v.value())?;
-                if p.expired(now) {
-                    if expired_global.len() < 64 {
-                        expired_global.push((hash_at(k.value(), 0)?, p));
+                let opened = Self::order_w(txn, &oid)?.is_some();
+                let accepted_stale = p.accepted.is_some() && now >= p.created.saturating_add(ACCEPTED_HANDOFF_TTL_SECS);
+                if p.expired(now) || opened || accepted_stale {
+                    if stale_global.len() < 128 {
+                        stale_global.push((oid, p));
                     }
                     continue;
                 }
@@ -957,10 +985,8 @@ impl Store {
                     }
                 }
             }
-            if total >= MAX_PROPOSALS_TOTAL || customer_total >= MAX_PROPOSALS_PER_CUSTOMER {
-                for (o, p) in &expired_global {
-                    Self::drop_proposal_w(txn, o, p)?;
-                }
+            for (o, p) in &stale_global {
+                Self::drop_proposal_w(txn, o, p)?;
             }
             if customer_total >= MAX_PROPOSALS_PER_CUSTOMER {
                 return Err(format!("at most {MAX_PROPOSALS_PER_CUSTOMER} active proposals per customer"));
@@ -1436,9 +1462,13 @@ mod tests {
         assert!(s.inbox(&p, late).unwrap().is_empty());
         s.submit_proposal(&o2, c, p, "e3", late).unwrap();
         assert_eq!(s.inbox(&p, late).unwrap()[0].1.draft, "e3");
-        assert_eq!(s.sweep_proposals(late).unwrap(), 1);
+        // submit_proposal proactively pruned the expired accepted proposal `o`.
         assert!(s.proposal(&o).unwrap().is_none());
         assert!(s.proposal(&o2).unwrap().is_some());
+        assert_eq!(s.sweep_proposals(late + PROPOSAL_TTL_SECS).unwrap(), 1);
+        assert!(s.proposal(&o2).unwrap().is_none());
+        // Re-submit o2 so the per-customer cap loop below has 1 existing slot.
+        s.submit_proposal(&o2, c, p, "e3", late).unwrap();
         let id = |i: u64| {
             let mut h = [9u8; 48];
             h[..8].copy_from_slice(&i.to_be_bytes());
@@ -1568,5 +1598,58 @@ mod tests {
         let stored = s.submit_result(&o, 1, all_err.as_bytes(), 10, 2).unwrap();
         assert!(stored.avail.is_empty(), "all-error zero-cost result must not issue a signed avail");
         assert_eq!(s.provider_metrics(&t.prov).unwrap().delivered, 0);
+    }
+
+    #[test]
+    fn live_community_manifest_survives_ttl_and_opened_proposals_do_not_exhaust_slots() {
+        let t = setup();
+        let dir = TmpDir::new("liveness-gw");
+        let gw = Gateway::new(ChainId::from_network("devnet"), kp(4), vec![toy_model()], Limits::default())
+            .unwrap()
+            .with_provider_manifests(true);
+        let s = Store::open(&dir.0, gw).unwrap();
+
+        // 1) Live-advertised community manifest survives TTL pruning, while dead unadvertised one is pruned.
+        let tok = toy_model().file.clone();
+        let mut live_v: serde_json::Value = serde_json::from_slice(&toy_model().manifest).unwrap();
+        live_v["name"] = serde_json::json!("toy-live");
+        let mut dead_v = live_v.clone();
+        dead_v["name"] = serde_json::json!("toy-dead");
+        let live_json = serde_json::to_vec(&live_v).unwrap();
+        let dead_json = serde_json::to_vec(&dead_v).unwrap();
+        let (live_id, _, is_new1) = s.register_manifest(t.prov, &live_json, Some(&tok), 100).unwrap();
+        let (dead_id, _, is_new2) = s.register_manifest(t.prov, &dead_json, Some(&tok), 100).unwrap();
+        assert!(is_new1 && is_new2);
+        let mut live_set = std::collections::HashSet::new();
+        live_set.insert(live_id);
+        let pruned = s.prune_community_manifests_except(100 + 30 * 86_400 + 10, 30 * 86_400, &live_set).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(s.gw.model(&live_id).is_ok(), "live-advertised community manifest must survive TTL");
+        assert!(s.gw.model(&dead_id).is_err(), "unadvertised expired community manifest must be pruned");
+
+        // Owner re-registration refreshes TTL across restarts.
+        let (_, _, is_new3) = s.register_manifest(t.prov, &live_json, None, 100 + 25 * 86_400).unwrap();
+        assert!(!is_new3);
+        let pruned_after_refresh = s.prune_community_manifests(100 + 30 * 86_400 + 10, 30 * 86_400).unwrap();
+        assert_eq!(pruned_after_refresh, 0, "refreshed community manifest must not expire at old TTL");
+
+        // 2) Sequential accepted+opened orders clean up their proposals on submit_batch, so >32 orders never hit MAX_INBOX_PER_CUSTOMER.
+        let inp_v = input();
+        let inp = inp_v.as_slice();
+        let cust_addr = addr(&t.cust);
+        for i in 0..(MAX_INBOX_PER_CUSTOMER + 8) {
+            let mut oid = [0u8; 48];
+            oid[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let oid = Hash48(oid);
+            s.submit_proposal(&oid, cust_addr, t.prov, "draft", 1000).unwrap();
+            s.accept_proposal(&oid, "accepted", 1001).unwrap();
+            let mut e = t.e;
+            e.order_id = oid;
+            let ic = input_commitment(&t.m, &oid, 1, inp);
+            let req = AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 100, input: ic };
+            let f = sign(&t.gw.chain, &t.cust, oid, req).unwrap();
+            s.submit_batch(&e, 10, &f, &t.m, inp, false, 1002).unwrap();
+            assert!(s.proposal(&oid).unwrap().is_none(), "submit_batch must clear opened proposal {i}");
+        }
     }
 }

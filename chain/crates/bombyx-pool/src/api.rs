@@ -59,6 +59,7 @@ pub struct App {
     by_ip: Limiter<IpAddr>,
     web_by_ip: Limiter<IpAddr>,
     job_by_ip: IpRateLimiter,
+    native_job_by_ip: Limiter<IpAddr>,
     read_by_ip: IpRateLimiter,
     read_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
@@ -84,6 +85,7 @@ impl App {
             by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
             web_by_ip: Limiter::new(wl.rate, wl.burst),
             job_by_ip: IpRateLimiter::new(120, 60),
+            native_job_by_ip: Limiter::new(l.rate.saturating_mul(IP_FACTOR), l.burst.saturating_mul(IP_FACTOR)),
             read_by_ip: IpRateLimiter::new(120, 60),
             read_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             by_miner: Limiter::new(l.rate, l.burst),
@@ -333,18 +335,36 @@ async fn public_job(State(app): State<Arc<App>>, req: Request<Body>) -> Response
 async fn job(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (parts, _) = req.into_parts();
     if let Some(ip) = web_client_ip(&parts)
-        && !app.job_by_ip.allow(ip)
+        && !app.native_job_by_ip.allow(&ip)
     {
         app.rate_limited.fetch_add(1, Ordering::Relaxed);
         return fail(StatusCode::TOO_MANY_REQUESTS, "too many job requests from this IP");
     }
-    let uri = parts.uri;
     blocking(move || {
-        let who = match job_params(uri.query(), app.pool.net) {
-            Ok(v) => v,
-            Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+        let t = now();
+        let has_auth = parts.headers.contains_key("x-bombyx-auth");
+        let res = if has_auth {
+            let worker = match worker_of(parts.uri.query()) {
+                Ok(w) => w,
+                Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+            };
+            let path = parts.uri.path_and_query().map_or("/v1/job", |p| p.as_str());
+            let get = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
+            let p = &app.pool;
+            let pending = match app.replay.verify(&p.chain, &p.cfg.address, "GET", path, b"", get, t) {
+                Ok(w) => w,
+                Err(AuthError::Unauthorized(m)) => return fail(StatusCode::UNAUTHORIZED, m),
+                Err(AuthError::Busy(m)) => return fail(StatusCode::SERVICE_UNAVAILABLE, m),
+            };
+            app.pool.job_for(Some((pending.who, worker)), t)
+        } else {
+            let who = match job_params(parts.uri.query(), app.pool.net) {
+                Ok(v) => v,
+                Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+            };
+            app.pool.job_for_readonly(who, t)
         };
-        match app.pool.job_for_readonly(who, now()) {
+        match res {
             Ok((j, shift)) => ok(&json!({
                 "id": j.id().to_string(),
                 "height": j.header.height,

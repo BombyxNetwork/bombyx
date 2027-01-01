@@ -570,20 +570,29 @@ fn heartbeat(conn: &Conn, workers: u32, idle: u32, models: &[Served], supports_f
 
 pub fn register_manifest(conn: &Conn, manifest_path: &Path, tokenizer_path: Option<&Path>) -> Result<(Hash48, String, bool)> {
     let bytes = std::fs::read(manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
-    let parsed = crate::pricing::Manifest::parse(&bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let (name_preview, tok_sha) = if crate::pricing::retrieval::is_embedding_manifest(&bytes) {
+        let m = crate::pricing::retrieval::EmbeddingManifest::parse(&bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        (m.name, m.tokenizer_sha256)
+    } else if crate::pricing::retrieval::is_rerank_manifest(&bytes) {
+        let m = crate::pricing::retrieval::RerankManifest::parse(&bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        (m.name, m.tokenizer_sha256)
+    } else {
+        let m = crate::pricing::Manifest::parse(&bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        (m.name, m.tokenizer_sha256)
+    };
     let manifest_str = std::str::from_utf8(&bytes).map_err(|_| "manifest must be utf-8")?;
     let c = connect(conn)?;
     let info = c.call("GET", "/v1/info", b"")?.json()?;
     let known_tok = info["models"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|m| m["tokenizer_sha256"].as_str() == Some(parsed.tokenizer_sha256.as_str())));
+        .is_some_and(|a| a.iter().any(|m| m["tokenizer_sha256"].as_str() == Some(tok_sha.as_str())));
     let mut body = json!({ "manifest": manifest_str });
     let tok_path = tokenizer_path.map(Path::to_path_buf).or_else(|| {
         let p = manifest_path.parent()?.join("tokenizer.json");
         p.exists().then_some(p)
     });
     if !known_tok {
-        let tp = tok_path.ok_or_else(|| format!("tokenizer.json is required for {} (gateway does not have tokenizer_sha256 {})", parsed.name, parsed.tokenizer_sha256))?;
+        let tp = tok_path.ok_or_else(|| format!("tokenizer.json is required for {} (gateway does not have tokenizer_sha256 {})", name_preview, tok_sha))?;
         let tok_text = std::fs::read_to_string(&tp).map_err(|e| format!("read {}: {e}", tp.display()))?;
         body["tokenizer"] = json!(tok_text);
     }

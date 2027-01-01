@@ -620,7 +620,7 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
         accounts.push(bombyx_tx::AccountMeta { id, writable });
     }
     let data = p.bytes(2)?;
-    const MAX_RPC_SIM_GAS: u64 = 50_000_000;
+    const MAX_RPC_SIM_GAS: u64 = 250_000_000;
     let raw_gas = p.req_u64(3)?;
     if raw_gas > svc.node.params().max_block_gas {
         return Err(RpcError::params("gas exceeds block limit"));

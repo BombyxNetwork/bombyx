@@ -103,6 +103,14 @@ const UNAUTH_DRAIN_BYTES: usize = 8192;
 const UNAUTH_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BATCH_RESPONSE_BYTES: usize = 16 << 20;
+const MAX_SINGLE_RESPONSE_BYTES: usize = 64 << 20;
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
 
 struct PerIpGuard {
     ip: IpAddr,
@@ -169,7 +177,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>
         if !cfg.allows(peer.ip()) {
             continue;
         }
-        let ip_guard = if peer.ip().to_canonical().is_loopback() {
+        let ip_guard = if is_private_ip(peer.ip()) {
             None
         } else {
             match try_acquire_ip(&per_ip, peer.ip(), max_per_ip) {
@@ -291,9 +299,11 @@ async fn http_rpc(State(ctx): State<Ctx>, Extension(slot): Extension<Slot>, head
     };
     match handle_blocking(ctx, bytes.to_vec(), slot).await {
         Some(v) => {
+            let cap = if v.is_array() { MAX_BATCH_RESPONSE_BYTES } else { MAX_SINGLE_RESPONSE_BYTES };
             let s = v.to_string();
-            if s.len() > MAX_BATCH_RESPONSE_BYTES {
-                let err = response(Value::Null, Err(RpcError::invalid_request("response exceeds size limit")));
+            if s.len() > cap {
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                let err = response(id, Err(RpcError::invalid_request("response exceeds size limit")));
                 return ([(header::CONTENT_TYPE, "application/json")], err.to_string()).into_response();
             }
             ([(header::CONTENT_TYPE, "application/json")], s).into_response()

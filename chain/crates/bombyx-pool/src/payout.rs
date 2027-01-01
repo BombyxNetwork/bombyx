@@ -219,11 +219,18 @@ pub fn build_batch(
     min: Amount,
 ) -> Result<Option<Batch>> {
     coins.sort_by(|a, b| b.1.value.cmp(&a.1.value).then(a.0.cmp(&b.0)));
-    let fee_bound = Amount::from_atoms((MAX_TX_BYTES as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
     let mut limit = coins.len().min(MAX_INPUTS);
     loop {
         let used = &coins[..limit];
         let total = used.iter().try_fold(Amount::ZERO, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+        // Size-aware upper bound for `limit` inputs + `due.len() + 1` outputs so small-surplus hot wallets
+        // are never falsely marked insolvent by a worst-case 1 MiB fee reserve.
+        let est_bytes = limit
+            .saturating_mul(5_500)
+            .saturating_add(due.len().saturating_add(1).saturating_mul(41))
+            .saturating_add(256)
+            .min(MAX_TX_BYTES);
+        let fee_bound = Amount::from_atoms((est_bytes as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
         let pays = fill(due, total.checked_sub(fee_bound).unwrap_or(Amount::ZERO), min);
         if pays.is_empty() {
             if limit == coins.len() {

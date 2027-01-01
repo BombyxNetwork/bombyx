@@ -601,3 +601,32 @@ fn fake_compact_block_does_not_block_honest_compact() {
     honest.send(&Message::Compact(honest_compact.encode())).unwrap();
     wait("victim accepted honest compact despite evil parked copy", || n.info().unwrap().tip == id);
 }
+
+#[test]
+fn stale_compact_not_after_final_does_not_ban_honest_peer() {
+    let mut p = params();
+    p.genesis_timestamp = unix() - 4_000;
+    p.ledger.final_depth = 3;
+    p.coinbase_maturity = 9;
+    let src = Src::new(p);
+    for _ in 0..8 {
+        src.extend(&addr(&kp(9)), vec![]);
+    }
+    let below_final = src.c.active_id(3).unwrap().unwrap();
+    let stale_side = bombyx_chain::testkit::side_branch(&src.c, &below_final, 1, &addr(&kp(8)));
+    let stale_compact = bombyx_consensus::CompactTBlock::of(&stale_side[0]);
+
+    let n = node(src.replay(), vec![]);
+    let mut honest = Raw::to(&n);
+    wait("honest peer connected", || n.info().unwrap().peers == 1);
+
+    // Sending a compact block anchored behind final (e.g. during a finality race) must be
+    // silently discarded and MUST NOT ban or disconnect the honest peer.
+    honest.send(&Message::Compact(stale_compact.encode())).unwrap();
+    let next = src.empty_t();
+    let next_id = next.id();
+    honest.send(&Message::Compact(bombyx_consensus::CompactTBlock::of(&next).encode())).unwrap();
+    wait("honest peer stays connected and delivers next block", || n.info().unwrap().tip == next_id);
+    assert!(n.banned().is_empty(), "stale NotAfterFinal compact must not ban peer");
+    assert_eq!(n.info().unwrap().peers, 1);
+}

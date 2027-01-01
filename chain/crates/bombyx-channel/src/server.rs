@@ -38,8 +38,8 @@ impl ServerConfig {
             handshake_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(120),
             max_lifetime: Duration::from_secs(600),
-            handshake_rate: 4,
-            handshake_burst: 16,
+            handshake_rate: 40,
+            handshake_burst: 160,
             max_handshakes: 64,
         }
     }
@@ -214,7 +214,7 @@ async fn connection(
     r.map_err(|e| ChannelError::Io(e.to_string()))
 }
 
-const DEFAULT_MAX_CONNS_PER_IP: usize = 8;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
 
 struct PerIpGuard {
     key: u128,
