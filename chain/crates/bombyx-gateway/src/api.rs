@@ -90,7 +90,7 @@ impl App {
             public_model: IpRateLimiter::new(10, 10),
             // 2,400 req/min == 40 req/s (burst 80) per remote IP /64 on the channel router.
             channel_rate: IpRateLimiter::new(2_400, 80),
-            large_body_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            large_body_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             large_body_by_ip: std::sync::Mutex::default(),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
@@ -165,8 +165,8 @@ async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, nex
 }
 
 async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
-    const MAX_LARGE_BODY_PER_IP: usize = 2;
-    const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX_LARGE_BODY_PER_IP: usize = 1;
+    const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
     if req.method() == Method::GET {
         return next.run(req).await;
     }
@@ -196,11 +196,24 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     if !time_ok || !nonce_ok || !auth_ok {
         return ApiError(StatusCode::UNAUTHORIZED, "missing or malformed auth headers".into()).into_response();
     }
-    if let Some(rest) = path.strip_prefix("/v1/orders/")
-        && let Some(oid_str) = rest.split('/').next()
-        && parse_hash(oid_str).is_err()
-    {
-        return bad("invalid order id").into_response();
+    if let Some(rest) = path.strip_prefix("/v1/orders/") {
+        let mut segs = rest.split('/');
+        let oid_str = segs.next().unwrap_or("");
+        let Ok(order) = parse_hash(oid_str) else {
+            return bad("invalid order id").into_response();
+        };
+        // Result uploads must reference an already-accepted batch in the store before acquiring a body slot.
+        if segs.next() == Some("batches")
+            && let Some(seq_str) = segs.next()
+            && segs.next() == Some("result")
+        {
+            let Ok(seq) = seq_str.parse::<u64>() else {
+                return bad("invalid batch seq").into_response();
+            };
+            if app.store.batch(&order, seq).ok().flatten().is_none() {
+                return not_found(format!("no batch {seq} for order {order}")).into_response();
+            }
+        }
     }
     struct IpUploadGuard {
         app: Arc<App>,

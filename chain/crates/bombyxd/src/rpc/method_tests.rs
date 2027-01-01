@@ -379,7 +379,7 @@ fn methods_end_to_end() {
     let sim = ok(&s, "simulatecall", json!({"program": "0".repeat(64), "accounts": [], "data_hex": "", "gas": 100_000}));
     assert_eq!(
         keys(&sim),
-        set(&["tip", "height", "ok", "gas_used", "exit_code", "error", "return_hex", "logs_hex", "log_programs", "appended", "changed_accounts"])
+        set(&["tip", "height", "ok", "gas_used", "exit_code", "error", "return_hex", "logs_hex", "log_programs", "withdrawals", "appended", "changed_accounts"])
     );
     let at = ok(&s, "getblockheader", json!([sim["tip"]]));
     assert_eq!(sim["height"].as_u64(), Some(at["height"].as_u64().unwrap() + 1));

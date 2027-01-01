@@ -609,7 +609,7 @@ impl Core {
         let cands: Vec<EvictCand> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.kind == PeerKind::Inbound)
+            .filter(|(_, p)| p.kind == PeerKind::Inbound && !is_private_ip(p.addr.ip()))
             .map(|(id, p)| EvictCand { id: *id, group: source_group(p.addr.ip()), connected_at: p.connected_at, last_block: p.last_block })
             .collect();
         if cands.len() <= self.max_inbound {
@@ -843,25 +843,28 @@ impl Core {
         }
         // Drive INV_STALL_FALLBACK proactively on tick so a single peer front-running Inv and sitting
         // silent for 58s cannot blackhole votes, txs, mined blocks, or final proofs until REQUEST_TIMEOUT.
-        let mut stalled_items: Vec<(u64, InvItem, bool)> = Vec::new();
+        let mut stalled_items: Vec<(u64, InvItem, bool, bool)> = Vec::new();
         for (&pid, p) in &self.peers {
+            let idle = p.last_rx.elapsed() >= INV_STALL_FALLBACK;
             for (&it, &(t, announced)) in &p.inflight {
                 if it.kind != InvKind::Block && t.elapsed() >= INV_STALL_FALLBACK && self.inv_fallbacks.contains_key(&it) {
-                    stalled_items.push((pid, it, announced));
+                    stalled_items.push((pid, it, announced, idle));
                 }
             }
         }
         let mut struck_peers: HashSet<u64> = HashSet::new();
-        for (pid, it, announced) in stalled_items {
+        for (pid, it, announced, idle) in stalled_items {
             if let Some(p) = self.peers.get_mut(&pid)
                 && p.inflight.remove(&it).is_some()
+                && p.recent_inflight.len() < RECENT_INFLIGHT_CAP
             {
                 p.recent_inflight.insert(it, Instant::now());
             }
             if self.req.get(&it) == Some(&pid) {
                 self.req.remove(&it);
             }
-            if announced {
+            // Only strike peers that are genuinely idle (not actively streaming other items over a slow WAN link).
+            if announced && idle {
                 struck_peers.insert(pid);
             }
             self.retry_fallback(it, pid);

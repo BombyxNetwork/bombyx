@@ -435,6 +435,7 @@ pub struct Simulated {
     pub gas_used: u64,
     pub logs: Vec<bombyx_vm::Log>,
     pub return_data: Vec<u8>,
+    pub withdrawals: Vec<TxOut>,
     pub appended: Vec<TxOut>,
     pub changed: crate::StateChanges,
 }
@@ -482,6 +483,7 @@ impl StateSnapshot {
             gas_used: called.outcome.gas_used,
             logs: called.outcome.logs,
             return_data: called.outcome.return_data,
+            withdrawals: called.withdrawals,
             appended,
             changed: snap.into_changes(),
         })

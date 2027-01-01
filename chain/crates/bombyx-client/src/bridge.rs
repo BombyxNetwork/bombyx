@@ -832,67 +832,90 @@ impl Bridge {
 
     fn watch_disputes(&self) -> Result<()> {
         for o in self.store.orders()? {
-            let Some(w) = o.dispute else { continue };
-            let oid = parse_hash(&o.order)?;
-            let st = state(&self.cfg.rpc, &oid)?;
-            let pending = st.escrow.as_ref().and_then(|(_, out)| match &out.lock {
-                bombyx_tx::Lock::Escrow(e) => e.pending,
-                _ => None,
-            });
-            match pending {
-                Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_none() && !st.pending_in_mempool => {
-                    let signer = cli::connect(&self.cfg.conn)?.signer;
-                    let tx = signer.dispute_tx(&self.cfg.rpc, &self.cfg.params.chain_id, self.cfg.params.dev_fund, oid, w.seq)?;
-                    let txid = submit_tx(&self.cfg.rpc, &tx)?;
-                    eprintln!("[client] order {}: disputed micro-batch {} (tx {txid})", o.order, w.seq);
-                }
-                Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_some() => {
-                    self.store.update_order(&o.order, |r| r.dispute = Some(DisputeWatch { submitted: true, ..w }))?;
-                }
-                Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height < d) && !st.pending_in_mempool => {
-                    // Submit arbitrator ruling on-chain as soon as it is posted so provider bond penalties
-                    // are enforced before arb_deadline (Expire sets penalty = 0).
-                    if let Ok(gw) = cli::connect(&self.cfg.conn)
-                        && let Ok(resp) = gw.call("GET", &format!("/v1/orders/{oid}/batches/{}/ruling", p.seq), b"")
-                        && resp.status == 200
-                        && let Ok(txt) = std::str::from_utf8(&resp.body)
-                        && let Ok(af) = bombyx_wallet::auth::AuthFile::decode(txt)
-                        && af.order == oid
-                        && af.kind == "ruling"
-                        && af.u64("seq").ok() == Some(p.seq)
-                        && af.bool("for_provider").ok() == Some(false)
-                        && let Ok(penalty) = af.amount("penalty")
-                    {
-                        let act = bombyx_tx::OrderAction::Ruling { for_provider: false, penalty, auth: af.auth };
-                        let (tx, _, _) = bombyx_wallet::action::build_action(
-                            &self.cfg.rpc,
-                            &self.cfg.params.chain_id,
-                            self.cfg.params.dev_fund,
-                            &oid,
-                            &act,
-                            None,
-                        )?;
-                        let txid = submit_tx(&self.cfg.rpc, &tx)?;
-                        eprintln!("[client] order {}: submitted arbitrator ruling on batch {} (tx {txid})", o.order, p.seq);
-                    }
-                }
-                Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height >= d) && !st.pending_in_mempool => {
+            if let Err(err) = self.watch_one_dispute(&o) {
+                eprintln!("[client] order {}: dispute watch: {err}", o.order);
+            }
+        }
+        Ok(())
+    }
+
+    fn watch_one_dispute(&self, o: &OrderRec) -> Result<()> {
+        let Some(w) = o.dispute else { return Ok(()) };
+        let oid = parse_hash(&o.order)?;
+        let st = state(&self.cfg.rpc, &oid)?;
+        let escrow = st.escrow.as_ref().and_then(|(_, out)| match &out.lock {
+            bombyx_tx::Lock::Escrow(e) => Some(e.as_ref()),
+            _ => None,
+        });
+        let pending = escrow.and_then(|e| e.pending);
+        match pending {
+            Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_none() && !st.pending_in_mempool => {
+                let signer = cli::connect(&self.cfg.conn)?.signer;
+                let tx = signer.dispute_tx(&self.cfg.rpc, &self.cfg.params.chain_id, self.cfg.params.dev_fund, oid, w.seq)?;
+                let txid = submit_tx(&self.cfg.rpc, &tx)?;
+                eprintln!("[client] order {}: disputed micro-batch {} (tx {txid})", o.order, w.seq);
+            }
+            Some(p) if !w.submitted && p.seq == w.seq && p.arb_deadline.is_some() => {
+                self.store.update_order(&o.order, |r| r.dispute = Some(DisputeWatch { submitted: true, ..w }))?;
+            }
+            Some(p)
+                if p.seq == w.seq
+                    && p.arb_deadline.is_some_and(|d| st.mining_height < d)
+                    && !st.pending_in_mempool =>
+            {
+                // Submit arbitrator ruling on-chain as soon as it is posted so provider bond penalties
+                // are enforced before arb_deadline (Expire sets penalty = 0). Verify arbitrator sig & bounds first.
+                if let Some(e) = escrow
+                    && let Ok(gw) = cli::connect(&self.cfg.conn)
+                    && let Ok(resp) = gw.call("GET", &format!("/v1/orders/{oid}/batches/{}/ruling", p.seq), b"")
+                    && resp.status == 200
+                    && let Ok(txt) = std::str::from_utf8(&resp.body)
+                    && let Ok(af) = bombyx_wallet::auth::AuthFile::decode(txt)
+                    && af.order == oid
+                    && af.kind == "ruling"
+                    && af.u64("seq").ok() == Some(p.seq)
+                    && af.bool("for_provider").ok() == Some(false)
+                    && let Ok(penalty) = af.amount("penalty")
+                    && penalty.atoms() <= e.terms.max_penalty.atoms().saturating_sub(e.penalty.atoms())
+                    && af.auth.policy.address() == e.terms.arbitrator
+                    && af
+                        .auth
+                        .policy
+                        .authorizes(
+                            &bombyx_tx::order::ruling_msg(&self.cfg.params.chain_id, &oid, p.seq, false, penalty),
+                            &af.auth.signature,
+                        )
+                        .unwrap_or(false)
+                {
+                    let act = bombyx_tx::OrderAction::Ruling { for_provider: false, penalty, auth: af.auth };
                     let (tx, _, _) = bombyx_wallet::action::build_action(
                         &self.cfg.rpc,
                         &self.cfg.params.chain_id,
                         self.cfg.params.dev_fund,
                         &oid,
-                        &bombyx_tx::OrderAction::Expire,
+                        &act,
                         None,
                     )?;
                     let txid = submit_tx(&self.cfg.rpc, &tx)?;
-                    eprintln!("[client] order {}: expired timed-out arbitration on batch {} (tx {txid})", o.order, p.seq);
+                    eprintln!("[client] order {}: submitted arbitrator ruling on batch {} (tx {txid})", o.order, p.seq);
                 }
-                None if st.escrow.is_none() || w.submitted || st.mining_height > w.deliver_by => {
-                    self.store.update_order(&o.order, |r| r.dispute = None)?;
-                }
-                _ => {}
             }
+            Some(p) if p.seq == w.seq && p.arb_deadline.is_some_and(|d| st.mining_height >= d) && !st.pending_in_mempool => {
+                let (tx, _, _) = bombyx_wallet::action::build_action(
+                    &self.cfg.rpc,
+                    &self.cfg.params.chain_id,
+                    self.cfg.params.dev_fund,
+                    &oid,
+                    &bombyx_tx::OrderAction::Expire,
+                    None,
+                )?;
+                let txid = submit_tx(&self.cfg.rpc, &tx)?;
+                eprintln!("[client] order {}: expired timed-out arbitration on batch {} (tx {txid})", o.order, p.seq);
+            }
+            None if st.escrow.is_none() || w.submitted || st.mining_height > w.deliver_by => {
+                self.store.update_order(&o.order, |r| r.dispute = None)?;
+            }
+            _ => {}
         }
         Ok(())
     }

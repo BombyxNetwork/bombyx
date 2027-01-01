@@ -97,6 +97,8 @@ pub fn accept(rpc: &Rpc, chain: &ChainId, prov: &Keypair, d: Draft) -> Result<Dr
 }
 
 pub fn accept_from(coins: Vec<(bombyx_tx::OutPoint, TxOut)>, chain: &ChainId, prov: &Keypair, mut d: Draft) -> Result<Draft> {
+    const MAX_CUSTOMER_INPUTS: usize = 16;
+    const MAX_OPEN_FEE_ATOMS: u64 = 500_000;
     let me = address_of(prov);
     let e = d.escrow()?;
     let t = e.terms;
@@ -105,6 +107,26 @@ pub fn accept_from(coins: Vec<(bombyx_tx::OutPoint, TxOut)>, chain: &ChainId, pr
     }
     if d.tx.outputs().iter().any(|o| matches!(o.lock, Lock::Bond(_))) || d.spent.iter().any(|o| o.lock.signer() == Some(me)) {
         return Err("draft already contains provider inputs or a bond".into());
+    }
+    if d.spent.is_empty() || d.spent.len() > MAX_CUSTOMER_INPUTS {
+        return Err(format!("customer draft has {} inputs (allowed 1..={MAX_CUSTOMER_INPUTS})", d.spent.len()));
+    }
+    // Verify the customer funds their own escrow + change outputs and attaches no third-party payouts
+    // that would siphon BOMX from the provider's bond/fee inputs.
+    if d.tx.outputs().len() > 2 {
+        return Err("customer draft may contain only the escrow and optional customer change output".into());
+    }
+    for o in d.tx.outputs() {
+        match &o.lock {
+            Lock::Escrow(es) if **es == e && o.value == t.budget => {}
+            Lock::Pay(to) if *to == t.customer => {}
+            _ => return Err("customer draft contains an unexpected output lock or amount".into()),
+        }
+    }
+    let cust_in = d.spent.iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+    let cust_out = d.tx.outputs().iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string())?;
+    if cust_in < cust_out {
+        return Err("customer inputs do not cover customer outputs".into());
     }
     eprintln!("{}", describe_terms(&e));
     let bond = TxOut { value: t.bond_required, lock: Lock::Bond(BondLock { provider: me, order: Some(e.order_id) }) };
@@ -124,8 +146,13 @@ pub fn accept_from(coins: Vec<(bombyx_tx::OutPoint, TxOut)>, chain: &ChainId, pr
         Ok(nd)
     };
     let size = build(atoms(100_000)?)?.tx.encode().len() as u64;
-    let fee = atoms(size.saturating_mul(OPEN_FEE_PER_BYTE))?;
+    let fee_atoms = size.saturating_mul(OPEN_FEE_PER_BYTE);
+    if fee_atoms > MAX_OPEN_FEE_ATOMS {
+        return Err(format!("open transaction fee {fee_atoms} exceeds safety cap {MAX_OPEN_FEE_ATOMS} atoms"));
+    }
+    let fee = atoms(fee_atoms)?;
     d = build(fee)?;
+    d.tx.check_sanity().map_err(|e| e.to_string())?;
     for i in n_cust..d.spent.len() {
         sign_input(chain, &mut d.tx, &d.spent, i, prov).map_err(|e| e.to_string())?;
     }

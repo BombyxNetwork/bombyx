@@ -333,8 +333,29 @@ impl Gateway {
         if c.values().filter(|e| e.owner == owner).count() >= MAX_MANIFESTS_PER_PROVIDER {
             return Err(format!("provider reached the limit of {MAX_MANIFESTS_PER_PROVIDER} registered manifests"));
         }
-        let total_tok_bytes: usize = c.values().map(|e| e.model.file.len()).sum();
-        if total_tok_bytes.saturating_add(model.file.len()) > 256 * 1024 * 1024 {
+        // Enforce deduplicated tokenizer byte accounting and per-provider byte cap under the write lock
+        // so shared-tokenizer models are not falsely rejected and concurrent calls cannot bypass caps.
+        let mut seen_toks = std::collections::HashSet::new();
+        let mut total_tok_bytes = 0usize;
+        let mut prov_toks = std::collections::HashSet::new();
+        let mut prov_tok_bytes = 0usize;
+        for e in c.values() {
+            if let Some(sha) = e.model.tokenizer_sha256() {
+                if seen_toks.insert(sha) {
+                    total_tok_bytes = total_tok_bytes.saturating_add(e.model.file.len());
+                }
+                if e.owner == owner && prov_toks.insert(sha) {
+                    prov_tok_bytes = prov_tok_bytes.saturating_add(e.model.file.len());
+                }
+            }
+        }
+        let tok_sha = model.tokenizer_sha256();
+        let add_total = if tok_sha.is_some_and(|s| seen_toks.contains(s)) { 0 } else { model.file.len() };
+        let add_prov = if tok_sha.is_some_and(|s| prov_toks.contains(s)) { 0 } else { model.file.len() };
+        if prov_tok_bytes.saturating_add(add_prov) > MAX_COMMUNITY_TOKENIZER_BYTES_PER_PROVIDER {
+            return Err("provider reached the community tokenizer byte limit".into());
+        }
+        if total_tok_bytes.saturating_add(add_total) > 256 * 1024 * 1024 {
             return Err("gateway reached the total community tokenizer size limit".into());
         }
         c.insert(hash, CommunityModel { model, owner, registered_at });

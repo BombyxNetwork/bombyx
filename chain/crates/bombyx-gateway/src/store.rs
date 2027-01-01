@@ -478,13 +478,38 @@ impl Store {
         }
         let tok_blob = self.put_blob(&tok)?;
         let sm = StoredManifest { owner, registered_at: now, manifest: manifest_bytes.to_vec(), tokenizer_blob: tok_blob };
-        let inserted = self.write(|txn| {
+        let res = self.write(|txn| {
             let inserted = self.gw.insert_community(owner, std::sync::Arc::clone(&model), now)?;
             if inserted {
                 Self::put(txn, MANIFESTS, hash.as_bytes(), &sm.encode())?;
             }
             Ok(inserted)
-        })?;
+        });
+        let inserted = match res {
+            Ok(v) => v,
+            Err(e) => {
+                // Avoid leaking an orphan tokenizer blob if insert_community failed under the write lock.
+                let referenced = self
+                    .db
+                    .begin_read()
+                    .map_err(se)
+                    .and_then(|txn| {
+                        let t = txn.open_table(MANIFESTS).map_err(se)?;
+                        for item in t.iter().map_err(se)? {
+                            let (_, v) = item.map_err(se)?;
+                            if StoredManifest::decode(v.value())?.tokenizer_blob == tok_blob {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })
+                    .unwrap_or(true);
+                if !referenced {
+                    let _ = std::fs::remove_file(self.blob_path(&tok_blob));
+                }
+                return Err(e);
+            }
+        };
         Ok((hash, name, inserted))
     }
 

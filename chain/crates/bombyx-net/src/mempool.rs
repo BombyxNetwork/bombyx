@@ -258,7 +258,11 @@ impl Mempool {
                 bombyx_tx::OrderAction::Dispute { .. } => funding.len() <= 2,
                 _ => funding.is_empty(),
             };
-            let zero_fee_ok = funding_ok && outputs.len() <= 4 && size <= 24 * 1024 && !tiny_challenge;
+            let max_outputs = match action {
+                bombyx_tx::OrderAction::Finalize | bombyx_tx::OrderAction::CoopClose { .. } => 5,
+                _ => 4,
+            };
+            let zero_fee_ok = funding_ok && outputs.len() <= max_outputs && size <= 24 * 1024 && !tiny_challenge;
             if !zero_fee_ok && pre_fee.atoms() < min {
                 return Err(MempoolError::FeeTooLow { fee: pre_fee.atoms(), min, size });
             }

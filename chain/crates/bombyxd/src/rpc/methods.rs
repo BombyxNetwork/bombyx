@@ -679,6 +679,7 @@ fn simulatecall(svc: &Service, p: &Params<'_>) -> RpcResult {
         "return_hex": hex::encode(&r.return_data),
         "logs_hex": r.logs.iter().map(|l| hex::encode(&l.data)).collect::<Vec<_>>(),
         "log_programs": r.logs.iter().map(|l| l.program.to_string()).collect::<Vec<_>>(),
+        "withdrawals": r.withdrawals.iter().map(|o| json!({ "amount": atoms(o.value.atoms()), "txout_hex": hex::encode(txout_bytes(o)) })).collect::<Vec<_>>(),
         "appended": r.appended.iter().map(|o| json!({ "amount": atoms(o.value.atoms()), "txout_hex": hex::encode(txout_bytes(o)) })).collect::<Vec<_>>(),
         "changed_accounts": r.changed.iter().map(|(id, a)| json!({ "id": id.to_string(), "account": opt_json(a.as_ref(), account_json) })).collect::<Vec<_>>(),
     }))

@@ -111,30 +111,42 @@ pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
     committed_with_revoker(rpc, dir, me, None)
 }
 
-fn try_revoke_draft(rpc: &Rpc, chain: &bombyx_tx::ChainId, kp: &bombyx_crypto::Keypair, me: Address, d: &Draft) -> Result<()> {
-    let Some((inp, out)) = d.tx.signed_inputs().iter().zip(&d.spent).find(|(_, o)| o.lock.signer() == Some(me)) else {
+fn try_revoke_draft(
+    rpc: &Rpc,
+    chain: &bombyx_tx::ChainId,
+    kp: &bombyx_crypto::Keypair,
+    me: Address,
+    d: &Draft,
+    live_spendable: &HashSet<OutPoint>,
+) -> Result<()> {
+    // Pick the largest provider input still unspent (not already spent in mempool by a prior revocation).
+    let Some((inp, out)) = d
+        .tx
+        .signed_inputs()
+        .iter()
+        .zip(&d.spent)
+        .filter(|(i, o)| o.lock.signer() == Some(me) && live_spendable.contains(&i.prev))
+        .max_by_key(|(_, o)| o.value)
+    else {
         return Ok(());
     };
-    let fee = Amount::from_atoms(20_000).map_err(|e| e.to_string())?;
-    let Ok(change) = out.value.checked_sub(fee) else {
-        return Ok(());
-    };
-    let mut tx = bombyx_tx::build_signed_transfer(
-        chain,
-        &[(inp.prev, out.clone(), kp)],
-        if change > Amount::ZERO { vec![bombyx_tx::TxOut::pay(change, me)] } else { vec![] },
-    )
-    .map_err(|e| e.to_string())?;
-    let exact_fee = Amount::from_atoms((tx.encode().len() as u64).saturating_mul(2).max(2_000)).map_err(|e| e.to_string())?;
-    if exact_fee > fee
-        && let Ok(change2) = out.value.checked_sub(exact_fee)
-    {
-        tx = bombyx_tx::build_signed_transfer(
-            chain,
-            &[(inp.prev, out.clone(), kp)],
-            if change2 > Amount::ZERO { vec![bombyx_tx::TxOut::pay(change2, me)] } else { vec![] },
-        )
+    let mut fee = Amount::from_atoms(20_000).map_err(|e| e.to_string())?;
+    let mut change = out.value.checked_sub(fee).unwrap_or(Amount::ZERO);
+    // Transfer must always carry >= 1 output (never build a 0-output tx).
+    if change == Amount::ZERO {
+        return Err(format!("provider input {} too small ({} atoms) to self-spend revoke", inp.prev.txid, out.value.atoms()));
+    }
+    let mut tx = bombyx_tx::build_signed_transfer(chain, &[(inp.prev, out.clone(), kp)], vec![bombyx_tx::TxOut::pay(change, me)])
         .map_err(|e| e.to_string())?;
+    let exact_fee = Amount::from_atoms((tx.encode().len() as u64).saturating_mul(2).max(2_000)).map_err(|e| e.to_string())?;
+    if exact_fee > fee {
+        fee = exact_fee;
+        change = out.value.checked_sub(fee).unwrap_or(Amount::ZERO);
+        if change == Amount::ZERO {
+            return Err(format!("provider input {} too small for exact revocation fee {}", inp.prev.txid, fee.atoms()));
+        }
+        tx = bombyx_tx::build_signed_transfer(chain, &[(inp.prev, out.clone(), kp)], vec![bombyx_tx::TxOut::pay(change, me)])
+            .map_err(|e| e.to_string())?;
     }
     let _ = submit_tx(rpc, &tx)?;
     Ok(())
@@ -156,6 +168,7 @@ fn committed_with_revoker(
         *a = a.checked_add(b).map_err(|e| e.to_string())?;
         Ok(())
     };
+    let mut live_spendable: Option<HashSet<OutPoint>> = None;
     for ent in rd {
         let p = ent.map_err(|e| e.to_string())?.path();
         if p.extension().and_then(|x| x.to_str()) != Some("accepted") {
@@ -179,11 +192,17 @@ fn committed_with_revoker(
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age.as_secs() >= UNBROADCAST_RESERVE_TTL_SECS);
-                if stale
-                    && let Some((chain, kp)) = revoker
-                    && let Err(err) = try_revoke_draft(rpc, chain, kp, *me, &d)
-                {
-                    eprintln!("[provider] revoke expired draft {}: {err}", e.order_id);
+                if stale && let Some((chain, kp)) = revoker {
+                    let live = match &live_spendable {
+                        Some(s) => s,
+                        None => {
+                            let s: HashSet<OutPoint> = spendable(rpc, *me)?.into_iter().map(|(op, _)| op).collect();
+                            live_spendable.insert(s)
+                        }
+                    };
+                    if let Err(err) = try_revoke_draft(rpc, chain, kp, *me, &d, live) {
+                        eprintln!("[provider] revoke expired draft {}: {err}", e.order_id);
+                    }
                 }
                 add(&mut c.bonds, e.terms.bond_required)?;
                 let mine = d.tx.signed_inputs().iter().zip(&d.spent).filter(|(_, o)| o.lock.signer() == Some(*me)).map(|(i, _)| i.prev);
@@ -204,6 +223,9 @@ fn committed_with_revoker(
 pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Hash48>) -> Result<Vec<Hash48>> {
     let c = connect(conn)?;
     let me = c.signer.address();
+    let kp = c.signer.keypair()?;
+    // Proactively revoke any stale unbroadcast drafts once per poll even when the inbox is empty.
+    let mut held = committed_with_revoker(rpc, &conn.dir, &me, Some((&c.chain, kp)))?;
     let inbox = c.call("GET", "/v1/provider/proposals", b"")?.json()?;
     let mut done = Vec::new();
     for item in inbox.as_array().ok_or("bad proposals reply")? {
@@ -217,8 +239,6 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
             return Err(format!("gateway returned a draft for another order than {o}"));
         }
         let terms = d.escrow()?.terms;
-        let kp = c.signer.keypair()?;
-        let held = committed_with_revoker(rpc, &conn.dir, &me, Some((&c.chain, kp)))?;
         let in_sum = d.spent.iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
         let out_sum = d.tx.outputs().iter().try_fold(Amount::ZERO, |a, o| a.checked_add(o.value)).map_err(|e| e.to_string());
         let funded_ok = matches!((in_sum, out_sum), (Ok(i), Ok(o)) if i >= o);
@@ -271,6 +291,7 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
         c.call("PUT", &format!("/v1/proposals/{o}"), a.encode().as_bytes())?.json()?;
         println!("accepted {o} budget {} bond {}", terms.budget.atoms(), terms.bond_required.atoms());
         done.push(o);
+        held = committed(rpc, &conn.dir, &me)?;
     }
     Ok(done)
 }
@@ -457,13 +478,25 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
             && af.kind == "ruling"
             && af.u64("seq").ok() == Some(p.seq)
             && af.bool("for_provider").ok() == Some(true)
-            && let Ok(penalty) = af.amount("penalty")
+            && af.amount("penalty").ok() == Some(Amount::ZERO)
+            && af.auth.policy.address() == e.terms.arbitrator
+            && af
+                .auth
+                .policy
+                .authorizes(
+                    &bombyx_tx::order::ruling_msg(&c.chain, order, p.seq, true, Amount::ZERO),
+                    &af.auth.signature,
+                )
+                .unwrap_or(false)
         {
-            let act = OrderAction::Ruling { for_provider: true, penalty, auth: af.auth };
-            let (tx, _, _) = build_action(rpc, &c.chain, dev_fund, order, &act, None)?;
-            let id = submit_tx(rpc, &tx)?;
-            println!("submitted arbitrator ruling for batch {} on order {order}, txid {id}", p.seq);
-            return Ok(Some(id));
+            let act = OrderAction::Ruling { for_provider: true, penalty: Amount::ZERO, auth: af.auth };
+            match build_action(rpc, &c.chain, dev_fund, order, &act, None).and_then(|(tx, _, _)| submit_tx(rpc, &tx)) {
+                Ok(id) => {
+                    println!("submitted arbitrator ruling for batch {} on order {order}, txid {id}", p.seq);
+                    return Ok(Some(id));
+                }
+                Err(err) => eprintln!("watch {order}: submit ruling for batch {}: {err}", p.seq),
+            }
         }
         let expirable = match p.arb_deadline {
             None => st.mining_height >= p.review_deadline,
