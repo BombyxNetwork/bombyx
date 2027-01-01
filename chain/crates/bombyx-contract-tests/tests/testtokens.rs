@@ -77,7 +77,16 @@ fn drips_test_stablecoins() {
 
     assert!(!t.drip(b"tUSDC", &alice, 0).ok());
     assert!(!t.drip(b"tUSDC", &alice, 10_000_000_001).ok());
-    assert!(!t.drip(b"tDAI", &alice, 1).ok(), "uninitialised mint");
+    assert!(!t.drip(b"tDAI", &alice, 1).ok(), "disallowed tag rejected");
+
+    // Front-running non-6 decimals or spoofing unauthorized tags (e.g. BOMX) must fail.
+    let fake_mint = t.mint(b"BOMX");
+    let ix_spoof = Ix::op(0).short(b"BOMX").u8(6);
+    assert!(!t.sb.call(&call(t.p, vec![w(fake_mint), r(t.brc1)], ix_spoof.0, Some((0, min_balance(MINT_LEN)))), &[user(9)]).ok());
+    // Drip with mismatched account PDA (wrong owner) must fail even when account is already BRC-1 initialized.
+    let bob = user(6).0;
+    let ix_mismatch = Ix::op(2).short(b"tUSDC").id(&bob).u64(1);
+    assert!(!t.sb.call(&call(t.p, vec![w(t.mint(b"tUSDC")), w(t.acct(b"tUSDC", &alice)), r(t.brc1)], ix_mismatch.0, None), &[user(9)]).ok());
 }
 
 #[test]

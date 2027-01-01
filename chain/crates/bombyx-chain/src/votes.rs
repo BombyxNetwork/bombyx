@@ -249,9 +249,27 @@ impl VotePool {
     }
 
     fn push_evidence(st: &mut State, ev: Evidence) {
+        const MAX_EVIDENCE_PER_OFFENDER: usize = 4;
         let scope = evidence_scope(&ev);
-        if st.evidence.len() < EVIDENCE_CAP && !st.evidence.iter().any(|e| evidence_scope(e) == scope) {
+        if st.evidence.iter().any(|e| evidence_scope(e) == scope) {
+            return;
+        }
+        let offender = ev.offender();
+        let own_count = st.evidence.iter().filter(|e| e.offender() == offender).count();
+        if own_count >= MAX_EVIDENCE_PER_OFFENDER {
+            return;
+        }
+        if st.evidence.len() < EVIDENCE_CAP {
             st.evidence.push(ev);
+        } else if own_count == 0 {
+            // If the pool is full, allow a fresh offender to evict a duplicate slot from an offender holding >1 entry.
+            let mut counts: HashMap<Hash48, usize> = HashMap::new();
+            for e in &st.evidence {
+                *counts.entry(e.offender()).or_insert(0) += 1;
+            }
+            if let Some(idx) = st.evidence.iter().position(|e| counts.get(&e.offender()).copied().unwrap_or(0) > 1) {
+                st.evidence[idx] = ev;
+            }
         }
     }
 

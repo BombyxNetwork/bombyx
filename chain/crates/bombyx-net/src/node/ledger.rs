@@ -54,9 +54,14 @@ impl Default for Durability {
     }
 }
 
+// Allow a full initial `BLOCKS_IN_FLIGHT` (8) batch of out-of-order orphans from a peer before
+// `VOTEPK` is populated at genesis, while still bounding unverified orphans globally.
+const MAX_UNVERIFIED_ORPHAN_PER_PEER: usize = 8;
+const MAX_UNVERIFIED_ORPHAN_GLOBAL: usize = 24;
+
 #[derive(Default)]
 pub(super) struct Pending {
-    blocks: HashMap<Hash48, (SignedTBlock, Option<u64>, usize, Instant)>,
+    blocks: HashMap<Hash48, (SignedTBlock, Option<u64>, usize, Instant, bool)>,
     bytes: usize,
 }
 
@@ -70,9 +75,8 @@ impl Pending {
     }
 
     pub fn crowded_for(&self, peer: u64) -> bool {
-        if self.blocks.len() >= PENDING_MAX / 2 || self.bytes >= PENDING_BYTES / 2 {
-            return true;
-        }
+        // Throttle only THIS peer's own orphan footprint so an attacker on another connection
+        // can never freeze honest peers' block requests or IBD recovery.
         let (mut peer_count, mut peer_bytes) = (0usize, 0usize);
         for v in self.blocks.values() {
             if v.1 == Some(peer) {
@@ -87,12 +91,24 @@ impl Pending {
         self.blocks.get(id).map(|v| &v.0)
     }
 
-    fn insert(&mut self, b: SignedTBlock, from: Option<u64>) {
+    fn insert(&mut self, b: SignedTBlock, from: Option<u64>, verified: bool) {
         let id = b.id();
         if self.blocks.contains_key(&id) {
             return;
         }
         let size = b.encode().len();
+        if !verified {
+            let unverified_global = self.blocks.values().filter(|v| !v.4).count();
+            if unverified_global >= MAX_UNVERIFIED_ORPHAN_GLOBAL {
+                return;
+            }
+            if let Some(peer) = from {
+                let unverified_peer = self.blocks.values().filter(|v| v.1 == Some(peer) && !v.4).count();
+                if unverified_peer >= MAX_UNVERIFIED_ORPHAN_PER_PEER {
+                    return;
+                }
+            }
+        }
         if let Some(peer) = from {
             let (mut peer_count, mut peer_bytes) = (0usize, 0usize);
             for v in self.blocks.values() {
@@ -106,8 +122,8 @@ impl Pending {
             }
         }
         while !self.blocks.is_empty() && (self.blocks.len() >= PENDING_MAX || self.bytes + size > PENDING_BYTES) {
-            // Evict the oldest entry from the peer with the largest pending footprint (falling back to highest height)
-            // so pinned minimum-height orphans from a single attacker can never starve honest out-of-order blocks.
+            // Always evict unverified orphans first; among entries of equal trust, evict the oldest entry
+            // from the peer with the largest pending footprint (falling back to highest height).
             let mut by_peer: HashMap<Option<u64>, (usize, usize)> = HashMap::new();
             for v in self.blocks.values() {
                 let e = by_peer.entry(v.1).or_insert((0, 0));
@@ -120,7 +136,9 @@ impl Pending {
                 .max_by(|(_, a), (_, b)| {
                     let fa = by_peer[&a.1];
                     let fb = by_peer[&b.1];
-                    fa.cmp(&fb)
+                    (!a.4)
+                        .cmp(&(!b.4))
+                        .then_with(|| fa.cmp(&fb))
                         .then_with(|| a.0.header.ledger_height.cmp(&b.0.header.ledger_height))
                         .then_with(|| b.3.cmp(&a.3))
                 })
@@ -131,11 +149,11 @@ impl Pending {
             }
         }
         self.bytes += size;
-        self.blocks.insert(id, (b, from, size, Instant::now()));
+        self.blocks.insert(id, (b, from, size, Instant::now(), verified));
     }
 
     fn take(&mut self, id: &Hash48) -> Option<(SignedTBlock, Option<u64>)> {
-        let (b, f, size, _) = self.blocks.remove(id)?;
+        let (b, f, size, _, _) = self.blocks.remove(id)?;
         self.bytes -= size;
         Some((b, f))
     }
@@ -252,6 +270,14 @@ impl Core {
     }
 
     fn request(&mut self, peer: u64, kind: InvKind, ids: &[Hash48]) {
+        self.request_inner(peer, kind, ids, true);
+    }
+
+    fn request_speculative(&mut self, peer: u64, kind: InvKind, ids: &[Hash48]) {
+        self.request_inner(peer, kind, ids, false);
+    }
+
+    fn request_inner(&mut self, peer: u64, kind: InvKind, ids: &[Hash48], announced: bool) {
         let t = Instant::now();
         let cap = super::in_flight_cap(kind);
         let mut req = Vec::new();
@@ -264,7 +290,7 @@ impl Core {
             if p.inflight_of(kind) >= cap {
                 break;
             }
-            p.inflight.insert(it, t);
+            p.inflight.insert(it, (t, announced));
             self.req.insert(it, peer);
             req.push(it);
         }
@@ -325,6 +351,13 @@ impl Core {
         self.rejects.clear();
         if let Ok((tip, e)) = self.chain.tip() {
             self.sh.best_height.store(e.ledger_height, std::sync::atomic::Ordering::Relaxed);
+            let final_h = self.chain.final_block().map(|(_, fe)| fe.ledger_height).unwrap_or(0);
+            let stale_side_floor = e.ledger_height.saturating_sub(crate::message::MAX_INV as u64 / 2);
+            for p in self.peers.values_mut() {
+                if p.last_side.is_some_and(|(lh, _)| lh <= final_h || lh < stale_side_floor) {
+                    p.last_side = None;
+                }
+            }
             let keep = e.mining_height.saturating_sub(FRONTIER_KEEP);
             self.gossip.frontier.retain(|(h, _)| *h > keep);
             self.log(|| format!("new tip {tip} height {} (reorg {disconnected}, mempool {}, removed {removed})", e.ledger_height, self.mempool.len()));
@@ -455,17 +488,23 @@ impl Core {
                 if b.header.ledger_height <= final_h || b.header.slot > self.slot_now().saturating_add(2) {
                     return r;
                 }
-                if let Ok(Some(pk)) = self.chain.vote_pk(&b.header.leader_key)
-                    && !b.header.verify_leader(&pk, &b.leader_sig)
-                {
-                    if let Some(f) = from {
-                        self.ban(f, "invalid leader signature on orphan tblock");
+                let verified = match self.chain.vote_pk(&b.header.leader_key) {
+                    Ok(Some(pk)) => {
+                        if !b.header.verify_leader(&pk, &b.leader_sig) {
+                            if let Some(f) = from {
+                                self.ban(f, "invalid leader signature on orphan tblock");
+                            }
+                            return r;
+                        }
+                        true
                     }
-                    return r;
-                }
+                    _ => false,
+                };
                 let missing = self.missing_mined(&b);
                 let orphan = matches!(r, Err(ChainError::UnknownParent));
-                self.gossip.pending.insert(b, from);
+                // Known-parent blocks waiting only on `MinedUnknown` are anchored to our chain (not unauthenticated orphans),
+                // so never throttle them under the unverified-orphan cap during IBD from genesis.
+                self.gossip.pending.insert(b, from, verified || !orphan);
                 if let Some(f) = from {
                     self.request(f, InvKind::Mined, &missing);
                     if orphan {
@@ -491,7 +530,7 @@ impl Core {
 
     fn refetch_pending_mined(&mut self) {
         let mut asks: Vec<(u64, Hash48)> = Vec::new();
-        for (b, from, _, _) in self.gossip.pending.blocks.values() {
+        for (b, from, _, _, _) in self.gossip.pending.blocks.values() {
             let Some(peer) = from.filter(|f| self.peers.contains_key(f)).or_else(|| self.peers.keys().next().copied()) else { return };
             for m in self.missing_mined(b) {
                 if !self.req.contains_key(&InvItem { kind: InvKind::Mined, id: m }) {
@@ -602,21 +641,19 @@ impl Core {
             return self.ban(peer, "malformed mined block");
         };
         let mid = e.id();
-        if !self.take_inflight(peer, InvKind::Mined, &mid) && !self.take_recent_inflight(peer, InvKind::Mined, &mid) {
+        if self.take_inflight(peer, InvKind::Mined, &mid).is_none() && !self.take_recent_inflight(peer, InvKind::Mined, &mid) {
             return self.drop_peer(peer, "unsolicited mined block");
         }
         let _ = self.accept_m(e, cert, Some(peer));
         self.pump(peer);
     }
 
-    pub(super) fn take_inflight(&mut self, peer: u64, kind: InvKind, id: &Hash48) -> bool {
+    pub(super) fn take_inflight(&mut self, peer: u64, kind: InvKind, id: &Hash48) -> Option<bool> {
         let it = InvItem { kind, id: *id };
-        let Some(p) = self.peers.get_mut(&peer) else { return false };
-        if p.inflight.remove(&it).is_none() {
-            return false;
-        }
+        let p = self.peers.get_mut(&peer)?;
+        let (_, announced) = p.inflight.remove(&it)?;
         self.req.remove(&it);
-        true
+        Some(announced)
     }
 
     pub(super) fn take_recent_inflight(&mut self, peer: u64, kind: InvKind, id: &Hash48) -> bool {
@@ -636,7 +673,7 @@ impl Core {
             .max_by_key(|(_, p)| (p.best_height, p.last_block))
             .map(|(pid, _)| *pid);
         if let Some(other) = other {
-            self.request(other, InvKind::Block, &[id]);
+            self.request_speculative(other, InvKind::Block, &[id]);
         }
     }
 
@@ -1014,7 +1051,7 @@ impl Core {
             return self.ban(peer, "malformed final proof");
         }
         let pid = proof.id();
-        if !self.take_inflight(peer, InvKind::FinalProof, &pid) && !self.take_recent_inflight(peer, InvKind::FinalProof, &pid) {
+        if self.take_inflight(peer, InvKind::FinalProof, &pid).is_none() && !self.take_recent_inflight(peer, InvKind::FinalProof, &pid) {
             return self.drop_peer(peer, "unsolicited final proof");
         }
         self.on_final_proof(proof, Some(peer));
@@ -1318,7 +1355,7 @@ impl Core {
             .gossip
             .parked
             .iter()
-            .filter(|(_, p)| p.asked && !p.fallback && p.at.elapsed() >= PARKED_FALLBACK)
+            .filter(|(_, p)| p.verified && p.asked && !p.fallback && p.at.elapsed() >= PARKED_FALLBACK)
             .map(|(k, _)| *k)
             .collect();
         for key in fallback {
@@ -1327,19 +1364,19 @@ impl Core {
             }
             self.fallback_fetch_block(key.0, key.1);
         }
-        let stale: Vec<((Hash48, u64), bool)> = self
+        let stale: Vec<((Hash48, u64), bool, bool)> = self
             .gossip
             .parked
             .iter()
             .filter(|(_, p)| p.at.elapsed() > PARKED_TIMEOUT)
-            .map(|(k, p)| (*k, p.asked))
+            .map(|(k, p)| (*k, p.asked, p.verified))
             .collect();
-        for (key, asked) in stale {
+        for (key, asked, verified) in stale {
             self.gossip.parked.remove(&key);
             if asked {
                 self.drop_peer(key.1, "compact block timed out");
             }
-            if !self.gossip.parked.keys().any(|(bid, _)| *bid == key.0) {
+            if verified && !self.gossip.parked.keys().any(|(bid, _)| *bid == key.0) {
                 self.fallback_fetch_block(key.0, key.1);
             }
         }

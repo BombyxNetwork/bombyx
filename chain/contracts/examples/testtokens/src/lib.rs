@@ -11,6 +11,7 @@ pub mod testtokens {
 
     pub fn init(ctx: &Ctx, accounts: &mut Init, tag: Bytes<10>, decimals: u8) -> Result {
         let Init { mint, brc1 } = accounts;
+        require!(decimals == 6, Error::BAD_ARGUMENT);
         check(ctx, *brc1, *mint, &tag)?;
         let auth = ctx.pda(ctx.program_id(), &[b"auth"])?;
         let mut b = Buf::new(0);
@@ -33,6 +34,7 @@ pub mod testtokens {
     pub fn drip(ctx: &Ctx, accounts: &mut Drip, tag: Bytes<10>, owner: Id, amount: u64) -> Result {
         let Drip { mint, account, brc1 } = accounts;
         check(ctx, *brc1, *mint, &tag)?;
+        account.expect_id(&ctx.pda(&BRC1, &[b"acct", &mint.id(), &owner])?)?;
         require!(amount > 0 && amount <= MAX_DRIP, Error::BAD_ARGUMENT);
         if account.owner() != Some(BRC1) {
             let mut b = Buf::new(1);
@@ -45,6 +47,7 @@ pub mod testtokens {
     }
 
     fn check(ctx: &Ctx, brc1: Acc, mint: Acc, tag: &[u8]) -> Result {
+        require!(tag == b"tUSDC" || tag == b"tUSDT", Error::BAD_ARGUMENT);
         brc1.expect_id(&BRC1)?;
         let auth = ctx.pda(ctx.program_id(), &[b"auth"])?;
         mint.expect_id(&ctx.pda(&BRC1, &[b"mint", &auth, tag])?)?;

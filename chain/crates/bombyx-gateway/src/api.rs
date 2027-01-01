@@ -70,6 +70,7 @@ pub struct App {
     public_read: IpRateLimiter,
     public_model: IpRateLimiter,
     channel_rate: IpRateLimiter,
+    large_body_slots: Arc<tokio::sync::Semaphore>,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
     results_delivered: AtomicU64,
@@ -88,6 +89,7 @@ impl App {
             public_model: IpRateLimiter::new(10, 10),
             // 2,400 req/min == 40 req/s (burst 80) per remote IP /64 on the channel router.
             channel_rate: IpRateLimiter::new(2_400, 80),
+            large_body_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -134,11 +136,13 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(proposal_limit);
     let manifests = Router::new()
         .route("/v1/provider/manifests", post(register_manifest))
-        .layer(manifest_limit);
+        .layer(manifest_limit)
+        .layer(middleware::from_fn_with_state(app.clone(), gate_large_body));
     let payloads = Router::new()
         .route("/v1/orders/{oid}/batches", post(upload_batch))
         .route("/v1/orders/{oid}/batches/{seq}/result", get(get_result).put(put_result))
-        .layer(DefaultBodyLimit::max(limit));
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(app.clone(), gate_large_body));
     small
         .merge(proposals)
         .merge(manifests)
@@ -155,6 +159,22 @@ async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, nex
             return (StatusCode::TOO_MANY_REQUESTS, "err too many requests\n").into_response();
         }
     }
+    next.run(req).await
+}
+
+async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
+    if req.method() == Method::GET {
+        return next.run(req).await;
+    }
+    if req.uri().path() == "/v1/provider/manifests" && !app.store.gw.allow_provider_manifests {
+        return bad("provider manifest registration is disabled on this gateway").into_response();
+    }
+    if !req.headers().contains_key("x-bombyx-auth") {
+        return ApiError(StatusCode::UNAUTHORIZED, "missing x-bombyx-auth".into()).into_response();
+    }
+    let Ok(_permit) = app.large_body_slots.clone().try_acquire_owned() else {
+        return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
+    };
     next.run(req).await
 }
 
@@ -278,7 +298,11 @@ fn should_record_replay(app: &App, method: &Method, path: &str, who: &Address) -
     // - /v1/proposals* is already keyed/deduped by order_id in redb (excluding it prevents zero-BOMX
     //   POST+DELETE loops from filling the global replay cache);
     // - /chunks is high-frequency append-only streaming output from a busy provider (protected by in-flight dedup).
-    if *method == Method::GET || path.starts_with("/v1/proposals") || path.ends_with("/chunks") {
+    if *method == Method::GET
+        || path == "/v1/provider/heartbeat"
+        || path.starts_with("/v1/proposals")
+        || path.ends_with("/chunks")
+    {
         return false;
     }
     path.starts_with("/v1/orders/")
@@ -665,14 +689,7 @@ async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: He
         if !app.store.gw.allow_provider_manifests {
             return Err(bad("provider manifest registration is disabled on this gateway"));
         }
-        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
-        let manifest = v.get("manifest").and_then(Value::as_str).ok_or_else(|| bad("missing string field manifest"))?;
-        let tokenizer = match v.get("tokenizer") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_bytes()),
-            Some(_) => return Err(bad("tokenizer must be a string")),
-        };
-        // Require existing non-self provider order history or a minimum spendable on-chain balance to prevent free-key slot exhaustion.
+        // Check eligibility (order history or >= 10 BOMX) BEFORE parsing a potentially 32 MiB JSON DOM.
         let has_history = app
             .store
             .orders_of(Party::Provider, &who, None, 16)
@@ -688,6 +705,13 @@ async fn register_manifest(State(app): State<Arc<App>>, m: Method, u: Uri, h: He
                 ));
             }
         }
+        let v: Value = serde_json::from_slice(body).map_err(|e| bad(format!("json: {e}")))?;
+        let manifest = v.get("manifest").and_then(Value::as_str).ok_or_else(|| bad("missing string field manifest"))?;
+        let tokenizer = match v.get("tokenizer") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_bytes()),
+            Some(_) => return Err(bad("tokenizer must be a string")),
+        };
         let (hash, name, created) = app.store.register_manifest(who, manifest.as_bytes(), tokenizer, now).map_err(bad)?;
         Ok(json_resp(json!({ "manifest": hash.to_string(), "name": name, "tier": "community", "owner": who.0.to_string(), "created": created })))
     })
@@ -1146,12 +1170,10 @@ async fn get_avail(
             return Err(forbidden("no billable result: availability proof is not issued for zero-cost results"));
         }
         if r == Role::Provider {
-            let (tip, closing) = match live_escrow(app, &order) {
-                Ok((h, e)) => (h, e.closing.is_some()),
-                Err(_) => (chain_tip(app)?, false),
-            };
-            let release_at = if closing { 0 } else { res.release_at };
-            rules::provider_avail(release_at, b.receipt.is_some(), tip).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
+            let tip = chain_tip(app)?;
+            // Never collapse release_at to 0 when e.closing.is_some(): a malicious provider can call
+            // OrderAction::StartClose itself and would otherwise bypass AVAIL_GRACE_BLOCKS immediately.
+            rules::provider_avail(res.release_at, b.receipt.is_some(), tip).map_err(|e| ApiError(StatusCode::FORBIDDEN, e))?;
         }
         Ok(text(res.avail))
     })
@@ -1896,13 +1918,18 @@ mod tests {
         assert_eq!(http(t.addr, "GET", &path, &signed(t.gw, n - 3 * MAX_CLOCK_SKEW_SECS, b""), b"").unwrap().status, 401);
         let h = signed(t.gw, n, b"");
         assert_eq!(http(t.addr, "GET", &path, &h, b"").unwrap().status, 200);
-        // Mutating POST requests from known participants are replay-protected.
+        // Idempotent heartbeats do not consume ReplayGuard slots; state-changing order routes are replay-protected.
         let hb_body = br#"{"workers":1,"idle":1}"#;
         let hb_req = Request { method: "POST", path: "/v1/provider/heartbeat", body: hb_body, time: n, nonce: 42 };
         let hb_auth = sign_request(&t.chain, &t.gw, &kp(2), &hb_req).unwrap();
         let hb_hdrs = vec![(HDR_TIME, n.to_string()), (HDR_NONCE, "42".to_string()), (HDR_AUTH, hex::encode(hb_auth.to_bytes()))];
         assert_eq!(http(t.addr, "POST", "/v1/provider/heartbeat", &hb_hdrs, hb_body).unwrap().status, 200);
-        let replay = http(t.addr, "POST", "/v1/provider/heartbeat", &hb_hdrs, hb_body).unwrap();
+        let r_path = t.p("/batches/1/result");
+        let r_req = Request { method: "PUT", path: &r_path, body: res, time: n, nonce: 99 };
+        let r_auth = sign_request(&t.chain, &t.gw, &kp(2), &r_req).unwrap();
+        let r_hdrs = vec![(HDR_TIME, n.to_string()), (HDR_NONCE, "99".to_string()), (HDR_AUTH, hex::encode(r_auth.to_bytes()))];
+        assert_eq!(http(t.addr, "PUT", &r_path, &r_hdrs, res).unwrap().status, 200);
+        let replay = http(t.addr, "PUT", &r_path, &r_hdrs, res).unwrap();
         assert_eq!(replay.status, 401);
         assert!(String::from_utf8_lossy(&replay.body).contains("replayed"));
         let mut h2 = h.clone();

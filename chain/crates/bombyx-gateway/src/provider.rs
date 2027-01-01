@@ -125,13 +125,14 @@ pub fn committed(rpc: &Rpc, dir: &Path, me: &Address) -> Result<Committed> {
                 std::fs::rename(&p, &done).map_err(|e| format!("rename {}: {e}", p.display()))?;
             }
             TxCheck::Missing => {
-                // Expire unbroadcast .accepted drafts older than PROPOSAL_TTL_SECS so a non-broadcasting customer
-                // cannot permanently exhaust --max-bond-total or lock the provider's spendable UTXOs.
+                // Expire unbroadcast .accepted drafts after 10 minutes (instead of 24h) so a non-broadcasting
+                // customer cannot starve --max-bond-total or lock the provider's largest UTXOs all day.
+                const UNBROADCAST_RESERVE_TTL_SECS: u64 = 600;
                 let stale = std::fs::metadata(&p)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age.as_secs() >= crate::store::PROPOSAL_TTL_SECS);
+                    .is_some_and(|age| age.as_secs() >= UNBROADCAST_RESERVE_TTL_SECS);
                 if stale {
                     let expired = p.with_extension("accepted.expired");
                     std::fs::rename(&p, &expired).map_err(|e| format!("rename {}: {e}", p.display()))?;
@@ -177,6 +178,12 @@ pub fn auto_accept(conn: &Conn, rpc: &Rpc, p: &Policy, rejected: &mut HashSet<Ha
             eprintln!("[provider] skip proposal {o}: customer inputs do not cover outputs");
             let _ = c.call("DELETE", &format!("/v1/proposals/{o}"), b"");
             rejected.insert(o);
+            continue;
+        }
+        let total_unbroadcast: usize = held.unbroadcast_by_customer.values().sum();
+        const MAX_UNBROADCAST_TOTAL: usize = 16;
+        if total_unbroadcast >= MAX_UNBROADCAST_TOTAL {
+            eprintln!("[provider] defer proposal {o}: already holding {total_unbroadcast} unbroadcast accepted drafts");
             continue;
         }
         if held.unbroadcast_by_customer.get(&terms.customer).copied().unwrap_or(0) >= MAX_UNBROADCAST_PER_CUSTOMER {
@@ -434,7 +441,19 @@ fn watch_order(conn: &Conn, c: &Client, rpc: &Rpc, dev_fund: Address, order: &Ha
                 if avail_seq != seq {
                     continue;
                 }
-                let Ok(bf) = AuthFile::load(&file(conn, order, seq, "batch"), "batch", order) else { continue };
+                let bf = match AuthFile::load(&file(conn, order, seq, "batch"), "batch", order) {
+                    Ok(bf) => bf,
+                    Err(_) => {
+                        let Ok(raw) = c.call("GET", &format!("/v1/orders/{order}/batches/{seq}/auth"), b"").and_then(|r| r.text()) else {
+                            continue;
+                        };
+                        let Ok(bf) = AuthFile::decode(&raw) else { continue };
+                        if bf.kind != "batch" || bf.order != *order {
+                            continue;
+                        }
+                        bf
+                    }
+                };
                 let Ok(batch) = bf.batch() else { continue };
                 let prior = best_receipt(conn, &c.chain, order, &e, chain_base)?
                     .filter(|r| r.seq != batch.seq && batch.cumulative == r.cumulative.checked_add(batch.price).unwrap_or(Amount::ZERO));
@@ -533,15 +552,25 @@ pub fn watch(conn: &Conn, rpc: &Rpc, dev_fund: Address) -> Result<Vec<Hash48>> {
         }
         due
     };
-    if discover_due
-        && let Ok(v) = c.call("GET", "/v1/provider/orders?limit=100", b"").and_then(|r| r.json())
-        && let Some(arr) = v["orders"].as_array()
-    {
-        for item in arr {
-            if let Some(o) = item["order"].as_str().and_then(|s| parse_hash(s).ok())
-                && !closed_file(&conn.dir, &o).exists()
-            {
-                orders.entry(o).or_insert(None);
+    if discover_due {
+        let mut after: Option<String> = None;
+        for _ in 0..20 {
+            let path = match &after {
+                Some(a) => format!("/v1/provider/orders?limit=100&after={a}"),
+                None => "/v1/provider/orders?limit=100".to_string(),
+            };
+            let Ok(v) = c.call("GET", &path, b"").and_then(|r| r.json()) else { break };
+            let Some(arr) = v["orders"].as_array() else { break };
+            for item in arr {
+                if let Some(o) = item["order"].as_str().and_then(|s| parse_hash(s).ok())
+                    && !closed_file(&conn.dir, &o).exists()
+                {
+                    orders.entry(o).or_insert(None);
+                }
+            }
+            match v["next"].as_str() {
+                Some(n) if !n.is_empty() => after = Some(n.to_string()),
+                _ => break,
             }
         }
     }

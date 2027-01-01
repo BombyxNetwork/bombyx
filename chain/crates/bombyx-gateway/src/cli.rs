@@ -692,10 +692,13 @@ fn serve_cmd(
         if let Err(e) = sweeper.store.sweep_proposals(now) {
             eprintln!("[gateway] proposals sweep: {e}");
         }
+        // Only known providers (with prior order history or verified status) can keep community manifests alive
+        // via heartbeat, preventing zero-BOMX free keys from pinning expired manifests indefinitely.
         let live_manifests: std::collections::HashSet<Hash48> = sweeper
             .presence
             .live(now)
             .into_iter()
+            .filter(|(_, b)| b.known)
             .filter_map(|(_, b)| b.models)
             .flatten()
             .collect();

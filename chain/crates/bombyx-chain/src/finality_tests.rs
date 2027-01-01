@@ -462,7 +462,7 @@ fn select_aux_takes_repeat_evidence_only_when_it_voids() {
     let voids = n.double_signed(17, 1);
     let idle = n.double_signed(15, 1);
     assert!(n.c.evidence_useful(&voids).unwrap());
-    assert!(n.c.evidence_useful(&idle).unwrap(), "inside the window it may still become a sampled slot");
+    assert!(!n.c.evidence_useful(&idle).unwrap(), "non-leader block equivocation cannot void slot 15");
     let slot = tip_pos(&n.c).slot + 2;
     let aux = n.c.select_aux(slot, &[], vec![], vec![idle.clone(), voids.clone(), voids.clone()], None).unwrap();
     assert_eq!(aux.evidence, vec![voids.clone()]);

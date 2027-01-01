@@ -156,30 +156,38 @@ pub struct Proposal {
     pub created: u64,
     pub draft: String,
     pub accepted: Option<String>,
+    pub accepted_at: Option<u64>,
 }
 
 impl Proposal {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(RECORD_V1).id(&self.customer.0).id(&self.provider.0).u64(self.created).bytes(self.draft.as_bytes());
+        w.u8(RECORD_V2).id(&self.customer.0).id(&self.provider.0).u64(self.created).bytes(self.draft.as_bytes());
         match &self.accepted {
             None => w.u8(0),
             Some(a) => w.u8(1).bytes(a.as_bytes()),
         };
+        opt_u64(&mut w, self.accepted_at);
         w.into_bytes()
     }
 
     fn decode(b: &[u8]) -> Result<Self> {
         let mut r = Reader::new(b);
-        if rd(r.u8())? != RECORD_V1 {
+        let ver = rd(r.u8())?;
+        if ver != RECORD_V1 && ver != RECORD_V2 {
             return Err("corrupt gateway record: proposal version".into());
         }
         let (customer, provider, created) = (Address(rd(r.id())?), Address(rd(r.id())?), rd(r.u64())?);
         let utf8 = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| "corrupt gateway record: draft not utf-8".to_string());
         let draft = utf8(rd(r.bytes("draft", MAX_DRAFT_TEXT))?)?;
         let accepted = if flag(&mut r)? { Some(utf8(rd(r.bytes("accepted", MAX_DRAFT_TEXT))?)?) } else { None };
+        let accepted_at = if ver >= RECORD_V2 {
+            if flag(&mut r)? { Some(rd(r.u64())?) } else { None }
+        } else {
+            accepted.as_ref().map(|_| created)
+        };
         rd(r.finish())?;
-        Ok(Self { customer, provider, created, draft, accepted })
+        Ok(Self { customer, provider, created, draft, accepted, accepted_at })
     }
 
     pub fn expired(&self, now: u64) -> bool {
@@ -563,10 +571,11 @@ impl Store {
     }
 
     fn backfill_metrics(txn: &WriteTransaction) -> Result<()> {
-        let mut order_provider = std::collections::HashMap::new();
+        let mut order_info = std::collections::HashMap::new();
         for item in txn.open_table(ORDERS).map_err(se)?.iter().map_err(se)? {
             let (k, v) = item.map_err(se)?;
-            order_provider.insert(hash_at(k.value(), 0)?, OrderRecord::decode(v.value())?.provider);
+            let rec = OrderRecord::decode(v.value())?;
+            order_info.insert(hash_at(k.value(), 0)?, (rec.customer, rec.provider));
         }
         let mut by_provider: std::collections::BTreeMap<Address, ProviderMetrics> = std::collections::BTreeMap::new();
         let mut batches = Vec::new();
@@ -575,7 +584,10 @@ impl Store {
             batches.push((hash_at(k.value(), 0)?, seq_of(k.value())?, BatchRecord::decode(v.value())?));
         }
         for (order, seq, br) in batches {
-            let Some(&prov) = order_provider.get(&order) else { continue };
+            let Some(&(cust, prov)) = order_info.get(&order) else { continue };
+            if cust == prov {
+                continue;
+            }
             let m = by_provider.entry(prov).or_default();
             m.accepted = m.accepted.saturating_add(1);
             if br.result.is_some() {
@@ -591,7 +603,9 @@ impl Store {
             if br.receipt.is_some() {
                 m.receipted = m.receipted.saturating_add(1);
             }
-            if br.ruling.is_some() {
+            if let Some(ref raw_ruling) = br.ruling
+                && AuthFile::decode(raw_ruling).and_then(|f| f.bool("for_provider")).ok() == Some(false)
+            {
                 m.disputed = m.disputed.saturating_add(1);
             }
         }
@@ -788,7 +802,13 @@ impl Store {
         } else {
             (bombyx_wallet::service::result_commitment(order, batch.seq, &batch.input_commitment, &stored), String::new())
         };
-        let r = StoredResult { blob, commitment, avail: avail_text, release_at: rules::avail_release(&batch, tip) };
+        // Require uploading at least AVAIL_GRACE_BLOCKS + MIN_ONCHAIN_DELIVER_BLOCKS before deliver_by
+        // to earn provider-side avail release; otherwise set release_at = u64::MAX so a malicious provider
+        // cannot wait until `deliver_by - 10` to strip the customer's 30-block grace period and force a
+        // full-quote on-chain Deliver. (Customer/arbitrator still see the signed avail commitment.)
+        let has_grace = tip.saturating_add(rules::AVAIL_GRACE_BLOCKS + rules::MIN_ONCHAIN_DELIVER_BLOCKS) <= batch.deliver_by;
+        let release_at = if has_grace { rules::avail_release(&batch, tip) } else { u64::MAX };
+        let r = StoredResult { blob, commitment, avail: avail_text, release_at };
         self.write(|txn| {
             let mut br = Self::batch_w(txn, order, seq)?.ok_or_else(|| format!("no batch {seq} for order {order}"))?;
             if let Some(existing) = br.result {
@@ -867,7 +887,10 @@ impl Store {
             br.ruling = Some(canon);
             Self::put(txn, BATCHES, &batch_key(order, seq), &br.encode())?;
             Self::event_w(txn, order, seq, EventKind::RulingAccepted, now, false)?;
-            if let Some(rec) = Self::order_w(txn, order)? {
+            if let Some(rec) = Self::order_w(txn, order)?
+                && rec.customer != rec.provider
+                && f.bool("for_provider").ok() == Some(false)
+            {
                 Self::update_metrics_w(txn, &rec.provider, |m| m.disputed = m.disputed.saturating_add(1))?;
             }
             Ok(())
@@ -968,7 +991,8 @@ impl Store {
                 let oid = hash_at(k.value(), 0)?;
                 let p = Proposal::decode(v.value())?;
                 let opened = Self::order_w(txn, &oid)?.is_some();
-                let accepted_stale = p.accepted.is_some() && now >= p.created.saturating_add(ACCEPTED_HANDOFF_TTL_SECS);
+                let accepted_stale = p.accepted.is_some()
+                    && now >= p.accepted_at.unwrap_or(p.created).saturating_add(ACCEPTED_HANDOFF_TTL_SECS);
                 if p.expired(now) || opened || accepted_stale {
                     if stale_global.len() < 128 {
                         stale_global.push((oid, p));
@@ -994,7 +1018,7 @@ impl Store {
             if total >= MAX_PROPOSALS_TOTAL {
                 return Err("gateway proposal registry is full; retry later".into());
             }
-            let p = Proposal { customer, provider, created: now, draft: draft.to_string(), accepted: None };
+            let p = Proposal { customer, provider, created: now, draft: draft.to_string(), accepted: None, accepted_at: None };
             Self::put(txn, PROPOSALS, order.as_bytes(), &p.encode())?;
             Self::put(txn, PROPOSAL_INBOX, &todo_key(&provider, order), &[])
         })
@@ -1012,6 +1036,7 @@ impl Store {
                 None => {}
             }
             p.accepted = Some(accepted.to_string());
+            p.accepted_at = Some(now);
             Self::put(txn, PROPOSALS, order.as_bytes(), &p.encode())?;
             txn.open_table(PROPOSAL_INBOX).map_err(se)?.remove(todo_key(&p.provider, order).as_slice()).map_err(se)?;
             Ok(())
@@ -1651,5 +1676,31 @@ mod tests {
             s.submit_batch(&e, 10, &f, &t.m, inp, false, 1002).unwrap();
             assert!(s.proposal(&oid).unwrap().is_none(), "submit_batch must clear opened proposal {i}");
         }
+
+        // 3) Proposal accepted 30 min after creation must NOT be wiped immediately on the next submit_proposal.
+        let delayed_oid = Hash48([0xD1; 48]);
+        let other_oid = Hash48([0xD2; 48]);
+        s.submit_proposal(&delayed_oid, cust_addr, t.prov, "draft-d", 1000).unwrap();
+        s.accept_proposal(&delayed_oid, "accepted-d", 2800).unwrap();
+        s.submit_proposal(&other_oid, cust_addr, t.prov, "draft-o", 2805).unwrap();
+        assert!(s.proposal(&delayed_oid).unwrap().is_some(), "accepted proposal must survive 900s from accepted_at, not created");
+
+        // 4) Late result upload (<40 blocks before deliver_by) sets release_at = u64::MAX so provider cannot bypass AVAIL_GRACE_BLOCKS.
+        let late_oid = Hash48([0xE1; 48]);
+        let mut le = t.e;
+        le.order_id = late_oid;
+        let ic = input_commitment(&t.m, &late_oid, 1, inp);
+        let req = AuthRequest::Batch { seq: 1, cumulative: amt(Q), price: amt(Q), deliver_by: 100, input: ic };
+        let f = sign(&t.gw.chain, &t.cust, late_oid, req).unwrap();
+        s.submit_batch(&le, 10, &f, &t.m, inp, false, 3000).unwrap();
+        let late_res = s.submit_result(&late_oid, 1, &result(), 90, 3010).unwrap();
+        assert_eq!(late_res.release_at, u64::MAX, "late upload at deliver_by - 10 must withhold provider avail release");
+        assert!(!late_res.avail.is_empty(), "customer/arbitrator still receive signed avail commitment");
+
+        // 5) Provider-winning ruling (for_provider=true) must NOT increment provider's disputed counter.
+        let before_disputed = s.provider_metrics(&t.prov).unwrap().disputed;
+        let win = sign(&t.gw.chain, &kp(5), late_oid, AuthRequest::Ruling { seq: 1, for_provider: true, penalty: Amount::ZERO }).unwrap();
+        s.submit_ruling(&late_oid, 1, &win, 3020).unwrap();
+        assert_eq!(s.provider_metrics(&t.prov).unwrap().disputed, before_disputed);
     }
 }

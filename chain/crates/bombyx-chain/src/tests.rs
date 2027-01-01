@@ -1553,3 +1553,101 @@ fn deep_fork_side_caps_locator_and_mined_difficulty_liveness() {
     let col_m = MEntry { header: col_h, coinbase: col_cb, vote_pk: voter().public_key().clone() };
     assert_eq!(dc.accept_mined(&col_m, &col_cert, NOW), Err(ChainError::NotAfterFinal));
 }
+
+#[test]
+fn side_tblock_nonempty_reuse_and_mined_vote_key_rotation_are_bounded() {
+    use crate::testkit::sign;
+    let mut p = committee_params();
+    p.ledger.final_depth = 3;
+    p.coinbase_maturity = 20;
+    let c = chain_with(p.clone());
+    let prod = bombyx_crypto::VoteKeypair::from_seed(&[0xC3; 32]);
+
+    for _ in 1..=6u64 {
+        let pos = tip_pos(&c);
+        let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, &prod);
+        let s = slot_after(&pos, std::slice::from_ref(&m));
+        let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), &prod);
+        c.accept_tblock(&b, NOW).unwrap();
+    }
+    let fork_pos = tip_pos(&c);
+    // Advance tip by 2 mined blocks; remember the first mined block M to try reusing it in side blocks.
+    let m1 = mine_m_at(&c, &fork_pos.id, &fork_pos.last_m, &addr(&kp(2)), 0, &prod);
+    let s1 = slot_after(&fork_pos, std::slice::from_ref(&m1));
+    let b1 = sign(raw_t(&c, &fork_pos, s1, vec![m1.clone()], vec![]), &prod);
+    c.accept_tblock(&b1, NOW).unwrap();
+    let p2 = tip_pos(&c);
+    let m2 = mine_m_at(&c, &p2.id, &p2.last_m, &addr(&kp(2)), 0, &prod);
+    let s2 = slot_after(&p2, std::slice::from_ref(&m2));
+    let b2 = sign(raw_t(&c, &p2, s2, vec![m2], vec![]), &prod);
+    c.accept_tblock(&b2, NOW).unwrap();
+
+    // Non-empty side block reuse of honest mined block M1 off fork_pos must cap at 2 per (parent, leader_key).
+    let mut accepted_nonempty = 0usize;
+    let mut rejected_nonempty = false;
+    let mut first_side_id = None;
+    for i in 1..=5u64 {
+        let s = s1 + p.ledger.backup_after_slots + i;
+        let sb = sign(raw_t(&c, &fork_pos, s, vec![m1.clone()], vec![]), &prod);
+        match c.accept_tblock(&sb, NOW) {
+            Ok(AcceptOutcome::SideChain) => {
+                if first_side_id.is_none() {
+                    first_side_id = Some(sb.id());
+                }
+                accepted_nonempty += 1;
+            }
+            Err(ChainError::NotAfterFinal) => {
+                rejected_nonempty = true;
+                break;
+            }
+            other => panic!("unexpected non-empty side outcome: {other:?}"),
+        }
+    }
+    assert_eq!(accepted_nonempty, 2);
+    assert!(rejected_nonempty, "reusing honest mined block M in side tblocks must cap at 2");
+
+    // Advancing finality past fork_pos + 2 must prune orphaned side block payloads from BLOCKS.
+    for _ in 0..6 {
+        let pos = tip_pos(&c);
+        let m = mine_m_at(&c, &pos.id, &pos.last_m, &addr(&kp(2)), 0, &prod);
+        let s = slot_after(&pos, std::slice::from_ref(&m));
+        let b = sign(raw_t(&c, &pos, s, vec![m], vec![]), &prod);
+        c.accept_tblock(&b, NOW).unwrap();
+    }
+    assert!(c.block(&first_side_id.unwrap()).unwrap().is_none(), "move_final must prune orphaned side block payloads");
+
+    // Mined side-block vote_key rotation off an unfinalized parent must hit MAX_MINED_PER_PARENT_GLOBAL = 32.
+    let anchor_pos = tip_pos(&c);
+    let mut parent_pos = tip_pos(&c);
+    let m_tip = mine_m_at(&c, &parent_pos.id, &parent_pos.last_m, &addr(&kp(2)), 0, &prod);
+    let s_tip = slot_after(&parent_pos, std::slice::from_ref(&m_tip));
+    let b_tip = sign(raw_t(&c, &parent_pos, s_tip, vec![m_tip], vec![]), &prod);
+    c.accept_tblock(&b_tip, NOW).unwrap();
+    parent_pos = anchor_pos;
+    let mut accepted_mined = 0usize;
+    let mut capped_mined = false;
+    for i in 1..=40u8 {
+        let fresh = bombyx_crypto::VoteKeypair::from_seed(&[i.wrapping_add(0x40); 32]);
+        let (mut mh, cb) = c
+            .mined_template(
+                &parent_pos.id,
+                &parent_pos.last_m,
+                addr(&kp(4)),
+                fresh.public_key().key_id(),
+                mined_time(&c, parent_pos.mh + 1) + u64::from(i),
+            )
+            .unwrap();
+        let cert = DevHashWork::mine(&mut mh, 0, u64::MAX).unwrap();
+        let me = MEntry { header: mh, coinbase: cb, vote_pk: fresh.public_key().clone() };
+        match c.accept_mined(&me, &cert, NOW) {
+            Ok(MinedOutcome::Accepted) => accepted_mined += 1,
+            Err(ChainError::NotAfterFinal) => {
+                capped_mined = true;
+                break;
+            }
+            other => panic!("unexpected accept_mined outcome: {other:?}"),
+        }
+    }
+    assert_eq!(accepted_mined, 32);
+    assert!(capped_mined, "rotating vote_key must still hit MAX_MINED_PER_PARENT_GLOBAL");
+}

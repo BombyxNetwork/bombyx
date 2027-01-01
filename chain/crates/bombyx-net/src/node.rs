@@ -373,7 +373,7 @@ struct Peer {
     link: Link,
     best_height: u64,
     want: VecDeque<Hash48>,
-    inflight: HashMap<InvItem, Instant>,
+    inflight: HashMap<InvItem, (Instant, bool)>,
     recent_inflight: HashMap<InvItem, Instant>,
     progress: bool,
     last_side: Option<(u64, Hash48)>,
@@ -383,6 +383,8 @@ struct Peer {
     vote_refill: Instant,
     evidence_tokens: u64,
     evidence_refill: Instant,
+    tx_tokens: u64,
+    tx_refill: Instant,
     compact_slot: (u64, u32),
     justified_slot: (u64, u32),
     data_tokens: u64,
@@ -392,6 +394,8 @@ struct Peer {
 
 const DATA_TOKENS_MAX: u64 = 32_768;
 const DATA_TOKENS_PER_SEC: u64 = 16_384;
+const TX_TOKENS_MAX: u64 = 256;
+const TX_TOKENS_PER_SEC: u64 = 64;
 const INV_STALL_FALLBACK: Duration = Duration::from_secs(5);
 const MAX_STALL_STRIKES: u8 = 8;
 const MAX_INV_FALLBACKS: usize = 4;
@@ -416,6 +420,20 @@ impl Peer {
             return false;
         }
         self.data_tokens -= cost;
+        true
+    }
+
+    fn take_tx_token(&mut self) -> bool {
+        let elapsed_ms = u64::try_from(self.tx_refill.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let add = elapsed_ms.saturating_mul(TX_TOKENS_PER_SEC) / 1000;
+        if add > 0 {
+            self.tx_tokens = self.tx_tokens.saturating_add(add).min(TX_TOKENS_MAX);
+            self.tx_refill = Instant::now();
+        }
+        if self.tx_tokens == 0 {
+            return false;
+        }
+        self.tx_tokens -= 1;
         true
     }
 }
@@ -458,19 +476,9 @@ struct Core {
 }
 
 fn cacheable(e: &MempoolError) -> bool {
-    matches!(
-        e,
-        MempoolError::Missing(_)
-            | MempoolError::Conflict(_)
-            | MempoolError::FeeTooLow { .. }
-            | MempoolError::Full
-            | MempoolError::Coinbase
-            | MempoolError::Chain(
-                ChainError::Immature { .. }
-                    | ChainError::Locked { .. }
-                    | ChainError::InsufficientInputs { .. }
-            )
-    )
+    // Cache all benign mempool rejections (self.rejects is cleared on every tip change) so a peer
+    // cannot trigger repeated uncached ML-DSA / Wasm validation loops on the single-threaded Core.
+    e.is_benign()
 }
 
 impl Core {
@@ -575,6 +583,8 @@ impl Core {
                 vote_refill: at,
                 evidence_tokens: ledger::EVIDENCE_TOKENS_MAX,
                 evidence_refill: at,
+                tx_tokens: TX_TOKENS_MAX,
+                tx_refill: at,
                 compact_slot: (0, 0),
                 justified_slot: (0, 0),
                 data_tokens: DATA_TOKENS_MAX,
@@ -735,7 +745,7 @@ impl Core {
                 self.inv_fallbacks.insert(it, fallbacks);
             }
             if let Some(p) = self.peers.get_mut(&next) {
-                p.inflight.insert(it, Instant::now());
+                p.inflight.insert(it, (Instant::now(), true));
             }
             self.req.insert(it, next);
             let _ = self.send(next, &Message::GetData(vec![it]));
@@ -808,7 +818,7 @@ impl Core {
             p.want = want;
             let t = Instant::now();
             for it in &req {
-                p.inflight.insert(*it, t);
+                p.inflight.insert(*it, (t, true));
             }
             if req.is_empty() && n == 0 && p.want.is_empty() && p.progress {
                 p.progress = false;
@@ -827,23 +837,23 @@ impl Core {
 
     fn on_tick(&mut self) {
         self.sh.sweep_bans();
-        let stale: Vec<u64> = self.peers.iter().filter(|(_, p)| p.inflight.values().any(|t| t.elapsed() > REQUEST_TIMEOUT)).map(|(k, _)| *k).collect();
+        let stale: Vec<u64> = self.peers.iter().filter(|(_, p)| p.inflight.values().any(|(t, _)| t.elapsed() > REQUEST_TIMEOUT)).map(|(k, _)| *k).collect();
         for id in stale {
             self.drop_peer(id, "request timeout");
         }
         for p in self.peers.values_mut() {
             p.recent_inflight.retain(|_, t| t.elapsed() <= REQUEST_TIMEOUT);
         }
-        // Periodic IBD recovery: if a peer is ahead and idle (e.g. a prior GetBlocks was rate-limited), re-request.
+        // Periodic IBD recovery: if a peer is ahead and idle (e.g. a prior GetBlocks was rate-limited
+        // or a gap block was evicted from pending), re-request locators from our current tip.
         if !self.synced() {
             let local_h = self.chain.tip().map(|(_, e)| e.ledger_height).unwrap_or(0);
             let retry: Vec<u64> = self
                 .peers
                 .iter()
-                .filter(|(pid, p)| {
+                .filter(|(_, p)| {
                     p.want.is_empty()
                         && p.inflight_of(InvKind::Block) == 0
-                        && !self.gossip.pending.crowded_for(**pid)
                         && p.best_height > local_h
                         && p.last_getblocks.is_none_or(|t| t.elapsed() >= IBD_RETRY_INTERVAL)
                 })
@@ -896,9 +906,10 @@ impl Core {
             Message::NotFound(items) => {
                 let mut strike = false;
                 for it in &items {
-                    if self.take_inflight(id, it.kind, &it.id) {
-                        // Only strike on NotFound for durable items; Tx/Vote can legitimately be evicted before GetData.
-                        if matches!(it.kind, InvKind::Block | InvKind::Mined | InvKind::FinalProof) {
+                    if let Some(announced) = self.take_inflight(id, it.kind, &it.id) {
+                        // Only strike on NotFound for durable items the peer actually announced;
+                        // speculative fallback requests (announced == false) and evictable Tx/Vote never strike.
+                        if announced && matches!(it.kind, InvKind::Block | InvKind::Mined | InvKind::FinalProof) {
                             strike = true;
                         }
                         self.retry_fallback(*it, id);
@@ -963,6 +974,7 @@ impl Core {
 
     fn on_inv(&mut self, id: u64, items: Vec<InvItem>) {
         let synced = self.synced();
+        let mut had_block_inv = false;
         let mut want_blocks = Vec::new();
         let mut get = Vec::new();
         let mut reassign = Vec::new();
@@ -986,6 +998,9 @@ impl Core {
             InvKind::Block => 0,
         };
         for it in items {
+            if it.kind == InvKind::Block {
+                had_block_inv = true;
+            }
             let mut stalled_owner = None;
             if let Some(&owner) = self.req.get(&it) {
                 // If an earlier peer has withheld an announced item for >5s, allow an honest peer to take over;
@@ -995,7 +1010,7 @@ impl Core {
                         .peers
                         .get(&owner)
                         .and_then(|p| p.inflight.get(&it))
-                        .is_some_and(|t| t.elapsed() >= INV_STALL_FALLBACK);
+                        .is_some_and(|(t, _)| t.elapsed() >= INV_STALL_FALLBACK);
                 if !stalled {
                     if owner != id && it.kind != InvKind::Block {
                         if self.inv_fallbacks.len() >= 4_096 {
@@ -1084,6 +1099,7 @@ impl Core {
             self.strike_peer(owner, "stalled announced item");
         }
         let Some(p) = self.peers.get_mut(&id) else { return };
+        let stale_side_retry = had_block_inv && want_blocks.is_empty() && p.last_side.take().is_some();
         for h in want_blocks {
             if p.want.len() < MAX_WANT && !p.want.contains(&h) {
                 p.want.push_back(h);
@@ -1095,7 +1111,7 @@ impl Core {
             if p.inflight_of(it.kind) >= in_flight_cap(it.kind) {
                 continue;
             }
-            p.inflight.insert(it, t);
+            p.inflight.insert(it, (t, true));
             req.push(it);
         }
         for it in &req {
@@ -1105,6 +1121,9 @@ impl Core {
             if !self.send(id, &Message::GetData(chunk.to_vec())) {
                 return;
             }
+        }
+        if stale_side_retry {
+            self.get_blocks(id);
         }
         self.pump(id);
     }
@@ -1116,24 +1135,64 @@ impl Core {
             if !seen.insert(it) {
                 continue;
             }
-            let cost = match it.kind {
+            let base_cost = match it.kind {
                 InvKind::Block | InvKind::Mined => 2,
                 _ => 1,
             };
-            if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(cost)) {
+            if !self.peers.get_mut(&id).is_some_and(|p| p.take_data_tokens(base_cost)) {
                 // Never lie with NotFound when rate-limited; stop serving this batch cleanly.
                 break;
             }
-            let m = match it.kind {
+            let (m, payload_len) = match it.kind {
                 InvKind::Block => match self.chain.tindex(&it.id) {
-                    Ok(Some(e)) if e.status == Status::Valid => self.chain.block_bytes(&it.id).ok().flatten().map(Message::Block),
-                    _ => None,
+                    Ok(Some(e)) if e.status == Status::Valid => match self.chain.block_bytes(&it.id).ok().flatten() {
+                        Some(b) => {
+                            let len = b.len();
+                            (Some(Message::Block(b)), len)
+                        }
+                        None => (None, 0),
+                    },
+                    _ => (None, 0),
                 },
-                InvKind::Tx => self.mempool.get(&it.id).map(|t| Message::Tx(t.encode())),
-                InvKind::Mined => self.chain.mined(&it.id).ok().flatten().map(|(e, c)| Message::Mined(e.encode_mined(&c))),
-                InvKind::Vote => self.vote_bytes(&it.id).map(Message::Vote),
-                InvKind::FinalProof => self.proof_bytes(&it.id).map(Message::FinalProof),
+                InvKind::Tx => match self.mempool.get(&it.id) {
+                    Some(t) => {
+                        let b = t.encode();
+                        let len = b.len();
+                        (Some(Message::Tx(b)), len)
+                    }
+                    None => (None, 0),
+                },
+                InvKind::Mined => match self.chain.mined(&it.id).ok().flatten() {
+                    Some((e, c)) => {
+                        let b = e.encode_mined(&c);
+                        let len = b.len();
+                        (Some(Message::Mined(b)), len)
+                    }
+                    None => (None, 0),
+                },
+                InvKind::Vote => match self.vote_bytes(&it.id) {
+                    Some(b) => {
+                        let len = b.len();
+                        (Some(Message::Vote(b)), len)
+                    }
+                    None => (None, 0),
+                },
+                InvKind::FinalProof => match self.proof_bytes(&it.id) {
+                    Some(b) => {
+                        let len = b.len();
+                        (Some(Message::FinalProof(b)), len)
+                    }
+                    None => (None, 0),
+                },
             };
+            if payload_len > 4096
+                && let Some(p) = self.peers.get_mut(&id)
+            {
+                // Charge proportional bandwidth/CPU tokens (~1 token per 4 KiB) so large multi-MB blocks
+                // cannot starve the single-threaded Core event loop.
+                let extra = (payload_len as u64) / 4096;
+                p.data_tokens = p.data_tokens.saturating_sub(extra);
+            }
             match m {
                 Some(m) => {
                     if !self.send(id, &m) {
@@ -1154,7 +1213,7 @@ impl Core {
             Err(_) => return self.ban(id, "malformed block"),
         };
         let bid = block.id();
-        if !self.take_inflight(id, InvKind::Block, &bid) && !self.take_recent_inflight(id, InvKind::Block, &bid) {
+        if self.take_inflight(id, InvKind::Block, &bid).is_none() && !self.take_recent_inflight(id, InvKind::Block, &bid) {
             return self.drop_peer(id, "unsolicited block");
         }
         let _ = self.accept_t(block, Some(id));
@@ -1168,8 +1227,11 @@ impl Core {
             Err(_) => return self.ban(id, "malformed tx"),
         };
         let tid = tx.txid();
-        if !self.take_inflight(id, InvKind::Tx, &tid) && !self.take_recent_inflight(id, InvKind::Tx, &tid) {
+        if self.take_inflight(id, InvKind::Tx, &tid).is_none() && !self.take_recent_inflight(id, InvKind::Tx, &tid) {
             return self.drop_peer(id, "unsolicited tx");
+        }
+        if !self.peers.get_mut(&id).is_some_and(|p| p.take_tx_token()) {
+            return;
         }
         if self.submit_tx(tx, Some(id)).is_ok() {
             let waiting: Vec<(Hash48, u64)> = self.gossip.parked.keys().copied().collect();

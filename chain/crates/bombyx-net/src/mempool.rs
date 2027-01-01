@@ -32,7 +32,18 @@ pub enum MempoolError {
 
 impl MempoolError {
     pub fn is_benign(&self) -> bool {
-        !matches!(self, Self::Sanity(_) | Self::Coinbase | Self::Chain(ChainError::BadSignature { .. }))
+        !matches!(
+            self,
+            Self::Sanity(_)
+                | Self::Coinbase
+                | Self::Chain(
+                    ChainError::BadSignature { .. }
+                        | ChainError::BadCode { .. }
+                        | ChainError::AddressMismatch { .. }
+                        | ChainError::SaltAuthority { .. }
+                        | ChainError::LockedInput { .. }
+                )
+        )
     }
 }
 
@@ -186,11 +197,32 @@ impl Mempool {
             if byte_fee < min {
                 return Err(MempoolError::FeeTooLow { fee: byte_fee, min, size });
             }
-        } else if matches!(tx, Transaction::Order { .. })
-            && (tx.signed_inputs().len() > 16 || tx.outputs().len() > 8 || size > 96 * 1024)
-            && fee.atoms() < min
-        {
-            return Err(MempoolError::FeeTooLow { fee: fee.atoms(), min, size });
+        } else if let Transaction::Order { action, funding, outputs, .. } = tx {
+            // Keep zero-fee liveness strictly for compact unfunded order transitions (no funding inputs,
+            // <= 4 outputs, <= 16 KiB). Require normal byte fees for padded/funded txs and tiny-delta
+            // Challenge spam (+1 atom loops) so attackers cannot bloat the chain for free.
+            let tiny_challenge = match action {
+                bombyx_tx::OrderAction::Challenge { receipt, .. } => {
+                    spent.first().and_then(|e| match &e.out.lock {
+                        bombyx_tx::Lock::Escrow(es) => es.closing.map(|c| {
+                            // Always allow an unfunded first challenge (closing.cumulative == settled, even for small
+                            // tool batches); require normal byte fees for repeated tiny-delta Challenge spam loops.
+                            c.cumulative > es.settled
+                                && receipt.cumulative.atoms().saturating_sub(c.cumulative.atoms()) < 10_000
+                        }),
+                        _ => None,
+                    }).unwrap_or(false)
+                }
+                _ => false,
+            };
+            let funding_ok = match action {
+                bombyx_tx::OrderAction::Dispute { .. } => funding.len() <= 2,
+                _ => funding.is_empty(),
+            };
+            let zero_fee_ok = funding_ok && outputs.len() <= 4 && size <= 24 * 1024 && !tiny_challenge;
+            if !zero_fee_ok && fee.atoms() < min {
+                return Err(MempoolError::FeeTooLow { fee: fee.atoms(), min, size });
+            }
         }
         // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
         // so refundable gas_limit inflation cannot displace transfers or starve contract slots.

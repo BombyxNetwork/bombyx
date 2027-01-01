@@ -630,3 +630,60 @@ fn stale_compact_not_after_final_does_not_ban_honest_peer() {
     assert!(n.banned().is_empty(), "stale NotAfterFinal compact must not ban peer");
     assert_eq!(n.info().unwrap().peers, 1);
 }
+
+#[test]
+fn unverified_orphan_flood_does_not_stall_honest_peer_sync() {
+    let p = ConsensusParams { genesis_timestamp: unix() - 2_000, ..params() };
+    let src = Src::new(p.clone());
+    src.extend(&addr(&kp(9)), vec![]);
+    let n = node(src.replay(), vec![]);
+    let mut attacker = Raw::to(&n);
+    let mut honest = Raw::to(&n);
+    wait("two peers connected", || n.info().unwrap().peers == 2);
+
+    // Attacker floods 16 unverified orphan TBlocks (random unknown leader_key and unknown parent).
+    // Because unverified orphans are strictly capped and crowded_for is per-peer, honest peer sync is unaffected.
+    let tip_slot = src.c.tip().unwrap().1.slot;
+    let tip_lh = src.c.tip().unwrap().1.ledger_height;
+    let mut fake_items = Vec::new();
+    let mut fake_blocks = std::collections::HashMap::new();
+    for i in 0..16u8 {
+        let mut h = src.c.header(&src.c.tip().unwrap().0).unwrap().unwrap();
+        h.parent = Hash48([i.wrapping_add(0x90); 48]);
+        h.ledger_height = tip_lh + 1;
+        h.slot = tip_slot + 1;
+        h.leader_key = Hash48([i.wrapping_add(0xA0); 48]);
+        h.mined_root = bombyx_consensus::mined_root(&[]);
+        h.tx_root = bombyx_consensus::tx_root(&[]);
+        h.aux_root = bombyx_consensus::Aux::default().root();
+        let b = bombyx_consensus::SignedTBlock {
+            header: h,
+            leader_sig: bombyx_crypto::VoteKeypair::from_seed(&[i.wrapping_add(0xB0); 32]).sign_deterministic(&h.id()),
+            mined: vec![],
+            txs: vec![],
+            aux: bombyx_consensus::Aux::default(),
+        };
+        let id = b.id();
+        fake_items.push(InvItem { kind: InvKind::Block, id });
+        fake_blocks.insert(id, b.encode());
+    }
+    attacker.send(&Message::Inv(fake_items)).unwrap();
+    let req = attacker.recv_until(|m| matches!(m, Message::GetData(_))).unwrap();
+    if let Message::GetData(items) = req {
+        for it in items {
+            if let Some(raw) = fake_blocks.get(&it.id) {
+                attacker.send(&Message::Block(raw.clone())).unwrap();
+            }
+        }
+    }
+
+    // Honest peer announces and delivers a real next block immediately -> victim accepts it without stalling.
+    let next = src.empty_t();
+    let next_id = next.id();
+    honest.send(&Message::Inv(vec![InvItem { kind: InvKind::Block, id: next_id }])).unwrap();
+    honest
+        .recv_until(|m| matches!(m, Message::GetData(items) if items.iter().any(|it| it.id == next_id)))
+        .unwrap();
+    honest.send(&Message::Block(next.encode())).unwrap();
+    wait("honest peer syncs cleanly despite attacker orphan flood", || n.info().unwrap().tip == next_id);
+}

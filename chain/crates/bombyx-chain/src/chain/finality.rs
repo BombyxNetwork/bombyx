@@ -460,7 +460,15 @@ impl Chain {
             return Ok(true);
         };
         let newer_offence = match ev {
-            Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
+            Evidence::Votes(a, b) => {
+                let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len);
+                let offence_slot = a.link.target_slot.max(b.link.target_slot);
+                let slash_slot = match last_slot {
+                    Some(s) => Some(s),
+                    None => self.slot_at_mh_r(txn, last_mh)?,
+                };
+                epoch_end > last_mh || slash_slot.is_some_and(|s| offence_slot > s)
+            }
             Evidence::Blocks((h, _), _) => {
                 let slash_slot = match last_slot {
                     Some(s) => Some(s),
@@ -500,7 +508,15 @@ impl Chain {
             return Ok(true);
         };
         let newer_offence = match ev {
-            Evidence::Votes(a, _) => a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len) > last_mh,
+            Evidence::Votes(a, b) => {
+                let epoch_end = a.link.epoch.saturating_add(1).saturating_mul(self.params.ledger.epoch_len);
+                let offence_slot = a.link.target_slot.max(b.link.target_slot);
+                let slash_slot = match last_slot {
+                    Some(s) => Some(s),
+                    None => self.slot_at_mh_w(txn, last_mh)?,
+                };
+                epoch_end > last_mh || slash_slot.is_some_and(|s| offence_slot > s)
+            }
             Evidence::Blocks((h, _), _) => {
                 let slash_slot = match last_slot {
                     Some(s) => Some(s),
@@ -525,6 +541,24 @@ impl Chain {
 
     fn voidable_r(&self, txn: &ReadTransaction, tip: &TIndexEntry, h: &TBlockHeader) -> Result<bool, ChainError> {
         if self.void_floor_r(txn, tip.mining_height / self.params.ledger.epoch_len)?.is_none_or(|lo| h.slot < lo) {
+            return Ok(false);
+        }
+        // Mirror consensus `voidable()`: verify `h.leader_key` actually produced the active-chain block at `h.slot`
+        // so stale/foreign keys cannot fill `VotePool.evidence` with un-includable non-leader block equivocations.
+        let mut cur = *tip;
+        while cur.slot > h.slot && cur.ledger_height > 0 {
+            let Some(raw) = rget(txn, TINDEX, cur.parent.as_bytes())? else {
+                return Ok(false);
+            };
+            cur = TIndexEntry::decode(&raw).map_err(st)?;
+        }
+        if cur.slot != h.slot || cur.ledger_height == 0 {
+            return Ok(false);
+        }
+        let Some(mb) = rget(txn, MBLOCKS, cur.seat.as_bytes())? else {
+            return Ok(false);
+        };
+        if Header::read(&mut Reader::new(&mb)).map_err(st)?.vote_key != h.leader_key {
             return Ok(false);
         }
         let key = voided_key(h.slot, &h.leader_key);
@@ -660,7 +694,7 @@ impl Chain {
         let mat = self.params.coinbase_maturity;
         let mut can_slash = !self.offence_slashed_w(txn, ev)?;
         match ev {
-            Evidence::Votes(a, _) => {
+            Evidence::Votes(a, b) => {
                 // Reject future-epoch, non-committee, or expired vote equivocation evidence.
                 let Some(c) = self.committee(txn, a.link.epoch)? else {
                     return Ok(EvidenceAction::Reject);
@@ -672,10 +706,15 @@ impl Chain {
                 if epoch_end.saturating_add(mat) <= mining_height {
                     return Ok(EvidenceAction::Reject);
                 }
-                if let Some((last_mh, _)) = self.latest_slash_w(txn, &offender)?
-                    && epoch_end <= last_mh
-                {
-                    return Ok(EvidenceAction::Reject);
+                if let Some((last_mh, last_slot)) = self.latest_slash_w(txn, &offender)? {
+                    let offence_slot = a.link.target_slot.max(b.link.target_slot);
+                    let slash_slot = match last_slot {
+                        Some(s) => Some(s),
+                        None => self.slot_at_mh_w(txn, last_mh)?,
+                    };
+                    if epoch_end <= last_mh && slash_slot.is_none_or(|s| offence_slot <= s) {
+                        return Ok(EvidenceAction::Reject);
+                    }
                 }
             }
             Evidence::Blocks((hb, _), _) => {

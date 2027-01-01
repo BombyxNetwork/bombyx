@@ -1688,18 +1688,36 @@ fn authenticated_job_registers_worker_and_small_surplus_payout_succeeds() {
     assert_eq!(ro_shift, SHIFT, "unauthenticated /v1/job must stay read-only");
 
     // Small-surplus payout (e.g. 0.02 BOMX surplus over owed amount, far below worst-case 1 MiB fee reserve)
-    // must build a valid payout batch instead of falsely returning Ok(None).
+    // combined with 1,000 x 1-atom attacker dust UTXOs must ignore the dust and still build a compact payout batch.
     let pk = pool_key();
     let pool_addr = address_of(&pk);
     let reg = std::collections::HashSet::from([pool_addr]);
     let owed = Amount::from_atoms(100_000_000).unwrap(); // 1.00 BOMX
     let coin_val = Amount::from_atoms(102_000_000).unwrap(); // only 0.02 BOMX surplus
-    let coins = vec![(OutPoint { txid: bombyx_primitives::Hash48([0x44; 48]), index: 0 }, TxOut::pay(coin_val, pool_addr))];
+    let mut coins = vec![(OutPoint { txid: bombyx_primitives::Hash48([0x44; 48]), index: 0 }, TxOut::pay(coin_val, pool_addr))];
+    for i in 0..1_000u32 {
+        let mut h = [0x55u8; 48];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        coins.push((OutPoint { txid: bombyx_primitives::Hash48(h), index: 0 }, TxOut::pay(Amount::from_atoms(1).unwrap(), pool_addr)));
+    }
     let batch = crate::payout::build_batch(&chain, &pk, &reg, pool_addr, coins, &[(ma, owed)], Amount::from_atoms(1_000_000).unwrap())
         .unwrap()
-        .expect("small-surplus hot wallet must still build a payout batch");
+        .expect("dust-sprayed small-surplus hot wallet must still build a compact payout batch");
     assert_eq!(batch.pays, vec![(ma, owed)]);
+    assert_eq!(batch.tx.signed_inputs().len(), 1, "must select only the 1 economic UTXO and ignore 1000 dust UTXOs");
     assert!(batch.fee.atoms() < 2_000_000);
+
+    // Per-miner vardiff pending cap: 1 free key polling 32 distinct workers must NOT evict another honest miner's worker.
+    let honest_m = miner(97);
+    let honest_w = crate::store::WorkerName::parse("honest-slow").unwrap();
+    let _ = app.pool.job_for(Some((honest_m, honest_w)), 1000).unwrap();
+    let spam_m = miner(98);
+    for i in 0..32 {
+        let sw = crate::store::WorkerName::parse(&format!("spam-{i}")).unwrap();
+        let _ = app.pool.job_for(Some((spam_m, sw)), 1001 + i).unwrap();
+    }
+    let (_, honest_eased) = app.pool.job_for(Some((honest_m, honest_w)), 1600).unwrap();
+    assert!(honest_eased > SHIFT, "honest slow miner must remain in pending and ease despite attacker worker spam");
 
     drop(rt);
     drop(node);

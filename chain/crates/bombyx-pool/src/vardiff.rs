@@ -88,9 +88,25 @@ pub struct Vardiff {
     pending: HashMap<(Address, WorkerName), WorkerDiff>,
 }
 
+const MAX_PENDING_PER_MINER: usize = 16;
+const MAX_VERIFIED_PER_MINER: usize = 256;
+
 fn evict_oldest(map: &mut HashMap<(Address, WorkerName), WorkerDiff>, cap: usize) {
     if map.len() >= cap
         && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| *k)
+    {
+        map.remove(&oldest);
+    }
+}
+
+fn evict_oldest_for_miner(map: &mut HashMap<(Address, WorkerName), WorkerDiff>, miner: Address, per_miner_cap: usize) {
+    let count = map.keys().filter(|(m, _)| *m == miner).count();
+    if count >= per_miner_cap
+        && let Some(oldest) = map
+            .iter()
+            .filter(|((m, _), _)| *m == miner)
+            .min_by_key(|(_, v)| v.last_seen)
+            .map(|(k, _)| *k)
     {
         map.remove(&oldest);
     }
@@ -130,6 +146,7 @@ impl Vardiff {
         if let Some(entry) = self.pending.get_mut(&key) {
             return ease_if_idle(self.cfg, entry, now);
         }
+        evict_oldest_for_miner(&mut self.pending, miner, MAX_PENDING_PER_MINER);
         evict_oldest(&mut self.pending, self.cfg.max_workers);
         let init = base_shift.clamp(self.cfg.min_shift, self.cfg.max_shift);
         self.pending.insert(
@@ -181,6 +198,7 @@ impl Vardiff {
                     last_seen: now,
                 }
             });
+            evict_oldest_for_miner(&mut self.verified, *miner, MAX_VERIFIED_PER_MINER);
             evict_oldest(&mut self.verified, self.cfg.max_workers);
             self.verified.insert(key, promoted);
         }

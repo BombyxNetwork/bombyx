@@ -433,10 +433,14 @@ impl ToolMeter {
             .and_then(Value::as_str)
             .ok_or("fallback_content must be a string")?;
         let parsed = Article::parse(content).map_err(|e| format!("fallback_content: {e}"))?;
-        if b.get("output") != Some(&parsed.to_value()) {
+        let canonical = parsed.to_value();
+        if b.get("output") != Some(&canonical) {
             return Err("output must equal the parsed fallback_content".into());
         }
-        Ok(Some(content.to_string()))
+        // Bill tokens on canonical compact JSON rather than raw fallback_content so whitespace,
+        // redundant escapes, or duplicate keys cannot inflate billed fallback output tokens.
+        let canon_str = serde_json::to_string(&canonical).map_err(|e| format!("canonical fallback json: {e}"))?;
+        Ok(Some(canon_str))
     }
 
     pub fn metered(&self, input: &[u8], result: &[u8]) -> Result<Usage> {

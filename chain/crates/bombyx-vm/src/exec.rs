@@ -235,6 +235,7 @@ pub fn validate_code(code: &[u8]) -> Result<(), Failure> {
         return Err(Failure::BadModule("missing entrypoint: () -> i32".into()));
     }
     let mut store = Store::new(&rt.engine, Frame::scratch());
+    let _ = store.set_fuel(u64::MAX);
     store.limiter(|f| &mut f.limits);
     let inst = rt.linker.instantiate_and_start(&mut store, &module).map_err(|e| Failure::BadModule(e.to_string()))?;
     inst.get_memory(&store, "memory").ok_or_else(|| Failure::BadModule("missing memory export".into()))?;

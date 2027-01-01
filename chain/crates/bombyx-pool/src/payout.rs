@@ -130,6 +130,13 @@ pub fn available(store: &Store, rpc: &Rpc, address: Address) -> Result<Available
 
 fn final_conflict(w: &HotWallet<'_>, p: &Payout, final_height: u64) -> Result<bool> {
     let inputs = p.transaction()?.spent_outpoints();
+    // If an input's parent tx no longer exists on the canonical chain after `final_height >= p.conflict_since`,
+    // that input was orphaned on a reorged branch and can never become valid again -> safely drop the payout.
+    for op in &inputs {
+        if chain_tx(&w.rpc, op.txid)?.is_none() {
+            return Ok(true);
+        }
+    }
     let mut cursor = None;
     loop {
         let (page, next) = address_txs(&w.rpc, w.address, cursor.as_deref(), 100)?;
@@ -218,8 +225,35 @@ pub fn build_batch(
     due: &[(Address, Amount)],
     min: Amount,
 ) -> Result<Option<Batch>> {
+    // Filter out uneconomical dust UTXOs (costing more in ML-DSA witness bytes than their value)
+    // so an attacker cannot dust-spray the public pool address to drain fees or wedge payouts.
+    const PER_INPUT_FEE: u64 = 5_500 * FEE_PER_BYTE;
+    coins.retain(|(_, o)| o.value.atoms() > PER_INPUT_FEE);
+    if coins.is_empty() {
+        return Ok(None);
+    }
     coins.sort_by(|a, b| b.1.value.cmp(&a.1.value).then(a.0.cmp(&b.0)));
-    let mut limit = coins.len().min(MAX_INPUTS);
+    let max_limit = coins.len().min(MAX_INPUTS);
+    let due_sum = due.iter().try_fold(Amount::ZERO, |a, (_, x)| a.checked_add(*x)).map_err(|e| e.to_string())?;
+    // Select only the minimal descending prefix needed to cover `due_sum + est_fee` rather than
+    // greedily sweeping all `MAX_INPUTS` UTXOs on every payout cycle.
+    let mut limit = 0usize;
+    let mut running = Amount::ZERO;
+    for (_, o) in coins.iter().take(max_limit) {
+        limit += 1;
+        running = running.checked_add(o.value).map_err(|e| e.to_string())?;
+        let est_bytes = limit
+            .saturating_mul(5_500)
+            .saturating_add(due.len().saturating_add(1).saturating_mul(41))
+            .saturating_add(256)
+            .min(MAX_TX_BYTES);
+        let est_fee = Amount::from_atoms((est_bytes as u64).saturating_mul(FEE_PER_BYTE)).map_err(|e| e.to_string())?;
+        if let Ok(need) = due_sum.checked_add(est_fee)
+            && running >= need
+        {
+            break;
+        }
+    }
     loop {
         let used = &coins[..limit];
         let total = used.iter().try_fold(Amount::ZERO, |a, (_, o)| a.checked_add(o.value)).map_err(|e| e.to_string())?;
