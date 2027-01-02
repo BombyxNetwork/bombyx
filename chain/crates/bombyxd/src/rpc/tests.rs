@@ -136,21 +136,44 @@ fn batch_rejects_heavy_utxo_and_order_scans() {
     assert!(single_orders.get("result").is_some(), "single getordersof failed: {single_orders}");
 
     // Inside a JSON-RPC batch, heavy scan methods must be rejected with -32600.
+    let prog = "11".repeat(32);
     let batch = call(
         a,
         &json!([
             {"jsonrpc":"2.0","id":10,"method":"getutxos","params":[addr]},
             {"jsonrpc":"2.0","id":11,"method":"getordersof","params":[addr]},
             {"jsonrpc":"2.0","id":12,"method":"simulatecall","params":[]},
-            {"jsonrpc":"2.0","id":13,"method":"getinfo"}
+            {"jsonrpc":"2.0","id":13,"method":"getprogramaccounts","params":[prog]},
+            {"jsonrpc":"2.0","id":14,"method":"getlogs","params":[prog]},
+            {"jsonrpc":"2.0","id":15,"method":"getinfo"}
         ]),
     );
     let arr = batch.as_array().unwrap();
-    assert_eq!(arr.len(), 4);
+    assert_eq!(arr.len(), 6);
     assert_eq!(err_code(&arr[0]), -32600);
     assert_eq!(err_code(&arr[1]), -32600);
     assert_eq!(err_code(&arr[2]), -32600);
-    assert!(arr[3].get("result").is_some());
+    assert_eq!(err_code(&arr[3]), -32600);
+    assert_eq!(err_code(&arr[4]), -32600);
+    assert!(arr[5].get("result").is_some());
+
+    // Single calls to getmultipleaccounts, getprogramaccounts, getlogs, and getrecentpriorityfees succeed.
+    let brc1 = bombyx_vm::system_program_id("brc1").to_string();
+    let multi = call(a, &json!({"jsonrpc":"2.0","id":20,"method":"getmultipleaccounts","params":[[brc1, prog]]}));
+    let marr = multi["result"].as_array().unwrap();
+    assert_eq!(marr.len(), 2);
+    assert!(marr[0].is_object() && marr[0]["executable"] == json!(true));
+    assert!(marr[1].is_null());
+
+    let pa = call(a, &json!({"jsonrpc":"2.0","id":21,"method":"getprogramaccounts","params":[bombyx_vm::loader_id().to_string(), null, null, null, 10]}));
+    assert!(pa["result"]["accounts"].as_array().unwrap().len() >= 5, "expected genesis system programs");
+
+    let logs = call(a, &json!({"jsonrpc":"2.0","id":22,"method":"getlogs","params":[brc1, 0, 0]}));
+    assert_eq!(logs["result"]["logs"].as_array().unwrap().len(), 0);
+
+    let pfees = call(a, &json!({"jsonrpc":"2.0","id":23,"method":"getrecentpriorityfees","params":[]}));
+    assert!(pfees["result"]["byte_fee_p50"].as_u64().unwrap() >= 1);
+    assert!(pfees["result"]["gas_price_p50"].as_u64().unwrap() >= 1);
 }
 
 #[test]

@@ -64,7 +64,7 @@ fn method_table_matches_spec() {
     let (ws, spec): (Vec<_>, Vec<_>) = spec.into_iter().partition(|(m, _)| super::WS_ONLY.contains(&m.as_str()));
     let ws_names = [("subscribe", "topic"), ("unsubscribe", "subscription")];
     assert_eq!(ws, ws_names.map(|(m, p)| (m.to_string(), vec![p.to_string()])).to_vec());
-    assert_eq!(spec.len(), 30, "{spec:?}");
+    assert_eq!(spec.len(), 34, "{spec:?}");
     let ours: Vec<(String, Vec<String>)> =
         METHODS.iter().map(|(m, p, _)| (m.to_string(), p.iter().map(|x| x.to_string()).collect())).collect();
     assert_eq!(ours, spec);
@@ -82,7 +82,7 @@ fn param_shape_errors() {
             continue;
         }
         assert_eq!(err(&s, m, json!([true])).code, -32602, "{m} wrong type");
-        if *m != "estimatefee" {
+        if *m != "estimatefee" && *m != "getrecentpriorityfees" {
             assert_eq!(err(&s, m, json!([])).code, -32602, "{m} missing");
         }
     }

@@ -448,6 +448,73 @@ pub struct StateSnapshot {
 }
 
 impl StateSnapshot {
+    /// Batch-loads up to `ids.len()` accounts from a single MVCC read snapshot.
+    pub fn accounts(&self, ids: &[Hash32]) -> Result<Vec<Option<bombyx_vm::Account>>, ChainError> {
+        let t = self.txn.open_table(ACCOUNTS).map_err(st)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let acc = t
+                .get(id.as_bytes().as_slice())
+                .map_err(st)?
+                .map(|g| bombyx_vm::Account::decode(g.value()).map_err(st))
+                .transpose()?;
+            out.push(acc);
+        }
+        Ok(out)
+    }
+
+    /// Scans accounts owned by `program` from this MVCC snapshot with optional `prefix`, exact `data_size`,
+    /// key cursor `after`, result page `limit`, and hard `max_scan` cap to prevent unbounded table scans.
+    /// Returns `(matches, next_cursor, scan_truncated)`.
+    #[allow(clippy::type_complexity)]
+    pub fn program_accounts(
+        &self,
+        program: &Hash32,
+        prefix: &[u8],
+        data_size: Option<usize>,
+        after: Option<&Hash32>,
+        limit: usize,
+        max_scan: usize,
+    ) -> Result<(Vec<(Hash32, bombyx_vm::Account)>, Option<Hash32>, bool), ChainError> {
+        use std::ops::Bound;
+        let t = self.txn.open_table(ACCOUNTS).map_err(st)?;
+        let iter = match after {
+            Some(cur) => t.range((Bound::Excluded(cur.as_bytes().as_slice()), Bound::Unbounded::<&[u8]>)),
+            None => t.range(..),
+        }
+        .map_err(st)?;
+        let mut out = Vec::with_capacity(limit.min(128));
+        let mut last_seen: Option<Hash32> = None;
+        let mut truncated = false;
+        for (scanned, entry) in iter.enumerate() {
+            if scanned >= max_scan {
+                truncated = true;
+                break;
+            }
+            let (k, v) = entry.map_err(st)?;
+            let id = Hash32(k.value().try_into().map_err(|_| st("bad account key"))?);
+            last_seen = Some(id);
+            let acc = bombyx_vm::Account::decode(v.value()).map_err(st)?;
+            if acc.owner != *program {
+                continue;
+            }
+            if let Some(sz) = data_size
+                && acc.data.len() != sz
+            {
+                continue;
+            }
+            if !prefix.is_empty() && !acc.data.starts_with(prefix) {
+                continue;
+            }
+            out.push((id, acc));
+            if out.len() >= limit {
+                return Ok((out, Some(id), false));
+            }
+        }
+        let next = if truncated { last_seen } else { None };
+        Ok((out, next, truncated))
+    }
+
     pub fn simulate_call(&self, body: &bombyx_tx::CallBody, signers: &[Address]) -> Result<Simulated, ChainError> {
         let bad = |m: String| ChainError::BadSimulation(m);
         use bombyx_tx::contract::{MAX_CALL_ACCOUNTS, MAX_CALL_DATA};

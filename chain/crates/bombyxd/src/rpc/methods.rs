@@ -169,6 +169,10 @@ pub const METHODS: &[(&str, &[&str], Handler)] = &[
     ("getorder", &["order_id"], getorder),
     ("getordersof", &["address"], getordersof),
     ("getaccount", &["id"], getaccount),
+    ("getmultipleaccounts", &["ids"], getmultipleaccounts),
+    ("getprogramaccounts", &["program", "prefix_hex", "data_size", "after", "limit"], getprogramaccounts),
+    ("getlogs", &["program", "from_height", "to_height", "topic", "limit"], getlogs),
+    ("getrecentpriorityfees", &["accounts"], getrecentpriorityfees),
     ("getreceipts", &["block_id"], getreceipts),
     ("simulatecall", &["program", "accounts", "data_hex", "gas", "deposit", "signers"], simulatecall),
     ("gettemplate", &["payee"], gettemplate),
@@ -572,6 +576,259 @@ fn getaccount(svc: &Service, p: &Params<'_>) -> RpcResult {
             "executable": a.executable,
             "data_hex": hex::encode(&a.data),
         })
+    }))
+}
+
+const MAX_MULTI_ACCOUNTS: usize = 100;
+const MAX_PROGRAM_ACCOUNTS_LIMIT: usize = 100;
+const DEFAULT_PROGRAM_ACCOUNTS_LIMIT: usize = 50;
+const MAX_PROGRAM_ACCOUNTS_SCAN: usize = 20_000;
+const MAX_PREFIX_BYTES: usize = 64;
+const MAX_LOG_RANGE: u64 = 256;
+const DEFAULT_LOG_RANGE: u64 = 64;
+const MAX_LOGS_LIMIT: usize = 200;
+const DEFAULT_LOGS_LIMIT: usize = 100;
+const PRIORITY_FEE_WINDOW: u64 = 20;
+const MAX_PRIORITY_ACCOUNTS: usize = 16;
+
+fn account_obj(id: Hash32, a: &bombyx_vm::Account) -> Value {
+    json!({
+        "id": id.to_string(),
+        "owner": a.owner.to_string(),
+        "balance": atoms(a.balance),
+        "executable": a.executable,
+        "data_hex": hex::encode(&a.data),
+    })
+}
+
+fn getmultipleaccounts(svc: &Service, p: &Params<'_>) -> RpcResult {
+    let arr = p
+        .req(0)?
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= MAX_MULTI_ACCOUNTS)
+        .ok_or_else(|| RpcError::params(format!("ids must be an array of 1..={MAX_MULTI_ACCOUNTS} 64-hex account IDs")))?;
+    let mut ids = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| RpcError::params(format!("ids[{i}] must be a 64-hex string")))?;
+        let id = bombyx_wallet::parse_id(s).map_err(|_| RpcError::params(format!("ids[{i}] must be 64 hex characters")))?;
+        ids.push(id);
+    }
+    let snap = svc.node.snapshot().map_err(node_err)?;
+    let list = snap.accounts(&ids).map_err(|e| RpcError::internal(e.to_string()))?;
+    drop(snap);
+    Ok(Value::Array(
+        ids.into_iter()
+            .zip(list)
+            .map(|(id, a)| opt_json(a, |acc| account_obj(id, &acc)))
+            .collect(),
+    ))
+}
+
+fn getprogramaccounts(svc: &Service, p: &Params<'_>) -> RpcResult {
+    let program = p.id(0)?;
+    let prefix = match p.opt_str(1)? {
+        None | Some("") => Vec::new(),
+        Some(h) => {
+            let b = hex::decode(h).map_err(|e| RpcError::params(format!("prefix_hex: {e}")))?;
+            if b.len() > MAX_PREFIX_BYTES {
+                return Err(RpcError::params(format!("prefix_hex exceeds {MAX_PREFIX_BYTES} bytes")));
+            }
+            b
+        }
+    };
+    let data_size = match p.u64(2)? {
+        None => None,
+        Some(n) => Some(usize::try_from(n).map_err(|_| RpcError::params("data_size out of range"))?),
+    };
+    let after = match p.opt_str(3)? {
+        None => None,
+        Some(s) => Some(bombyx_wallet::parse_id(s).map_err(|_| RpcError::params("after must be 64 hex characters"))?),
+    };
+    let limit = match p.u64(4)? {
+        None => DEFAULT_PROGRAM_ACCOUNTS_LIMIT,
+        Some(n) if (1..=MAX_PROGRAM_ACCOUNTS_LIMIT as u64).contains(&n) => usize::try_from(n).unwrap_or(DEFAULT_PROGRAM_ACCOUNTS_LIMIT),
+        Some(_) => return Err(RpcError::params(format!("limit must be in 1..={MAX_PROGRAM_ACCOUNTS_LIMIT}"))),
+    };
+    let snap = svc.node.snapshot().map_err(node_err)?;
+    let (matches, next, truncated) = snap
+        .program_accounts(&program, &prefix, data_size, after.as_ref(), limit, MAX_PROGRAM_ACCOUNTS_SCAN)
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    drop(snap);
+    let accounts: Vec<Value> = matches.into_iter().map(|(id, a)| account_obj(id, &a)).collect();
+    Ok(json!({
+        "accounts": accounts,
+        "next": opt_json(next, |id| Value::String(id.to_string())),
+        "truncated": truncated,
+    }))
+}
+
+fn getlogs(svc: &Service, p: &Params<'_>) -> RpcResult {
+    let program = p.id(0)?;
+    let tip_h = svc.node.info().map_err(node_err)?.height;
+    let to_h = p.u64(2)?.unwrap_or(tip_h).min(tip_h);
+    let default_from = to_h.saturating_sub(DEFAULT_LOG_RANGE.saturating_sub(1));
+    let from_h = p.u64(1)?.unwrap_or(default_from);
+    if from_h > to_h {
+        return Err(RpcError::params("from_height must be <= to_height"));
+    }
+    if to_h.saturating_sub(from_h).saturating_add(1) > MAX_LOG_RANGE {
+        return Err(RpcError::params(format!("block range exceeds maximum of {MAX_LOG_RANGE} blocks")));
+    }
+    let topic_prefix: Option<Vec<u8>> = match p.opt_str(3)? {
+        None | Some("") => None,
+        Some(t) => {
+            if t.len() > 8 || !t.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(RpcError::params("topic must be 1..=8 printable ASCII characters"));
+            }
+            let mut v = Vec::with_capacity(11);
+            v.extend_from_slice(b"EVT");
+            let mut padded = [0u8; 8];
+            padded[..t.len()].copy_from_slice(t.as_bytes());
+            v.extend_from_slice(&padded);
+            Some(v)
+        }
+    };
+    let limit = match p.u64(4)? {
+        None => DEFAULT_LOGS_LIMIT,
+        Some(n) if (1..=MAX_LOGS_LIMIT as u64).contains(&n) => usize::try_from(n).unwrap_or(DEFAULT_LOGS_LIMIT),
+        Some(_) => return Err(RpcError::params(format!("limit must be in 1..={MAX_LOGS_LIMIT}"))),
+    };
+
+    let mut logs = Vec::new();
+    let mut truncated = false;
+    'blocks: for h in from_h..=to_h {
+        let Some(bid) = svc.node.active_id(h).map_err(node_err)? else { continue };
+        let Some(rs) = svc.node.receipts(bid).map_err(node_err)? else { continue };
+        if rs.is_empty() {
+            continue;
+        }
+        let block_opt = load_block(svc, BlockRef::Id(bid))?;
+        for r in &rs {
+            let txid = block_opt
+                .as_ref()
+                .and_then(|(_, b)| usize::try_from(r.tx).ok().and_then(|i| b.tx_at(i)))
+                .map(|t| t.txid().to_string());
+            for l in &r.logs {
+                if l.program != program {
+                    continue;
+                }
+                if let Some(pref) = &topic_prefix
+                    && !l.data.starts_with(pref)
+                {
+                    continue;
+                }
+                if logs.len() >= limit {
+                    truncated = true;
+                    break 'blocks;
+                }
+                logs.push(json!({
+                    "height": h,
+                    "block": bid.to_string(),
+                    "tx": r.tx,
+                    "txid": txid,
+                    "program": l.program.to_string(),
+                    "data_hex": hex::encode(&l.data),
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "from_height": from_h,
+        "to_height": to_h,
+        "logs": logs,
+        "truncated": truncated,
+    }))
+}
+
+fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len().saturating_sub(1)).saturating_mul(pct) / 100;
+    sorted[idx]
+}
+
+fn getrecentpriorityfees(svc: &Service, p: &Params<'_>) -> RpcResult {
+    let filter_accounts: Vec<Hash32> = match p.opt(0) {
+        None => Vec::new(),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .filter(|a| a.len() <= MAX_PRIORITY_ACCOUNTS)
+                .ok_or_else(|| RpcError::params(format!("accounts must be an array of at most {MAX_PRIORITY_ACCOUNTS} 64-hex IDs")))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| RpcError::params(format!("accounts[{i}] must be a 64-hex string")))?;
+                out.push(bombyx_wallet::parse_id(s).map_err(|_| RpcError::params(format!("accounts[{i}] must be 64 hex characters")))?);
+            }
+            out
+        }
+    };
+    let info = svc.node.info().map_err(node_err)?;
+    let tip = info.height;
+    let start = tip.saturating_sub(PRIORITY_FEE_WINDOW.saturating_sub(1)).max(1);
+    let mut all_byte_rates: Vec<u64> = Vec::new();
+    let mut all_gas_prices: Vec<u64> = Vec::new();
+    let mut samples = Vec::new();
+
+    if tip >= 1 {
+        for h in start..=tip {
+            let Some(bid) = svc.node.active_id(h).map_err(node_err)? else { continue };
+            let mut b_rates: Vec<u64> = svc
+                .node
+                .block_fees(bid)
+                .map_err(node_err)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| if s.size > 0 { s.byte_fee / u64::from(s.size) } else { 0 })
+                .collect();
+            let mut g_prices: Vec<u64> = Vec::new();
+            let mut tx_count = b_rates.len();
+            if let Some((_, blk)) = load_block(svc, BlockRef::Id(bid))? {
+                let mut calls_matched = 0usize;
+                for tx in &blk.txs {
+                    if let Transaction::Call { call, .. } = tx {
+                        let hit = filter_accounts.is_empty()
+                            || filter_accounts.contains(&call.program)
+                            || call.accounts.iter().any(|m| m.writable && filter_accounts.contains(&m.id));
+                        if hit {
+                            g_prices.push(call.gas_price);
+                            calls_matched += 1;
+                        }
+                    }
+                }
+                if !filter_accounts.is_empty() {
+                    tx_count = calls_matched;
+                }
+            }
+            b_rates.sort_unstable();
+            g_prices.sort_unstable();
+            all_byte_rates.extend_from_slice(&b_rates);
+            all_gas_prices.extend_from_slice(&g_prices);
+            samples.push(json!({
+                "height": h,
+                "txs": tx_count,
+                "min_byte_fee": b_rates.first().copied().unwrap_or(0),
+                "p50_byte_fee": percentile_u64(&b_rates, 50),
+                "max_byte_fee": b_rates.last().copied().unwrap_or(0),
+                "p50_gas_price": percentile_u64(&g_prices, 50),
+                "max_gas_price": g_prices.last().copied().unwrap_or(0),
+            }));
+        }
+    }
+    all_byte_rates.sort_unstable();
+    all_gas_prices.sort_unstable();
+    let min_byte = bombyx_net::mempool::MIN_FEE_PER_BYTE;
+    let min_gas = bombyx_tx::contract::MIN_GAS_PRICE;
+    Ok(json!({
+        "window_blocks": samples.len(),
+        "mempool_txs": info.mempool_txs,
+        "mempool_bytes": info.mempool_bytes,
+        "byte_fee_p50": percentile_u64(&all_byte_rates, 50).max(min_byte),
+        "byte_fee_p90": percentile_u64(&all_byte_rates, 90).max(min_byte),
+        "gas_price_p50": percentile_u64(&all_gas_prices, 50).max(min_gas),
+        "gas_price_p90": percentile_u64(&all_gas_prices, 90).max(min_gas),
+        "samples": samples,
     }))
 }
 

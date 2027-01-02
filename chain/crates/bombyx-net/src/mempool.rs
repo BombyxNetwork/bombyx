@@ -7,6 +7,10 @@ use bombyx_tx::{OutPoint, Transaction, TxError};
 
 pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MIN_FEE_PER_BYTE: u64 = 1;
+/// Minimum fee-rate bump required to replace a conflicting mempool transaction (+15%, BIP-125 style).
+pub const RBF_MIN_BUMP_PCT: u128 = 115;
+/// Maximum number of conflicting mempool transactions a single replacement may evict.
+pub const MAX_RBF_CONFLICTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MempoolError {
@@ -222,8 +226,18 @@ impl Mempool {
             return Err(MempoolError::Chain(ChainError::Window));
         }
         let ops = tx.spent_outpoints();
-        if let Some(op) = ops.iter().find(|op| self.spends.contains_key(op)) {
-            return Err(MempoolError::Conflict(*op));
+        let mut conflicts: Vec<(OutPoint, Hash48)> = Vec::new();
+        let mut conflict_ids: Vec<Hash48> = Vec::new();
+        for op in &ops {
+            if let Some(&cid) = self.spends.get(op) {
+                conflicts.push((*op, cid));
+                if !conflict_ids.contains(&cid) {
+                    conflict_ids.push(cid);
+                }
+            }
+        }
+        if conflict_ids.len() > MAX_RBF_CONFLICTS {
+            return Err(MempoolError::Conflict(conflicts[0].0));
         }
         let height = chain.tip()?.1.mining_height;
         let mut spent = Vec::with_capacity(ops.len());
@@ -336,7 +350,31 @@ impl Mempool {
             }
             _ => pre_fee,
         };
-        let evict = self.plan_eviction(rank_fee, size)?;
+        // Replace-By-Fee (RBF): if this tx spends inputs already claimed in the mempool, allow atomic replacement
+        // ONLY when: (1) fee rate beats every conflicting tx by >= +15%, and (2) absolute fee covers all
+        // displaced fees plus minimum relay fee for the replacement's own bytes.
+        let mut evict = Vec::new();
+        let mut freed_bytes = 0usize;
+        if !conflict_ids.is_empty() {
+            let mut old_fee_sum = 0u128;
+            for cid in &conflict_ids {
+                let Some(old) = self.txs.get(cid) else { continue };
+                let lhs = u128::from(rank_fee.atoms()) * (old.size as u128) * 100;
+                let rhs = u128::from(old.fee.atoms()) * (size as u128) * RBF_MIN_BUMP_PCT;
+                if lhs < rhs {
+                    return Err(MempoolError::Conflict(conflicts[0].0));
+                }
+                old_fee_sum = old_fee_sum.saturating_add(u128::from(old.fee.atoms()));
+                freed_bytes = freed_bytes.saturating_add(old.size);
+            }
+            let min_abs = old_fee_sum.saturating_add(u128::from(min));
+            if u128::from(rank_fee.atoms()) < min_abs {
+                return Err(MempoolError::Conflict(conflicts[0].0));
+            }
+            evict.extend(conflict_ids.iter().copied());
+        }
+        let extra_evict = self.plan_eviction_excluding(rank_fee, size, freed_bytes, &conflict_ids)?;
+        evict.extend(extra_evict);
         let (_fee, sigs) = chain.check_tx_memo(0, &canonical, &spent, height, memo)?;
         let owner_map: HashMap<OutPoint, Address> =
             ops.into_iter().zip(spent).filter_map(|(op, e)| e.out.lock.signer().map(|a| (op, a))).collect();
@@ -345,16 +383,20 @@ impl Mempool {
         Ok(Checked { txid, fee: rank_fee, size, evict, sigs, canonical, policies, owners, refs, zero_fee_order })
     }
 
-    fn plan_eviction(&self, fee: Amount, size: usize) -> Result<Vec<Hash48>, MempoolError> {
+    fn plan_eviction_excluding(&self, fee: Amount, size: usize, freed_bytes: usize, skip: &[Hash48]) -> Result<Vec<Hash48>, MempoolError> {
         if size > self.max_bytes {
             return Err(MempoolError::Full);
         }
-        let mut need = (self.bytes + size).saturating_sub(self.max_bytes);
+        let effective_bytes = self.bytes.saturating_sub(freed_bytes);
+        let mut need = (effective_bytes + size).saturating_sub(self.max_bytes);
         if need == 0 {
             return Ok(vec![]);
         }
-        let mut cands: Vec<(&Hash48, &Entry)> =
-            self.txs.iter().filter(|(_, e)| rate_lt((e.fee, e.size), (fee, size))).collect();
+        let mut cands: Vec<(&Hash48, &Entry)> = self
+            .txs
+            .iter()
+            .filter(|(id, e)| !skip.contains(id) && rate_lt((e.fee, e.size), (fee, size)))
+            .collect();
         cands.sort_by(|(_, a), (_, b)| {
             if rate_lt((a.fee, a.size), (b.fee, b.size)) {
                 std::cmp::Ordering::Less
@@ -574,7 +616,7 @@ mod tests {
         let id = mp.accept(&c, tx.clone()).unwrap();
         assert!(mp.contains(&id) && mp.len() == 1 && mp.bytes() == tx.encode().len());
         assert_eq!(mp.accept(&c, tx.clone()), Err(MempoolError::Known));
-        let dbl = pay(&c, &a, &addr(&kp(7)), 30_000);
+        let dbl = pay(&c, &a, &addr(&kp(7)), 20_000);
         assert!(matches!(mp.accept(&c, dbl), Err(MempoolError::Conflict(_))));
         let low = pay(&c, &b, &addr(&a), 100);
         assert!(matches!(mp.accept(&c, low), Err(MempoolError::FeeTooLow { .. })));
@@ -854,5 +896,46 @@ mod tests {
             mp.accept(&c, deliver),
             Err(MempoolError::Chain(ChainError::Order { err: bombyx_orders::OrderError::DeliveryLate, .. }))
         ));
+    }
+
+    #[test]
+    fn replace_by_fee_enforces_bump_and_protects_honest_tx() {
+        let c = funded(2);
+        let (alice, bob, carol) = (kp(1), kp(2), kp(3));
+        let (op, out) = coin(&c, &alice);
+        let make = |to: &Keypair, fee: u64| {
+            let val = out.value.atoms() - fee;
+            build_signed_transfer(&c.params().chain_id, &[(op, out.clone(), &alice)], vec![TxOut::pay(amt(val), addr(to))]).unwrap()
+        };
+
+        let mut mp = Mempool::default();
+        let tx_low = make(&bob, 20_000);
+        let low_id = mp.accept(&c, tx_low.clone()).unwrap();
+        assert_eq!(mp.len(), 1);
+
+        // Equal fee or tiny bump (< +15%) must be rejected with Conflict, keeping tx_low intact.
+        let tx_same = make(&carol, 20_000);
+        assert!(matches!(mp.accept(&c, tx_same), Err(MempoolError::Conflict(_))));
+        let tx_small = make(&carol, 21_500); // +7.5% < +15%
+        assert!(matches!(mp.accept(&c, tx_small), Err(MempoolError::Conflict(_))));
+        assert!(mp.contains(&low_id));
+
+        // High fee bump with an INVALID signature must fail verification WITHOUT evicting tx_low!
+        let mut tx_bad_sig = make(&carol, 60_000);
+        if let Some(inp) = tx_bad_sig.signed_inputs_mut().first_mut() {
+            let mut raw = *inp.witness.sigs[0].1.as_bytes();
+            raw[0] ^= 0xff;
+            inp.witness.sigs[0].1 = bombyx_crypto::Signature::from_bytes(&raw).unwrap();
+        }
+        assert!(matches!(mp.accept(&c, tx_bad_sig), Err(MempoolError::Chain(ChainError::BadSignature { .. }))));
+        assert!(mp.contains(&low_id), "failed replacement must never evict existing mempool tx");
+
+        // Valid replacement paying >= +15% fee rate AND covering old_fee + min_relay_fee atomically replaces tx_low.
+        let tx_high = make(&carol, 60_000);
+        let high_id = mp.accept(&c, tx_high).unwrap();
+        assert_ne!(high_id, low_id);
+        assert!(!mp.contains(&low_id));
+        assert!(mp.contains(&high_id));
+        assert_eq!(mp.len(), 1);
     }
 }
