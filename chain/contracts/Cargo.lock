@@ -33,7 +33,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombyx-example-dex"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
 name = "bombyx-example-noop"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
+name = "bombyx-example-oracle"
 version = "0.1.0"
 dependencies = [
  "bombyx-contract",
