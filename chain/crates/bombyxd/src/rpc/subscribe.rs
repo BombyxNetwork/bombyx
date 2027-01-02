@@ -116,9 +116,24 @@ impl Subs {
             NodeEvent::NewTip { id, height, mining_height, disconnected } => {
                 let result = json!({ "id": id.to_string(), "height": height, "mining_height": mining_height, "disconnected": disconnected });
                 let fork = self.tip.map(|t| t.saturating_sub(u64::try_from(*disconnected).unwrap_or(u64::MAX)));
-                let has_logs = self.topics.values().any(|t| matches!(t, Topic::Logs(_)));
-                let tip_receipts = if has_logs { svc.node.receipts(*id).ok().flatten() } else { None };
-                let tip_block = if tip_receipts.as_ref().is_some_and(|r| !r.is_empty()) {
+                let subscribed_log_progs: Vec<Hash32> = self
+                    .topics
+                    .values()
+                    .filter_map(|t| match t {
+                        Topic::Logs(p) => Some(*p),
+                        _ => None,
+                    })
+                    .collect();
+                let tip_receipts = if !subscribed_log_progs.is_empty() {
+                    svc.node.receipts(*id).ok().flatten()
+                } else {
+                    None
+                };
+                let has_matching_log = tip_receipts.as_ref().is_some_and(|rs| {
+                    rs.iter()
+                        .any(|r| r.logs.iter().any(|l| subscribed_log_progs.contains(&l.program)))
+                });
+                let tip_block = if has_matching_log {
                     svc.node
                         .block(BlockRef::Id(*id))
                         .ok()

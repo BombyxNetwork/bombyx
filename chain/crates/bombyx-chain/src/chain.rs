@@ -511,25 +511,28 @@ impl StateSnapshot {
             }
             let (k, v) = entry.map_err(st)?;
             let id = Hash32(k.value().try_into().map_err(|_| st("bad account key"))?);
-            let acc = bombyx_vm::Account::decode(v.value()).map_err(st)?;
-            if acc.owner != *program {
+            // Zero-copy pre-filter directly on raw redb bytes before decoding/copying up to 512 KiB of data.
+            let raw = v.value();
+            if raw.len() < bombyx_vm::ACCOUNT_FIXED_LEN || &raw[..32] != program.as_bytes() {
                 last_seen = Some(id);
                 continue;
             }
+            let raw_data = &raw[bombyx_vm::ACCOUNT_FIXED_LEN..];
             if let Some(sz) = data_size
-                && acc.data.len() != sz
+                && raw_data.len() != sz
             {
                 last_seen = Some(id);
                 continue;
             }
-            if !prefix.is_empty() && !acc.data.starts_with(prefix) {
+            if !prefix.is_empty() && !raw_data.starts_with(prefix) {
                 last_seen = Some(id);
                 continue;
             }
-            if !out.is_empty() && total_bytes.saturating_add(acc.data.len()) > max_data_bytes {
+            if !out.is_empty() && total_bytes.saturating_add(raw_data.len()) > max_data_bytes {
                 truncated = true;
                 break;
             }
+            let acc = bombyx_vm::Account::decode(raw).map_err(st)?;
             total_bytes = total_bytes.saturating_add(acc.data.len());
             last_seen = Some(id);
             out.push((id, acc));

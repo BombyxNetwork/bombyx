@@ -270,7 +270,8 @@ pub fn error_code(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `Signer` (enforces signer), `Program` (enforces executable), `Acc` (no checks).
 ///
 /// Struct-level `#[instruction(arg1: T1, ...)]` brings instruction arguments into scope for `seeds`, `space`,
-/// `realloc`, `owner`, `address`, `constraint`, and `close_withdraw`.
+/// `realloc`, `owner`, `address`, `constraint`, and `close_withdraw`. Structs using `#[instruction(...)]`,
+/// `close`, or `close_withdraw` must be declared inside the `#[program]` module.
 ///
 /// `#[account(...)]`: `mut`, `signer`, `executable`, `init`, `init_if_needed`, `space = expr`, `realloc = expr`,
 /// `close = field`, `close_withdraw = expr`, `signed_by = field [@ err]`, `has_one = other [@ err]`,

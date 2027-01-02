@@ -713,6 +713,7 @@ fn getlogs(svc: &Service, p: &Params<'_>) -> RpcResult {
     };
 
     let mut logs = Vec::new();
+    let mut total_log_bytes = 0usize;
     let mut truncated = false;
     'blocks: for h in from_h..=to_h {
         let Some(bid) = svc.node.active_id(h).map_err(node_err)? else { continue };
@@ -720,12 +721,10 @@ fn getlogs(svc: &Service, p: &Params<'_>) -> RpcResult {
         if rs.is_empty() {
             continue;
         }
-        let block_opt = load_block(svc, BlockRef::Id(bid))?;
+        // Only load and decode the full block lazily if at least one log in this block matches the filter.
+        let mut block_opt = None;
         for r in &rs {
-            let txid = block_opt
-                .as_ref()
-                .and_then(|(_, b)| usize::try_from(r.tx).ok().and_then(|i| b.tx_at(i)))
-                .map(|t| t.txid().to_string());
+            let mut txid: Option<Option<String>> = None;
             for l in &r.logs {
                 if l.program != program {
                     continue;
@@ -735,15 +734,33 @@ fn getlogs(svc: &Service, p: &Params<'_>) -> RpcResult {
                 {
                     continue;
                 }
-                if logs.len() >= limit {
+                if logs.len() >= limit
+                    || (!logs.is_empty() && total_log_bytes.saturating_add(l.data.len()) > MAX_RPC_ACCOUNT_DATA_BYTES)
+                {
                     truncated = true;
                     break 'blocks;
                 }
+                let txid_val = match &txid {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        if block_opt.is_none() {
+                            block_opt = Some(load_block(svc, BlockRef::Id(bid))?);
+                        }
+                        let resolved = block_opt
+                            .as_ref()
+                            .and_then(|o| o.as_ref())
+                            .and_then(|(_, b)| usize::try_from(r.tx).ok().and_then(|i| b.tx_at(i)))
+                            .map(|t| t.txid().to_string());
+                        txid = Some(resolved.clone());
+                        resolved
+                    }
+                };
+                total_log_bytes = total_log_bytes.saturating_add(l.data.len());
                 logs.push(json!({
                     "height": h,
                     "block": bid.to_string(),
                     "tx": r.tx,
-                    "txid": txid,
+                    "txid": txid_val,
                     "program": l.program.to_string(),
                     "data_hex": hex::encode(&l.data),
                 }));
@@ -802,7 +819,9 @@ fn getrecentpriorityfees(svc: &Service, p: &Params<'_>) -> RpcResult {
                 .collect();
             let mut g_prices: Vec<u64> = Vec::new();
             let mut tx_count = b_rates.len();
-            if let Some((_, blk)) = load_block(svc, BlockRef::Id(bid))? {
+            if !b_rates.is_empty()
+                && let Some((_, blk)) = load_block(svc, BlockRef::Id(bid))?
+            {
                 let mut calls_matched = 0usize;
                 for tx in &blk.txs {
                     if let Transaction::Call { call, .. } = tx {
