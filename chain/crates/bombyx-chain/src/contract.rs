@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use bombyx_primitives::{Amount, Hash32, MAX_AMOUNT};
 use bombyx_tx::{CallBody, Transaction, TxOut};
 use bombyx_crypto::Address;
-use bombyx_vm::{Account, Call, Env, Failure, Meta, Slot, deploy_deposit, execute, loader_id, min_balance, program_meta_id};
+use bombyx_vm::{
+    Account, Call, Env, ExecutionTrace, Failure, Meta, Slot, deploy_deposit, execute, execute_traced, loader_id,
+    min_balance, program_meta_id,
+};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::chain::ChainError;
@@ -157,6 +160,7 @@ pub(crate) fn deploy(ov: &mut impl Accounts, id: Hash32, code: &[u8], authority:
 
 pub(crate) struct Called {
     pub outcome: bombyx_vm::Outcome,
+    pub trace: Option<ExecutionTrace>,
     pub withdrawals: Vec<TxOut>,
     pub refund: Option<TxOut>,
     pub returned: u64,
@@ -178,13 +182,41 @@ impl Called {
 }
 
 pub(crate) fn call(ov: &mut impl Accounts, body: &CallBody, signers: Vec<Hash32>, refund: Option<Address>, env: Env) -> Result<Called, ChainError> {
+    call_inner(ov, body, signers, refund, env, false)
+}
+
+pub(crate) fn call_traced(
+    ov: &mut impl Accounts,
+    body: &CallBody,
+    signers: Vec<Hash32>,
+    refund: Option<Address>,
+    env: Env,
+    capture_trace: bool,
+) -> Result<Called, ChainError> {
+    call_inner(ov, body, signers, refund, env, capture_trace)
+}
+
+fn call_inner(
+    ov: &mut impl Accounts,
+    body: &CallBody,
+    signers: Vec<Hash32>,
+    refund: Option<Address>,
+    env: Env,
+    capture_trace: bool,
+) -> Result<Called, ChainError> {
     let mut slots = Vec::with_capacity(1 + body.accounts.len());
     slots.push(Slot { id: body.program, account: ov.load(&body.program)?, writable: false });
     for m in &body.accounts {
         slots.push(Slot { id: m.id, account: ov.load(&m.id)?, writable: m.writable });
     }
     let deposit = body.deposit.map(|d| (1 + usize::from(d.account), d.amount.atoms()));
-    let outcome = execute(Call { slots, program: 0, input: body.data.clone(), signers, deposit, gas_limit: body.gas_limit, env });
+    let vm_call = Call { slots, program: 0, input: body.data.clone(), signers, deposit, gas_limit: body.gas_limit, env };
+    let (outcome, trace) = if capture_trace {
+        let (o, t) = execute_traced(vm_call);
+        (o, Some(t))
+    } else {
+        (execute(vm_call), None)
+    };
     let unused = body.gas_limit.checked_sub(outcome.gas_used).ok_or_else(|| internal("gas used"))?;
     let fee_refund = unused.checked_mul(body.gas_price).ok_or_else(|| internal("fee refund"))?;
     let (withdrawals, returned) = if outcome.result.is_ok() {
@@ -201,5 +233,5 @@ pub(crate) fn call(ov: &mut impl Accounts, body: &CallBody, signers: Vec<Hash32>
         None if returned > 0 => return Err(internal("refund address")),
         _ => None,
     };
-    Ok(Called { outcome, withdrawals, refund, returned, fee_refund })
+    Ok(Called { outcome, trace, withdrawals, refund, returned, fee_refund })
 }

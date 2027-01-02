@@ -5,10 +5,12 @@ pub mod exec;
 pub mod gas;
 pub mod loader;
 pub mod system;
+pub mod trace;
 
 pub use account::{ACCOUNT_FIXED_LEN, UNOWNED, Account, Slot, encode_seeds, loader_id, min_balance, pda, program_id, program_id_salted, system_program_id};
-pub use exec::{Call, Env, Failure, Log, Outcome, execute, validate_code};
+pub use exec::{Call, Env, Failure, Log, Outcome, execute, execute_traced, validate_code};
 pub use loader::{LoaderIx, META_HEADER, Meta, deploy_deposit, program_meta_id};
+pub use trace::{AccountDiff, ExecutionTrace, FrameTrace};
 
 pub const MAX_CODE_BYTES: usize = 512 * 1024;
 pub const MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;

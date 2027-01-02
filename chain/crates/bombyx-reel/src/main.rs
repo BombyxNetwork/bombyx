@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod gas;
 mod journal;
 mod resolve;
 mod script;
@@ -11,7 +12,7 @@ mod node;
 
 use bombyx_wallet::Result;
 use bombyxd::{contract, contract_gen};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use config::Settings;
 use serde_json::{Value, json};
 use std::{
@@ -149,8 +150,33 @@ enum Cmd {
     },
     #[command(about = "Compile and check deployment limits")]
     Build,
-    #[command(about = "Build and run sandbox tests")]
+    #[command(about = "Build and run sandbox tests (Foundry-style verbosity, gas report, and fuzzing)")]
     Test {
+        #[arg(short = 'v', long = "verbose", action = ArgAction::Count, help = "Execution trace verbosity (-v errors, -vv logs, -vvv failing CPI traces, -vvvv all traces + diffs)")]
+        verbosity: u8,
+        #[arg(long, help = "Print a per-instruction gas report table after tests finish")]
+        gas_report: bool,
+        #[arg(long, help = "Only run tests whose names match this filter")]
+        match_test: Option<String>,
+        #[arg(long, help = "Number of iterations for fuzz tests (sets REEL_FUZZ_RUNS)")]
+        fuzz_runs: Option<usize>,
+        #[arg(long, help = "Deterministic RNG seed for fuzz/invariant tests (sets REEL_FUZZ_SEED)")]
+        fuzz_seed: Option<String>,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    #[command(about = "Record or check gas usage against .gas-snapshot")]
+    Snapshot {
+        #[arg(long, default_value = ".gas-snapshot", help = "Snapshot file path")]
+        file: PathBuf,
+        #[arg(long, conflicts_with = "diff", help = "Fail if any instruction's median gas regresses beyond --tolerance")]
+        check: bool,
+        #[arg(long, conflicts_with = "check", help = "Print gas diff against the existing snapshot without overwriting it")]
+        diff: bool,
+        #[arg(long, default_value = "0", help = "Allowed percentage gas growth before --check fails (e.g. 2.5)")]
+        tolerance: String,
+        #[arg(long, help = "Only run tests whose names match this filter")]
+        match_test: Option<String>,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -394,10 +420,44 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             let artifacts:Vec<_>=build(&s)?.iter().map(|a|json!({"path":a.path,"bytes":a.bytes,"deposit_atoms":a.deposit.to_string()})).collect();
             json!({"artifacts":artifacts})
         }
-        Cmd::Test { args } => {
+        Cmd::Test {
+            verbosity,
+            gas_report,
+            match_test,
+            fuzz_runs,
+            fuzz_seed,
+            args,
+        } => {
             reject_resume(&resume, "reel test")?;
-            build(&s)?;
-            let status = contract::test_command(&s.root, &args)
+            let artifacts = build(&s)?;
+            let mut cargo_args = Vec::new();
+            if let Some(m) = match_test {
+                cargo_args.push(m);
+            }
+            let has_nocapture = args.iter().any(|a| a == "--nocapture");
+            cargo_args.extend(args);
+            if verbosity > 0 && !has_nocapture {
+                cargo_args.push("--nocapture".to_string());
+            }
+            let gas_file = if gas_report {
+                Some(tempfile::NamedTempFile::new().map_err(|e| format!("create gas log: {e}"))?)
+            } else {
+                None
+            };
+            let mut cmd = contract::test_command(&s.root, &cargo_args);
+            if verbosity > 0 {
+                cmd.env("REEL_TRACE", verbosity.min(4).to_string());
+            }
+            if let Some(runs) = fuzz_runs {
+                cmd.env("REEL_FUZZ_RUNS", runs.to_string());
+            }
+            if let Some(seed) = fuzz_seed {
+                cmd.env("REEL_FUZZ_SEED", seed);
+            }
+            if let Some(f) = &gas_file {
+                cmd.env("REEL_GAS_LOG", f.path());
+            }
+            let status = cmd
                 .stdout(Stdio::from(std::io::stderr()))
                 .stderr(Stdio::inherit())
                 .status()
@@ -405,7 +465,74 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             if !status.success() {
                 return Err("cargo test failed. Check the diagnostics above.".into());
             }
-            json!({"tests":"passed"})
+            if let Some(f) = gas_file {
+                let raw = fs::read_to_string(f.path()).unwrap_or_default();
+                let stats = gas::parse_gas_log(&raw);
+                if !cli.json {
+                    eprint!("{}", gas::render_table(&artifacts, &stats));
+                }
+                json!({"tests": "passed", "gas": gas::stats_to_json(&stats)})
+            } else {
+                json!({"tests": "passed"})
+            }
+        }
+        Cmd::Snapshot {
+            file,
+            check,
+            diff,
+            tolerance,
+            match_test,
+            args,
+        } => {
+            reject_resume(&resume, "reel snapshot")?;
+            let _artifacts = build(&s)?;
+            let mut cargo_args = Vec::new();
+            if let Some(m) = match_test {
+                cargo_args.push(m);
+            }
+            cargo_args.extend(args);
+            let gas_file = tempfile::NamedTempFile::new().map_err(|e| format!("create gas log: {e}"))?;
+            let mut cmd = contract::test_command(&s.root, &cargo_args);
+            cmd.env("REEL_GAS_LOG", gas_file.path());
+            let status = cmd
+                .stdout(Stdio::from(std::io::stderr()))
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|e| format!("run cargo test: {e}"))?;
+            if !status.success() {
+                return Err("cargo test failed while collecting gas snapshot.".into());
+            }
+            let raw = fs::read_to_string(gas_file.path()).unwrap_or_default();
+            let stats = gas::parse_gas_log(&raw);
+            let snap_path = s.cli_path(&file);
+            if check || diff {
+                let tol_bps = gas::parse_tolerance_bps(&tolerance)?;
+                let baseline = gas::load_snapshot(&snap_path)?;
+                let diffs = gas::compare_snapshots(&baseline, &stats, tol_bps);
+                let regressions: Vec<_> = diffs.iter().filter(|d| d.regressed).collect();
+                if !cli.json {
+                    eprintln!("Gas snapshot diff ({}):\n{}", snap_path.display(), gas::render_diff(&diffs));
+                }
+                if check && !regressions.is_empty() {
+                    return Err(format!(
+                        "{} gas regression(s) exceeded tolerance ({tolerance}%)",
+                        regressions.len()
+                    ));
+                }
+                json!({
+                    "snapshot": snap_path,
+                    "entries": stats.len(),
+                    "regressions": regressions.len(),
+                    "gas": gas::stats_to_json(&stats),
+                })
+            } else {
+                write(&snap_path, &gas::format_snapshot(&stats))?;
+                json!({
+                    "snapshot": snap_path,
+                    "entries": stats.len(),
+                    "gas": gas::stats_to_json(&stats),
+                })
+            }
         }
         Cmd::Gen {
             lang,
@@ -484,4 +611,31 @@ fn global_final_and_restart_parse_in_both_positions() {
     assert_eq!(c.restart.as_deref(), Some("step1"));
     let d = Cli::try_parse_from(["reel", "run", "--restart", "step1"]).expect("restart after");
     assert_eq!(d.restart.as_deref(), Some("step1"));
+}
+
+#[test]
+fn foundry_test_and_snapshot_flags_parse() {
+    let t = Cli::try_parse_from([
+        "reel", "test", "-vvvv", "--gas-report", "--match-test", "wbomx", "--fuzz-runs", "512", "--fuzz-seed", "42",
+    ])
+    .expect("reel test flags");
+    match t.cmd {
+        Some(Cmd::Test { verbosity, gas_report, match_test, fuzz_runs, fuzz_seed, .. }) => {
+            assert_eq!(verbosity, 4);
+            assert!(gas_report);
+            assert_eq!(match_test.as_deref(), Some("wbomx"));
+            assert_eq!(fuzz_runs, Some(512));
+            assert_eq!(fuzz_seed.as_deref(), Some("42"));
+        }
+        _ => panic!("expected Cmd::Test"),
+    }
+    let s = Cli::try_parse_from(["reel", "snapshot", "--check", "--tolerance", "1.5"]).expect("reel snapshot flags");
+    match s.cmd {
+        Some(Cmd::Snapshot { check, diff, tolerance, .. }) => {
+            assert!(check);
+            assert!(!diff);
+            assert_eq!(tolerance, "1.5");
+        }
+        _ => panic!("expected Cmd::Snapshot"),
+    }
 }

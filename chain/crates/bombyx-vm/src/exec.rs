@@ -10,6 +10,7 @@ use wasmi_core::LimiterError;
 
 use crate::account::{min_balance, pda};
 use crate::gas::{self, per_bytes};
+use crate::trace::{ExecutionTrace, FrameTrace, compute_diffs};
 use crate::{
     Slot, MAX_ACCOUNTS, MAX_ACCOUNT_DATA, MAX_CODE_BYTES, MAX_CPI_DEPTH, MAX_HASH_DOMAIN, MAX_INPUT, MAX_LOG_BYTES,
     MAX_MEMORY_BYTES, MAX_PDA_SIGNERS, MAX_RECURSION_DEPTH, MAX_RETURN, MAX_SIGNERS, MAX_WITHDRAWALS,
@@ -109,6 +110,7 @@ struct Shared {
     ret: Vec<u8>,
     stack: Vec<Hash32>,
     env: Env,
+    trace_stack: Option<Vec<FrameTrace>>,
 }
 
 const MAX_TABLE_ELEMENTS: usize = 1_024;
@@ -305,26 +307,78 @@ impl Frame {
     }
 }
 
-pub fn execute(mut call: Call) -> Outcome {
+pub fn execute(call: Call) -> Outcome {
+    execute_inner(call, false).0
+}
+
+/// Executes `call` identically to [`execute`], additionally returning a structured [`ExecutionTrace`]
+/// (nested CPI call tree, per-frame gas, logs, return data, and account state diffs).
+///
+/// Tracing never alters VM execution semantics or gas accounting.
+pub fn execute_traced(call: Call) -> (Outcome, ExecutionTrace) {
+    let (outcome, trace) = execute_inner(call, true);
+    (
+        outcome,
+        trace.unwrap_or_else(|| ExecutionTrace {
+            root: None,
+            diffs: Vec::new(),
+            gas_used: 0,
+            result: Err(Failure::Internal("missing trace")),
+        }),
+    )
+}
+
+fn execute_inner(mut call: Call, capture_trace: bool) -> (Outcome, Option<ExecutionTrace>) {
     call.signers.sort_unstable();
     call.signers.dedup();
     if call.slots.get(call.program).is_some_and(|s| s.id == crate::loader_id()) {
-        return crate::loader::run(call);
+        let before = capture_trace.then(|| call.slots.clone());
+        let input = if capture_trace { call.input.clone() } else { Vec::new() };
+        let signers = if capture_trace { call.signers.clone() } else { Vec::new() };
+        let gas_limit = call.gas_limit;
+        let outcome = crate::loader::run(call);
+        let trace = before.map(|b| {
+            let diffs = if outcome.result.is_ok() { compute_diffs(&b, &outcome.slots) } else { Vec::new() };
+            ExecutionTrace {
+                root: Some(FrameTrace {
+                    program: crate::loader_id(),
+                    depth: 0,
+                    input,
+                    signers,
+                    gas_limit,
+                    gas_used: outcome.gas_used,
+                    result: outcome.result.clone(),
+                    return_data: outcome.return_data.clone(),
+                    logs: outcome.logs.clone(),
+                    children: Vec::new(),
+                }),
+                diffs,
+                gas_used: outcome.gas_used,
+                result: outcome.result.clone(),
+            }
+        });
+        return (outcome, trace);
     }
-    let fail_with = |slots: Vec<Slot>, f: Failure, gas_used: u64| Outcome {
-        result: Err(f),
-        gas_used,
-        slots,
-        withdrawals: Vec::new(),
-        logs: Vec::new(),
-        return_data: Vec::new(),
+    let fail_with = |slots: Vec<Slot>, f: Failure, gas_used: u64, root: Option<FrameTrace>| {
+        let trace = capture_trace.then(|| ExecutionTrace { root, diffs: Vec::new(), gas_used, result: Err(f.clone()) });
+        (
+            Outcome {
+                result: Err(f),
+                gas_used,
+                slots,
+                withdrawals: Vec::new(),
+                logs: Vec::new(),
+                return_data: Vec::new(),
+            },
+            trace,
+        )
     };
     let intrinsic = intrinsic(&call);
     if let Err(f) = check_call(&call) {
-        return fail_with(call.slots, f, intrinsic.min(call.gas_limit));
+        return fail_with(call.slots, f, intrinsic.min(call.gas_limit), None);
     }
     if call.gas_limit < intrinsic {
-        return fail_with(call.slots, Failure::OutOfGas, call.gas_limit);
+        return fail_with(call.slots, Failure::OutOfGas, call.gas_limit, None);
     }
     let before = call.slots;
     let mut slots = before.clone();
@@ -332,7 +386,7 @@ pub fn execute(mut call: Call) -> Outcome {
         None => 0,
         Some((i, amt)) => match apply_deposit(&mut slots[i], amt) {
             Ok(()) => amt,
-            Err(f) => return fail_with(before, f, intrinsic),
+            Err(f) => return fail_with(before, f, intrinsic, None),
         },
     };
     let n = slots.len();
@@ -347,25 +401,42 @@ pub fn execute(mut call: Call) -> Outcome {
         ret: Vec::new(),
         stack: Vec::new(),
         env: call.env,
+        trace_stack: capture_trace.then(Vec::new),
     });
     let map: Vec<usize> = (0..n).filter(|i| *i != call.program).collect();
     let writable = map.iter().map(|i| sh.slots[*i].writable).collect();
     let budget = call.gas_limit - intrinsic;
     let (sh, left, r) = run_frame(sh, call.program, map, writable, signers, call.input, budget, 0);
     let Some(mut sh) = sh else {
-        return fail_with(before, Failure::Internal("state lost"), call.gas_limit.saturating_sub(left));
+        return fail_with(before, Failure::Internal("state lost"), call.gas_limit.saturating_sub(left), None);
     };
+    let root = sh.trace_stack.as_mut().and_then(Vec::pop);
     let r = r.map_err(|f| (f, left)).and_then(|()| finalize(&before, deposited, &mut sh, left));
     match r {
-        Ok(left) => Outcome {
-            result: Ok(()),
-            gas_used: call.gas_limit - left,
-            slots: sh.slots,
-            withdrawals: sh.withdrawals,
-            logs: sh.logs,
-            return_data: sh.ret,
-        },
-        Err((f, left)) => Outcome { logs: sh.logs, ..fail_with(before, f, call.gas_limit - left) },
+        Ok(left) => {
+            let gas_used = call.gas_limit - left;
+            let trace = capture_trace.then(|| {
+                let diffs = compute_diffs(&before, &sh.slots);
+                ExecutionTrace { root, diffs, gas_used, result: Ok(()) }
+            });
+            (
+                Outcome {
+                    result: Ok(()),
+                    gas_used,
+                    slots: sh.slots,
+                    withdrawals: sh.withdrawals,
+                    logs: sh.logs,
+                    return_data: sh.ret,
+                },
+                trace,
+            )
+        }
+        Err((f, left)) => {
+            let gas_used = call.gas_limit - left;
+            let (mut outcome, trace) = fail_with(before, f, gas_used, root);
+            outcome.logs = sh.logs;
+            (outcome, trace)
+        }
     }
 }
 
@@ -458,35 +529,92 @@ fn run_frame(
 ) -> (Option<Box<Shared>>, u64, Result<(), Failure>) {
     let Some(slot) = sh.slots.get(program) else { return (Some(sh), gas, Err(Failure::Internal("program index"))) };
     let id = slot.id;
-    let code_len = match &slot.account {
+    let initial_gas = gas;
+    let tracing = sh.trace_stack.is_some();
+    if let Some(stack) = sh.trace_stack.as_mut() {
+        stack.push(FrameTrace {
+            program: id,
+            depth,
+            input: input.clone(),
+            signers: signers.clone(),
+            gas_limit: initial_gas,
+            gas_used: 0,
+            result: Ok(()),
+            return_data: Vec::new(),
+            logs: Vec::new(),
+            children: Vec::new(),
+        });
+    }
+    let finish_trace = |sh: &mut Option<Box<Shared>>, left: u64, r: &Result<(), Failure>| {
+        if !tracing {
+            return;
+        }
+        let Some(s) = sh.as_mut() else { return };
+        let ret = s.ret.clone();
+        let Some(stack) = s.trace_stack.as_mut() else { return };
+        let Some(mut frame) = stack.pop() else { return };
+        frame.gas_used = initial_gas.saturating_sub(left);
+        frame.result = r.clone();
+        if r.is_ok() {
+            frame.return_data = ret;
+        }
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(frame);
+        } else {
+            stack.push(frame);
+        }
+    };
+    let code_len = match &sh.slots[program].account {
         Some(a) if a.executable => a.data.len(),
-        _ => return (Some(sh), gas, Err(Failure::Access("program is not an executable account"))),
+        _ => {
+            let r = Err(Failure::Access("program is not an executable account"));
+            let mut sh = Some(sh);
+            finish_trace(&mut sh, gas, &r);
+            return (sh, gas, r);
+        }
     };
     if sh.stack.contains(&id) {
-        return (Some(sh), gas, Err(Failure::Reentrancy));
+        let r = Err(Failure::Reentrancy);
+        let mut sh = Some(sh);
+        finish_trace(&mut sh, gas, &r);
+        return (sh, gas, r);
     }
     let take = |gas: u64, n: u64| gas.checked_sub(n).ok_or(Failure::OutOfGas);
     let Ok(mut gas) = take(gas, gas::FRAME_BASE.saturating_add(per_bytes(code_len))) else {
-        return (Some(sh), 0, Err(Failure::OutOfGas));
+        let r = Err(Failure::OutOfGas);
+        let mut sh = Some(sh);
+        finish_trace(&mut sh, 0, &r);
+        return (sh, 0, r);
     };
     let (rt, module) = match sh.modules.get(program).cloned().flatten() {
         Some(pair) => pair,
         None => {
             let Ok(f) = take(gas, gas::LOAD_PER_BYTE.saturating_mul(code_len as u64)) else {
-                return (Some(sh), 0, Err(Failure::OutOfGas));
+                let r = Err(Failure::OutOfGas);
+                let mut sh = Some(sh);
+                finish_trace(&mut sh, 0, &r);
+                return (sh, 0, r);
             };
             gas = f;
             let code = sh.slots[program].account.as_ref().map(|a| a.data.as_slice()).unwrap_or_default();
             let pair = match compile_cached(code) {
                 Ok(pair) => pair,
-                Err(f) => return (Some(sh), gas, Err(f)),
+                Err(f) => {
+                    let r = Err(f);
+                    let mut sh = Some(sh);
+                    finish_trace(&mut sh, gas, &r);
+                    return (sh, gas, r);
+                }
             };
             sh.modules[program] = Some(pair.clone());
             pair
         }
     };
     if module.get_export("memory").is_none_or(|t| t.memory().is_none()) {
-        return (Some(sh), gas, Err(Failure::BadModule("missing memory export".into())));
+        let r = Err(Failure::BadModule("missing memory export".into()));
+        let mut sh = Some(sh);
+        finish_trace(&mut sh, gas, &r);
+        return (sh, gas, r);
     }
     sh.stack.push(id);
     let frame = Frame { sh: Some(sh), program: id, map, writable, signers, input, depth, limits: MeteredLimits::new(gas) };
@@ -544,6 +672,7 @@ fn run_frame(
     if let Some(s) = sh.as_mut() {
         s.stack.pop();
     }
+    finish_trace(&mut sh, left, &r);
     (sh, left, r)
 }
 
@@ -833,7 +962,11 @@ fn runtime() -> Runtime {
             let program = c.data().program;
             let s = sh_mut(&mut c)?;
             s.log_bytes += n;
-            s.logs.push(Log { program, data });
+            let entry = Log { program, data };
+            if let Some(frame) = s.trace_stack.as_mut().and_then(|st| st.last_mut()) {
+                frame.logs.push(entry.clone());
+            }
+            s.logs.push(entry);
             Ok(())
         })?;
         l.func_wrap(m, "set_return", |mut c: C<'_>, src: i32, len: i32| -> Result<(), Error> {

@@ -27,13 +27,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-pub use bombyx_chain::sandbox::{Report, Sandbox};
+pub mod fuzz;
+
+pub use bombyx_chain::sandbox::{Report, Sandbox, SandboxSnapshot};
 pub use bombyx_contract::{Error, Event, State};
 pub use bombyx_contract::client::Instruction;
 pub use bombyx_crypto::{Address, Keypair, SpendPolicy};
 pub use bombyx_primitives::{Amount, Hash32};
 pub use bombyx_tx::{AccountMeta, CallBody, Deposit};
-pub use bombyx_vm::{Account, Env, Failure, min_balance, system_program_id};
+pub use bombyx_vm::{Account, AccountDiff, Env, ExecutionTrace, Failure, FrameTrace, min_balance, system_program_id};
+pub use fuzz::{FuzzConfig, FuzzRng, InvariantConfig, fuzz, fuzz_with, invariant, invariant_with};
 
 use bombyx_vm::{encode_seeds, pda};
 
@@ -270,6 +273,51 @@ impl ReportExt for Report {
 /// The failure of a call that returned `err`: `assert_eq!(rep.failure, fail(TokenError::InsufficientFunds))`.
 pub fn fail(err: impl Into<Error>) -> Option<Failure> {
     Some(Failure::Exit(err.into().code()))
+}
+
+/// Asserts that a contract call succeeded, printing failure details and logs on error.
+#[track_caller]
+pub fn assert_ok(rep: &Report) {
+    if !rep.ok() {
+        panic!("expected call to succeed, failed with {:?} (gas={}, logs={:?})", rep.failure, rep.gas_used, rep.logs);
+    }
+}
+
+/// Asserts that a contract call succeeded, printing the sandbox's formatted CPI trace on failure.
+#[track_caller]
+pub fn assert_ok_traced(sb: &Sandbox, rep: &Report) {
+    if !rep.ok() {
+        panic!("expected call to succeed (failed with {:?}):\n{}", rep.failure, sb.format_last_trace(4));
+    }
+}
+
+/// Asserts that a contract call reverted/failed (Foundry `vm.expectRevert()`).
+#[track_caller]
+pub fn assert_revert(rep: &Report) {
+    assert!(!rep.ok(), "expected call to revert, but it succeeded (gas={})", rep.gas_used);
+}
+
+/// Asserts that a contract call exited with a specific contract [`Error`] (Foundry `vm.expectRevert(err)`).
+#[track_caller]
+pub fn assert_revert_with(rep: &Report, expected: impl Into<Error>) {
+    let want = fail(expected);
+    assert_eq!(rep.failure, want, "unexpected call result (gas={})", rep.gas_used);
+}
+
+/// Asserts that a contract call failed with an exact VM [`Failure`].
+#[track_caller]
+pub fn assert_failure(rep: &Report, expected: Failure) {
+    assert_eq!(rep.failure, Some(expected), "unexpected VM failure (gas={})", rep.gas_used);
+}
+
+/// Asserts that a call emitted at least one typed event equal to `expected` (Foundry `vm.expectEmit`).
+#[track_caller]
+pub fn assert_event<E: Event + PartialEq + std::fmt::Debug>(rep: &Report, expected: &E) {
+    let emitted = rep.events::<E>();
+    assert!(
+        emitted.iter().any(|e| e == expected),
+        "expected event {expected:?} not found; emitted: {emitted:?}"
+    );
 }
 
 #[cfg(test)]
