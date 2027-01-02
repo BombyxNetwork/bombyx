@@ -505,8 +505,11 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
         Ok(v) => v,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
     };
-    let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
-        return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
+    const SHARE_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let body = match tokio::time::timeout(SHARE_BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_SHARE_BODY)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large"),
+        Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "share body read timed out"),
     };
     match crate::pool::parse_share(&body) {
         Ok((_, cert)) if cert.version == bombyx_pouw::plain::SHARE_PLAIN => {}
@@ -531,8 +534,11 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
 
 async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_SHARE_BODY).await else {
-        return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large");
+    const SHARE_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let body = match tokio::time::timeout(SHARE_BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_SHARE_BODY)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large"),
+        Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "share body read timed out"),
     };
     if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>()
         && !app.by_ip.allow(&rate_limit_ip(peer.ip()))

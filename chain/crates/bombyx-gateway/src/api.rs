@@ -137,11 +137,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/orders/{oid}/batches/{seq}/avail", get(get_avail))
         .route("/v1/orders/{oid}/batches/{seq}/receipt", get(get_receipt))
         .route("/v1/orders/{oid}/batches/{seq}/ruling", get(get_ruling).post(post_ruling))
-        .layer(small_limit);
+        .layer(small_limit)
+        .layer(middleware::from_fn(timeout_small_body));
     let proposals = Router::new()
         .route("/v1/proposals", post(post_proposal))
         .route("/v1/proposals/{oid}", get(get_proposal).put(put_accepted).delete(delete_proposal))
-        .layer(proposal_limit);
+        .layer(proposal_limit)
+        .layer(middleware::from_fn(timeout_small_body));
     let manifests = Router::new()
         .route("/v1/provider/manifests", post(register_manifest))
         .layer(manifest_limit)
@@ -157,6 +159,20 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(payloads)
         .layer(middleware::from_fn_with_state(app.clone(), channel_rate_limit))
         .with_state(app)
+}
+
+async fn timeout_small_body(req: Request<Body>, next: Next) -> Response {
+    if req.method() == Method::GET || req.method() == Method::DELETE {
+        return next.run(req).await;
+    }
+    let max_len = if req.uri().path().starts_with("/v1/proposals") { 256 << 10 } else { 64 << 10 };
+    let (parts, body) = req.into_parts();
+    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(10), axum::body::to_bytes(body, max_len)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()).into_response(),
+        Err(_) => return ApiError(StatusCode::REQUEST_TIMEOUT, "request body read timed out".into()).into_response(),
+    };
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
