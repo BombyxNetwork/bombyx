@@ -96,6 +96,8 @@ pub mod dex {
         let auth = ctx.pda(ctx.program_id(), &[b"auth", &pool_id])?;
         let mint_a = accounts.mint_a.id();
         let mint_b = accounts.mint_b.id();
+        require!(accounts.mint_a.owner() == Some(brc1), DexErr::WrongTokenProgram);
+        require!(accounts.mint_b.owner() == Some(brc1), DexErr::WrongTokenProgram);
         let expect_va = ctx.pda(&brc1, &[b"acct", &mint_a, &auth])?;
         let expect_vb = ctx.pda(&brc1, &[b"acct", &mint_b, &auth])?;
         require!(accounts.vault_a.id() == expect_va && accounts.vault_a.owner() == Some(brc1), DexErr::InvalidVault);
@@ -141,6 +143,10 @@ pub mod dex {
         min_lp: u64,
     ) -> Result {
         require!(amount_a > 0 && amount_b > 0, DexErr::ZeroLiquidity);
+        require!(
+            accounts.user_a.id() != accounts.vault_a.id() && accounts.user_b.id() != accounts.vault_b.id(),
+            DexErr::InvalidVault
+        );
         let pool_id = accounts.pool.id();
         let provider_id = accounts.provider.id();
 
@@ -158,9 +164,7 @@ pub mod dex {
         };
         require!(minted_lp >= min_lp, DexErr::Slippage);
 
-        std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_a, accounts.vault_a, amount_a, &[])?;
-        std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_b, accounts.vault_b, amount_b, &[])?;
-
+        // Checks-Effects-Interactions: commit state updates BEFORE external token CPIs.
         accounts.pool.reserve_a = math::checked_add(accounts.pool.reserve_a, amount_a)?;
         accounts.pool.reserve_b = math::checked_add(accounts.pool.reserve_b, amount_b)?;
         accounts.pool.total_lp = math::checked_add(accounts.pool.total_lp, total_delta)?;
@@ -170,6 +174,11 @@ pub mod dex {
             accounts.lp_pos.owner = provider_id;
         }
         accounts.lp_pos.shares = math::checked_add(accounts.lp_pos.shares, minted_lp)?;
+        accounts.pool.save();
+        accounts.lp_pos.save();
+
+        std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_a, accounts.vault_a, amount_a, &[])?;
+        std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_b, accounts.vault_b, amount_b, &[])?;
 
         emit!(
             ctx,
@@ -207,6 +216,10 @@ pub mod dex {
 
     pub fn swap(ctx: &Ctx, accounts: &mut Swap, a_to_b: bool, amount_in: u64, min_out: u64) -> Result {
         require!(amount_in > 0, Error::BAD_ARGUMENT);
+        require!(
+            accounts.user_a.id() != accounts.vault_a.id() && accounts.user_b.id() != accounts.vault_b.id(),
+            DexErr::InvalidVault
+        );
         let pool_id = accounts.pool.id();
         let (res_in, res_out) = if a_to_b {
             (accounts.pool.reserve_a, accounts.pool.reserve_b)
@@ -216,8 +229,12 @@ pub mod dex {
         let amount_out = math::cpmm_amount_out(amount_in, res_in, res_out, accounts.pool.fee_bps)?;
         require!(amount_out >= min_out && amount_out > 0 && amount_out < res_out, DexErr::Slippage);
 
+        // Checks-Effects-Interactions: commit updated reserves BEFORE token CPIs.
         let auth_seeds: &[&[u8]] = &[b"auth", &pool_id];
         if a_to_b {
+            accounts.pool.reserve_a = math::checked_add(accounts.pool.reserve_a, amount_in)?;
+            accounts.pool.reserve_b = math::checked_sub(accounts.pool.reserve_b, amount_out)?;
+            accounts.pool.save();
             std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_a, accounts.vault_a, amount_in, &[])?;
             std_cpi::brc1::transfer(
                 ctx,
@@ -227,9 +244,10 @@ pub mod dex {
                 amount_out,
                 &[auth_seeds],
             )?;
-            accounts.pool.reserve_a = math::checked_add(accounts.pool.reserve_a, amount_in)?;
-            accounts.pool.reserve_b = math::checked_sub(accounts.pool.reserve_b, amount_out)?;
         } else {
+            accounts.pool.reserve_b = math::checked_add(accounts.pool.reserve_b, amount_in)?;
+            accounts.pool.reserve_a = math::checked_sub(accounts.pool.reserve_a, amount_out)?;
+            accounts.pool.save();
             std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.user_b, accounts.vault_b, amount_in, &[])?;
             std_cpi::brc1::transfer(
                 ctx,
@@ -239,8 +257,6 @@ pub mod dex {
                 amount_out,
                 &[auth_seeds],
             )?;
-            accounts.pool.reserve_b = math::checked_add(accounts.pool.reserve_b, amount_in)?;
-            accounts.pool.reserve_a = math::checked_sub(accounts.pool.reserve_a, amount_out)?;
         }
         emit!(ctx, SwapEvent { pool: pool_id, a_to_b, amount_in, amount_out })
     }
@@ -281,11 +297,24 @@ pub mod dex {
     ) -> Result {
         require!(lp_burn > 0 && lp_burn <= accounts.lp_pos.shares, DexErr::ZeroLiquidity);
         require!(accounts.lp_pos.owner == accounts.provider.id(), DexErr::NotOwner);
+        require!(
+            accounts.user_a.id() != accounts.vault_a.id() && accounts.user_b.id() != accounts.vault_b.id(),
+            DexErr::InvalidVault
+        );
         let pool_id = accounts.pool.id();
         let total = accounts.pool.total_lp;
         let out_a = math::mul_div_floor(lp_burn, accounts.pool.reserve_a, total)?;
         let out_b = math::mul_div_floor(lp_burn, accounts.pool.reserve_b, total)?;
+        require!(out_a > 0 || out_b > 0, DexErr::ZeroLiquidity);
         require!(out_a >= min_a && out_b >= min_b, DexErr::Slippage);
+
+        // Checks-Effects-Interactions: burn LP shares and update reserves BEFORE token CPIs.
+        accounts.lp_pos.shares = math::checked_sub(accounts.lp_pos.shares, lp_burn)?;
+        accounts.pool.total_lp = math::checked_sub(accounts.pool.total_lp, lp_burn)?;
+        accounts.pool.reserve_a = math::checked_sub(accounts.pool.reserve_a, out_a)?;
+        accounts.pool.reserve_b = math::checked_sub(accounts.pool.reserve_b, out_b)?;
+        accounts.lp_pos.save();
+        accounts.pool.save();
 
         let auth_seeds: &[&[u8]] = &[b"auth", &pool_id];
         if out_a > 0 {
@@ -294,11 +323,6 @@ pub mod dex {
         if out_b > 0 {
             std_cpi::brc1::transfer(ctx, accounts.brc1_prog.acc(), accounts.vault_b, accounts.user_b, out_b, &[auth_seeds])?;
         }
-
-        accounts.lp_pos.shares = math::checked_sub(accounts.lp_pos.shares, lp_burn)?;
-        accounts.pool.total_lp = math::checked_sub(accounts.pool.total_lp, lp_burn)?;
-        accounts.pool.reserve_a = math::checked_sub(accounts.pool.reserve_a, out_a)?;
-        accounts.pool.reserve_b = math::checked_sub(accounts.pool.reserve_b, out_b)?;
 
         emit!(
             ctx,

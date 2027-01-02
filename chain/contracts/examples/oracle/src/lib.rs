@@ -115,6 +115,7 @@ pub mod oracle {
         }
         require!(approvals >= accounts.feed.threshold, OracleErr::InsufficientQuorum);
         let now = ctx.time();
+        require!(now >= accounts.feed.updated_at, OracleErr::StalePrice);
         accounts.feed.price = price;
         accounts.feed.updated_at = now;
         accounts.feed.round = accounts.feed.round.checked_add(1).ok_or(Error::OVERFLOW)?;
@@ -136,7 +137,7 @@ pub mod oracle {
 
     pub fn read_price(ctx: &Ctx, accounts: &mut ReadPrice) -> Result {
         require!(accounts.feed.round > 0, OracleErr::StalePrice);
-        let age = ctx.time().saturating_sub(accounts.feed.updated_at);
+        let age = ctx.time().checked_sub(accounts.feed.updated_at).ok_or(OracleErr::StalePrice)?;
         require!(age <= accounts.feed.max_stale_secs, OracleErr::StalePrice);
         let mut buf = [0u8; 17];
         buf[0..8].copy_from_slice(&accounts.feed.price.to_le_bytes());

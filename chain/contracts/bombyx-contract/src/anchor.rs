@@ -34,7 +34,9 @@ impl<T: State> Account<T> {
     where
         T: Default,
     {
-        let a = Self::create_sized(acc, seeds, T::default(), space.unwrap_or(T::LEN))?;
+        let len = space.unwrap_or(T::LEN);
+        require!(len == T::LEN || (T::TRAILING && len > T::LEN), Error::BAD_ARGUMENT);
+        let a = Self::create_sized(acc, seeds, T::default(), len)?;
         // SAFETY: guaranteed by caller.
         unsafe { dst.write(a) };
         Ok(())

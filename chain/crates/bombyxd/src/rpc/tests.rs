@@ -174,6 +174,17 @@ fn batch_rejects_heavy_utxo_and_order_scans() {
     let pfees = call(a, &json!({"jsonrpc":"2.0","id":23,"method":"getrecentpriorityfees","params":[]}));
     assert!(pfees["result"]["byte_fee_p50"].as_u64().unwrap() >= 1);
     assert!(pfees["result"]["gas_price_p50"].as_u64().unwrap() >= 1);
+
+    // Heavy RPCs (including getmultipleaccounts and getrecentpriorityfees) must be rejected inside batch requests.
+    let batch_heavy = call(
+        a,
+        &json!([
+            {"jsonrpc":"2.0","id":24,"method":"getmultipleaccounts","params":[[brc1]]},
+            {"jsonrpc":"2.0","id":25,"method":"getrecentpriorityfees","params":[]}
+        ]),
+    );
+    assert_eq!(err_code(&batch_heavy[0]), -32600);
+    assert_eq!(err_code(&batch_heavy[1]), -32600);
 }
 
 #[test]

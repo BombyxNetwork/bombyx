@@ -580,6 +580,7 @@ fn getaccount(svc: &Service, p: &Params<'_>) -> RpcResult {
 }
 
 const MAX_MULTI_ACCOUNTS: usize = 100;
+const MAX_RPC_ACCOUNT_DATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROGRAM_ACCOUNTS_LIMIT: usize = 100;
 const DEFAULT_PROGRAM_ACCOUNTS_LIMIT: usize = 50;
 const MAX_PROGRAM_ACCOUNTS_SCAN: usize = 20_000;
@@ -614,7 +615,16 @@ fn getmultipleaccounts(svc: &Service, p: &Params<'_>) -> RpcResult {
         ids.push(id);
     }
     let snap = svc.node.snapshot().map_err(node_err)?;
-    let list = snap.accounts(&ids).map_err(|e| RpcError::internal(e.to_string()))?;
+    let list = snap
+        .accounts(&ids, MAX_RPC_ACCOUNT_DATA_BYTES)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("exceeds size cap") {
+                RpcError::params(format!("response account data exceeds {MAX_RPC_ACCOUNT_DATA_BYTES} bytes"))
+            } else {
+                RpcError::internal(msg)
+            }
+        })?;
     drop(snap);
     Ok(Value::Array(
         ids.into_iter()
@@ -651,7 +661,15 @@ fn getprogramaccounts(svc: &Service, p: &Params<'_>) -> RpcResult {
     };
     let snap = svc.node.snapshot().map_err(node_err)?;
     let (matches, next, truncated) = snap
-        .program_accounts(&program, &prefix, data_size, after.as_ref(), limit, MAX_PROGRAM_ACCOUNTS_SCAN)
+        .program_accounts(
+            &program,
+            &prefix,
+            data_size,
+            after.as_ref(),
+            limit,
+            MAX_PROGRAM_ACCOUNTS_SCAN,
+            MAX_RPC_ACCOUNT_DATA_BYTES,
+        )
         .map_err(|e| RpcError::internal(e.to_string()))?;
     drop(snap);
     let accounts: Vec<Value> = matches.into_iter().map(|(id, a)| account_obj(id, &a)).collect();

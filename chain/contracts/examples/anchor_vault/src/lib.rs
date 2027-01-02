@@ -86,16 +86,21 @@ pub mod anchor_vault {
         #[account(
             mut,
             signed_by = owner @ VaultErr::NotOwner,
-            realloc = LedgerVault::LEN + (slots as usize) * 8,
+            realloc = usize::try_from(slots)
+                .ok()
+                .and_then(|n| n.checked_mul(8))
+                .and_then(|b| LedgerVault::LEN.checked_add(b))
+                .ok_or(Error::OVERFLOW)?,
         )]
         pub vault: Account<LedgerVault>,
     }
 
     pub fn grow_slots(_ctx: &Ctx, accounts: &mut GrowSlots, slots: u64) -> Result {
+        let want = usize::try_from(slots).map_err(|_| Error::OVERFLOW)?;
         let slice = accounts.vault.trailing_slice::<u64>();
-        require!(slice.len() == slots as usize, Error::BAD_ARGUMENT);
-        if slots > 0 {
-            slice.set((slots - 1) as usize, &777)?;
+        require!(slice.len() == want, Error::BAD_ARGUMENT);
+        if want > 0 {
+            slice.set(want - 1, &777)?;
         }
         Ok(())
     }

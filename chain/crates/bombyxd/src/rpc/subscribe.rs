@@ -12,6 +12,7 @@ use crate::Service;
 pub const MAX_SUBS: usize = 16;
 pub const MAX_ADDR_SUBS: usize = 64;
 pub const ADDR_PUSH_MAX: usize = 100;
+pub const LOGS_PUSH_MAX: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Topic {
@@ -138,13 +139,18 @@ impl Subs {
                         }
                         Topic::Logs(prog) => {
                             let Some(rs) = &tip_receipts else { continue };
-                            for r in rs {
+                            let mut pushed = 0usize;
+                            'logs: for r in rs {
                                 let txid = tip_block
                                     .as_ref()
                                     .and_then(|b| usize::try_from(r.tx).ok().and_then(|i| b.tx_at(i)))
                                     .map(|tx| tx.txid().to_string());
                                 for l in &r.logs {
                                     if l.program == *prog {
+                                        if pushed >= LOGS_PUSH_MAX {
+                                            break 'logs;
+                                        }
+                                        pushed += 1;
                                         out.push(frame(
                                             sid,
                                             json!({

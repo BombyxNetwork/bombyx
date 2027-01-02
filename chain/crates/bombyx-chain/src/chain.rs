@@ -448,25 +448,41 @@ pub struct StateSnapshot {
 }
 
 impl StateSnapshot {
-    /// Batch-loads up to `ids.len()` accounts from a single MVCC read snapshot.
-    pub fn accounts(&self, ids: &[Hash32]) -> Result<Vec<Option<bombyx_vm::Account>>, ChainError> {
+    /// Batch-loads up to `ids.len()` accounts from a single MVCC read snapshot,
+    /// deduplicating repeated IDs and enforcing a hard cumulative raw-data byte cap.
+    pub fn accounts(&self, ids: &[Hash32], max_data_bytes: usize) -> Result<Vec<Option<bombyx_vm::Account>>, ChainError> {
         let t = self.txn.open_table(ACCOUNTS).map_err(st)?;
+        let mut cache: std::collections::HashMap<Hash32, Option<bombyx_vm::Account>> = std::collections::HashMap::new();
         let mut out = Vec::with_capacity(ids.len());
+        let mut total_bytes = 0usize;
         for id in ids {
-            let acc = t
-                .get(id.as_bytes().as_slice())
-                .map_err(st)?
-                .map(|g| bombyx_vm::Account::decode(g.value()).map_err(st))
-                .transpose()?;
+            let acc = if let Some(hit) = cache.get(id) {
+                hit.clone()
+            } else {
+                let loaded = t
+                    .get(id.as_bytes().as_slice())
+                    .map_err(st)?
+                    .map(|g| bombyx_vm::Account::decode(g.value()).map_err(st))
+                    .transpose()?;
+                cache.insert(*id, loaded.clone());
+                loaded
+            };
+            if let Some(a) = &acc {
+                total_bytes = total_bytes.saturating_add(a.data.len());
+                if total_bytes > max_data_bytes {
+                    return Err(ChainError::Store("response account data exceeds size cap".into()));
+                }
+            }
             out.push(acc);
         }
         Ok(out)
     }
 
     /// Scans accounts owned by `program` from this MVCC snapshot with optional `prefix`, exact `data_size`,
-    /// key cursor `after`, result page `limit`, and hard `max_scan` cap to prevent unbounded table scans.
+    /// key cursor `after`, result page `limit`, hard `max_scan` cap, and cumulative `max_data_bytes` cap
+    /// to prevent unbounded table scans or memory amplification (e.g. querying `LOADER_ID`).
     /// Returns `(matches, next_cursor, scan_truncated)`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn program_accounts(
         &self,
         program: &Hash32,
@@ -475,6 +491,7 @@ impl StateSnapshot {
         after: Option<&Hash32>,
         limit: usize,
         max_scan: usize,
+        max_data_bytes: usize,
     ) -> Result<(Vec<(Hash32, bombyx_vm::Account)>, Option<Hash32>, bool), ChainError> {
         use std::ops::Bound;
         let t = self.txn.open_table(ACCOUNTS).map_err(st)?;
@@ -485,6 +502,7 @@ impl StateSnapshot {
         .map_err(st)?;
         let mut out = Vec::with_capacity(limit.min(128));
         let mut last_seen: Option<Hash32> = None;
+        let mut total_bytes = 0usize;
         let mut truncated = false;
         for (scanned, entry) in iter.enumerate() {
             if scanned >= max_scan {
@@ -493,19 +511,27 @@ impl StateSnapshot {
             }
             let (k, v) = entry.map_err(st)?;
             let id = Hash32(k.value().try_into().map_err(|_| st("bad account key"))?);
-            last_seen = Some(id);
             let acc = bombyx_vm::Account::decode(v.value()).map_err(st)?;
             if acc.owner != *program {
+                last_seen = Some(id);
                 continue;
             }
             if let Some(sz) = data_size
                 && acc.data.len() != sz
             {
+                last_seen = Some(id);
                 continue;
             }
             if !prefix.is_empty() && !acc.data.starts_with(prefix) {
+                last_seen = Some(id);
                 continue;
             }
+            if !out.is_empty() && total_bytes.saturating_add(acc.data.len()) > max_data_bytes {
+                truncated = true;
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(acc.data.len());
+            last_seen = Some(id);
             out.push((id, acc));
             if out.len() >= limit {
                 return Ok((out, Some(id), false));

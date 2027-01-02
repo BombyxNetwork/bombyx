@@ -458,6 +458,9 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
             _ => None,
         });
         if is_init || is_init_if_needed {
+            if rules.iter().any(|r| matches!(r, Rule::SeedsProgram(_))) {
+                return Err(Error::new(f.span(), "`seeds_program` cannot be combined with `init` or `init_if_needed`"));
+            }
             let Some(seed_list) = init_seeds else {
                 return Err(Error::new(f.span(), "`init` / `init_if_needed` requires `seeds = [...]`"));
             };
@@ -501,6 +504,7 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
                 Rule::Close(target) => {
                     closes.push(quote! {
                         let __close_target = #k::FromAcc::acc(&self.#target);
+                        #k::require!(self.#id.id() != __close_target.id(), #k::Error::WRONG_ACCOUNT);
                         self.#id.close(__close_target)?;
                     });
                 }
