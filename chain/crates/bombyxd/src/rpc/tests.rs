@@ -125,6 +125,35 @@ fn request_shapes_and_errors() {
 }
 
 #[test]
+fn batch_rejects_heavy_utxo_and_order_scans() {
+    let a = start(Limits::default());
+    let addr = bombyx_wallet::address_of(&bombyx_crypto::Keypair::from_seed(&[3; 32])).0.to_string();
+
+    // Heavy state-scan methods must succeed as single requests.
+    let single_utxo = call(a, &json!({"jsonrpc":"2.0","id":1,"method":"getutxos","params":[addr]}));
+    assert!(single_utxo.get("result").is_some(), "single getutxos failed: {single_utxo}");
+    let single_orders = call(a, &json!({"jsonrpc":"2.0","id":2,"method":"getordersof","params":[addr]}));
+    assert!(single_orders.get("result").is_some(), "single getordersof failed: {single_orders}");
+
+    // Inside a JSON-RPC batch, heavy scan methods must be rejected with -32600.
+    let batch = call(
+        a,
+        &json!([
+            {"jsonrpc":"2.0","id":10,"method":"getutxos","params":[addr]},
+            {"jsonrpc":"2.0","id":11,"method":"getordersof","params":[addr]},
+            {"jsonrpc":"2.0","id":12,"method":"simulatecall","params":[]},
+            {"jsonrpc":"2.0","id":13,"method":"getinfo"}
+        ]),
+    );
+    let arr = batch.as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+    assert_eq!(err_code(&arr[0]), -32600);
+    assert_eq!(err_code(&arr[1]), -32600);
+    assert_eq!(err_code(&arr[2]), -32600);
+    assert!(arr[3].get("result").is_some());
+}
+
+#[test]
 fn limits() {
     let a = start(Limits { max_conns: 3, max_body: 1024, max_batch: 4, read_timeout: Duration::from_millis(400) });
     let one = json!({"jsonrpc":"2.0","id":1,"method":"getinfo"});

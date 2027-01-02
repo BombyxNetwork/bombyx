@@ -1738,6 +1738,36 @@ fn authenticated_job_registers_worker_and_small_surplus_payout_succeeds() {
     assert_eq!(ok_share.status, 200);
     assert_eq!(app.replay_len(), 1, "valid PoW share must commit exactly 1 ReplayGuard entry");
 
+    // Unknown random miner lookup hits the O(1) short-circuit and returns zero stats cleanly.
+    let ghost = miner(201);
+    let r_ghost = bombyx_wallet::http::http(
+        Endpoint::Plain(addr),
+        "GET",
+        &format!("/v1/miner/{}", ghost.to_text(app.pool.net)),
+        &[],
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r_ghost.status, 200);
+    let gv = r_ghost.json().unwrap();
+    assert_eq!(gv["shares"], 0);
+    assert_eq!(gv["owed_atoms"], "0");
+    assert_eq!(gv["hashrate"]["workers"].as_array().unwrap().len(), 0);
+
+    // Public stats & blocks caching returns consistent 200 payloads across repeated hits.
+    let s1 = bombyx_wallet::http::http(Endpoint::Plain(addr), "GET", "/v1/stats", &[], b"").unwrap();
+    let s2 = bombyx_wallet::http::http(Endpoint::Plain(addr), "GET", "/v1/stats", &[], b"").unwrap();
+    assert_eq!((s1.status, s2.status), (200, 200));
+    assert_eq!(s1.body, s2.body);
+    let b1 = bombyx_wallet::http::http(Endpoint::Plain(addr), "GET", "/v1/blocks", &[], b"").unwrap();
+    let b2 = bombyx_wallet::http::http(Endpoint::Plain(addr), "GET", "/v1/blocks", &[], b"").unwrap();
+    assert_eq!((b1.status, b2.status), (200, 200));
+    assert_eq!(b1.body, b2.body);
+
+    // Malformed query param on POST /v1/share is rejected with 400 before buffering body.
+    let bad_q = client.call("POST", "/v1/share?unknown=1", b"payload").unwrap();
+    assert_eq!(bad_q.status, 400);
+
     drop(rt);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);

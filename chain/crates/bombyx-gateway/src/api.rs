@@ -2616,4 +2616,47 @@ mod tests {
         let ok_resp = cust.call("POST", &t.p("/batches"), &real_body).unwrap();
         assert_eq!(ok_resp.status, 200);
     }
+
+    #[test]
+    fn slowloris_idle_body_aborts_in_idle_window_not_total_timeout() {
+        struct StallAfterFirst {
+            sent: bool,
+        }
+        impl futures_util::Stream for StallAfterFirst {
+            type Item = Result<Bytes, std::io::Error>;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                if !self.sent {
+                    self.sent = true;
+                    std::task::Poll::Ready(Some(Ok(Bytes::from_static(b"a"))))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let t0 = std::time::Instant::now();
+        let res = rt.block_on(read_body_bounded(
+            Body::from_stream(StallAfterFirst { sent: false }),
+            64 << 10,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(150),
+        ));
+        assert!(matches!(res, Err(BodyReadErr::Timeout)));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "slowloris idle body must abort near 150ms idle timeout, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn arbitrator_disputes_enforces_capped_page_limit() {
+        let t = setup("arb-limit", Limits::default());
+        let arb = t.client(5);
+        assert_eq!(arb.call("GET", "/v1/arbitrator/disputes?limit=51", b"").unwrap().status, 400);
+        assert_eq!(arb.call("GET", "/v1/arbitrator/disputes?limit=50", b"").unwrap().status, 200);
+    }
 }
