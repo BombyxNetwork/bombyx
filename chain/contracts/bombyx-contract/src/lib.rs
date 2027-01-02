@@ -51,17 +51,21 @@ pub mod client;
 pub mod idl;
 pub mod sys;
 mod typed;
+mod anchor;
+pub mod math;
+pub mod std_cpi;
 
 extern crate self as bombyx_contract;
 
 pub use bombyx_contract_macros::{Accounts, error_code, event, program, state};
 pub use typed::*;
+pub use anchor::{FinalizeAccounts, MaybeAccount, Program, Signer, TrailingSlice};
 
 /// Everything a contract usually needs.
 pub mod prelude {
     pub use crate::{
-        Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, Result, State, Uninit, Writer, emit, error_code, event,
-        program, require, state,
+        Acc, Account, Accounts, Bytes, Ctx, Error, Event, Id, MaybeAccount, Program, Result, Signer, State,
+        TrailingSlice, Uninit, Writer, emit, error_code, event, program, require, state,
     };
     pub use crate::ext::{MAX_AMOUNT, min_balance};
 }

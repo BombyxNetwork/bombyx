@@ -266,20 +266,54 @@ pub fn error_code(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// The accounts of an instruction, in order. Field types: `Account<T>` (owned by this program, holding `T`),
-/// `Uninit<T>` (created by the handler), `Acc` (no checks).
+/// `MaybeAccount<T>` (optional typed account), `Uninit<T>` (created manually by the handler),
+/// `Signer` (enforces signer), `Program` (enforces executable), `Acc` (no checks).
 ///
-/// `#[account(...)]`: `mut`, `signer`, `executable`, `signed_by = field [@ err]`, `has_one = other [@ err]`,
+/// Struct-level `#[instruction(arg1: T1, ...)]` brings instruction arguments into scope for `seeds`, `space`,
+/// `realloc`, `owner`, `address`, `constraint`, and `close_withdraw`.
+///
+/// `#[account(...)]`: `mut`, `signer`, `executable`, `init`, `init_if_needed`, `space = expr`, `realloc = expr`,
+/// `close = field`, `close_withdraw = expr`, `signed_by = field [@ err]`, `has_one = other [@ err]`,
 /// `owner = expr [@ err]`, `address = expr [@ err]`, `seeds = [e1, ...] [@ err]`, `seeds_program = expr`,
 /// `constraint = expr [@ err]`.
-#[proc_macro_derive(Accounts, attributes(account))]
+#[proc_macro_derive(Accounts, attributes(account, instruction))]
 pub fn derive_accounts(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemStruct);
     expand_accounts(item).unwrap_or_else(Error::into_compile_error).into()
 }
 
+struct IxArg {
+    ident: Ident,
+    ty: Type,
+}
+
+impl Parse for IxArg {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let ident: Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let ty: Type = input.parse()?;
+        Ok(Self { ident, ty })
+    }
+}
+
+fn parse_instruction_args(attrs: &[Attribute]) -> Result<Vec<IxArg>> {
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| a.path().is_ident("instruction")) {
+        let list = a.parse_args_with(Punctuated::<IxArg, Token![,]>::parse_terminated)?;
+        out.extend(list);
+    }
+    Ok(out)
+}
+
 enum Rule {
     Mut,
     Signer,
+    Init,
+    InitIfNeeded,
+    Space(Expr),
+    Realloc(Expr),
+    Close(Ident),
+    CloseWithdraw(Expr),
     Executable(Option<Expr>),
     SignedBy(Ident, Option<Expr>),
     HasOne(Ident, Option<Expr>),
@@ -307,6 +341,24 @@ impl Parse for Rule {
         };
         match k.to_string().as_str() {
             "signer" => Ok(Rule::Signer),
+            "init" => Ok(Rule::Init),
+            "init_if_needed" => Ok(Rule::InitIfNeeded),
+            "space" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::Space(input.parse()?))
+            }
+            "realloc" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::Realloc(input.parse()?))
+            }
+            "close" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::Close(input.parse()?))
+            }
+            "close_withdraw" => {
+                input.parse::<Token![=]>()?;
+                Ok(Rule::CloseWithdraw(input.parse()?))
+            }
             "executable" => Ok(Rule::Executable(err(input)?)),
             "signed_by" => {
                 input.parse::<Token![=]>()?;
@@ -346,23 +398,32 @@ impl Parse for Rule {
             }
             _ => Err(Error::new(
                 k.span(),
-                "expected `mut`, `signer`, `executable`, `signed_by`, `has_one`, `owner`, `seeds`, `seeds_program`, `address` or `constraint`",
+                "expected `mut`, `signer`, `init`, `init_if_needed`, `space`, `realloc`, `close`, `close_withdraw`, `executable`, `signed_by`, `has_one`, `owner`, `seeds`, `seeds_program`, `address` or `constraint`",
             )),
         }
     }
+}
+
+fn is_signer_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Path(p) if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "Signer" && s.arguments.is_empty()))
 }
 
 fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
     no_generics(&item)?;
     let k = krate();
     let name = &item.ident;
+    let ix_args = parse_instruction_args(&item.attrs)?;
     let Fields::Named(fields) = &item.fields else {
         return Err(Error::new(item.span(), "expected named fields"));
     };
     let mut specs = Vec::new();
     let mut bits = Vec::new();
-    let mut loads = Vec::new();
+    let mut normal_loads = Vec::new();
+    let mut normal_bindings = Vec::new();
+    let mut init_loads = Vec::new();
     let mut checks = Vec::new();
+    let mut reallocs = Vec::new();
+    let mut closes = Vec::new();
     let mut names = Vec::new();
     let mut states = Vec::new();
     for (i, f) in fields.named.iter().enumerate() {
@@ -372,81 +433,216 @@ fn expand_accounts(item: ItemStruct) -> Result<Tokens> {
         for a in f.attrs.iter().filter(|a| a.path().is_ident("account")) {
             rules.extend(a.parse_args_with(Punctuated::<Rule, Token![,]>::parse_terminated)?);
         }
-        let writable = rules.iter().any(|r| matches!(r, Rule::Mut));
-        let signer = rules.iter().any(|r| matches!(r, Rule::Signer));
+        let is_init = rules.iter().any(|r| matches!(r, Rule::Init));
+        let is_init_if_needed = rules.iter().any(|r| matches!(r, Rule::InitIfNeeded));
+        if is_init && is_init_if_needed {
+            return Err(Error::new(f.span(), "cannot combine `init` and `init_if_needed`"));
+        }
+        let has_close = rules.iter().any(|r| matches!(r, Rule::Close(_) | Rule::CloseWithdraw(_)));
+        let has_realloc = rules.iter().any(|r| matches!(r, Rule::Realloc(_)));
+        let writable = rules.iter().any(|r| matches!(r, Rule::Mut)) || is_init || is_init_if_needed || has_close || has_realloc;
+        let signer = rules.iter().any(|r| matches!(r, Rule::Signer)) || is_signer_ty(ty);
         let ix = u8::try_from(i).map_err(|_| Error::new(f.span(), "too many accounts"))?;
         let label = id.to_string();
         let w = quote!(#writable || <#ty as #k::FromAcc>::WRITABLE);
         specs.push(quote!(#k::idl::AccountSpec { name: #label, writable: #w, signer: #signer }));
         states.push(quote!(<#ty as #k::FromAcc>::STATE));
         bits.push(quote!((#w) as u8 | ((#signer as u8) << 1)));
-        loads.push(quote!(<#ty as #k::FromAcc>::load_into(ctx, #k::Acc(#ix), &raw mut (*dst).#id)?;));
+
+        let space_expr = rules.iter().find_map(|r| match r {
+            Rule::Space(e) => Some(quote!(::core::option::Option::Some(#e))),
+            _ => None,
+        });
+        let init_seeds = rules.iter().find_map(|r| match r {
+            Rule::Seeds(list, _) => Some(list.clone()),
+            _ => None,
+        });
+        if is_init || is_init_if_needed {
+            let Some(seed_list) = init_seeds else {
+                return Err(Error::new(f.span(), "`init` / `init_if_needed` requires `seeds = [...]`"));
+            };
+            let space_tok = space_expr.unwrap_or_else(|| quote!(::core::option::Option::None));
+            if is_init {
+                init_loads.push(quote! {
+                    <#ty>::init_into(
+                        #k::Acc(#ix),
+                        &[ #( ::core::convert::AsRef::<[u8]>::as_ref(&(#seed_list)) ),* ],
+                        #space_tok,
+                        &raw mut (*dst).#id,
+                    )?;
+                });
+            } else {
+                init_loads.push(quote! {
+                    <#ty>::init_if_needed_into(
+                        ctx,
+                        #k::Acc(#ix),
+                        &[ #( ::core::convert::AsRef::<[u8]>::as_ref(&(#seed_list)) ),* ],
+                        #space_tok,
+                        &raw mut (*dst).#id,
+                    )?;
+                });
+            }
+        } else {
+            normal_loads.push(quote!(<#ty as #k::FromAcc>::load_into(ctx, #k::Acc(#ix), &raw mut (*dst).#id)?;));
+            normal_bindings.push(quote!(let #id = &*(&raw const (*dst).#id);));
+        }
+
         let wrong = quote!(#k::Error::WRONG_ACCOUNT);
         let seeds_prog = rules.iter().find_map(|r| match r {
             Rule::SeedsProgram(e) => Some(quote!(#e)),
             _ => None,
         });
         for r in rules {
-            checks.push(match r {
-                Rule::Mut | Rule::Signer | Rule::SeedsProgram(_) => continue,
+            match r {
+                Rule::Mut | Rule::Signer | Rule::Init | Rule::InitIfNeeded | Rule::Space(_) | Rule::SeedsProgram(_) => {}
+                Rule::Realloc(e) => {
+                    reallocs.push(quote!((&mut *(&raw mut (*dst).#id)).realloc(#e)?;));
+                }
+                Rule::Close(target) => {
+                    closes.push(quote! {
+                        let __close_target = #k::FromAcc::acc(&self.#target);
+                        self.#id.close(__close_target)?;
+                    });
+                }
+                Rule::CloseWithdraw(addr_expr) => {
+                    closes.push(quote! {
+                        let __close_addr: #k::Id = ::core::convert::Into::into(#addr_expr);
+                        self.#id.close_withdraw(&__close_addr)?;
+                    });
+                }
                 Rule::Executable(err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
-                    quote!(#k::require!(#k::FromAcc::acc(#id).is_program(), #err);)
+                    checks.push(quote!(#k::require!(#k::FromAcc::acc(#id).is_program(), #err);));
                 }
-                Rule::SignedBy(field, err) => match err {
+                Rule::SignedBy(field, err) => checks.push(match err {
                     Some(e) => quote!(#k::require!(ctx.is_signer(&#id.#field), #e);),
                     None => quote!(ctx.require_signer(&#id.#field)?;),
-                },
+                }),
                 Rule::HasOne(other, err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
-                    quote!(#k::require!(#id.#other == #k::FromAcc::acc(#other).id(), #err);)
+                    checks.push(quote!(#k::require!(#id.#other == #k::FromAcc::acc(#other).id(), #err);));
                 }
                 Rule::Owner(e, err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
-                    quote!(#k::require!(#k::FromAcc::acc(#id).owner() == ::core::option::Option::Some(#e), #err);)
+                    checks.push(quote!(#k::require!(#k::FromAcc::acc(#id).owner() == ::core::option::Option::Some(#e), #err);));
                 }
                 Rule::Seeds(list, err) => {
+                    // `init` and `init_if_needed` already verify/create PDA from `seeds` in Phase B.
+                    if is_init || is_init_if_needed {
+                        continue;
+                    }
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
                     let prog = seeds_prog.clone().unwrap_or_else(|| quote!(*ctx.program_id()));
-                    quote! {
+                    checks.push(quote! {
                         {
                             let __pda_prog: #k::Id = #prog;
                             let __expected_pda = ctx.pda(&__pda_prog, &[ #( ::core::convert::AsRef::<[u8]>::as_ref(&(#list)) ),* ])?;
                             #k::require!(#k::FromAcc::acc(#id).id() == __expected_pda, #err);
                         }
-                    }
+                    });
                 }
                 Rule::Address(e, err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
-                    quote!(#k::require!(#k::FromAcc::acc(#id).id() == #e, #err);)
+                    checks.push(quote!(#k::require!(#k::FromAcc::acc(#id).id() == #e, #err);));
                 }
                 Rule::Constraint(e, err) => {
                     let err = err.map_or(wrong.clone(), |e| quote!(#e));
-                    quote!(#k::require!(#e, #err);)
+                    checks.push(quote!(#k::require!(#e, #err);));
                 }
-            });
+            }
         }
         names.push(id);
     }
-    Ok(quote! {
-        impl #k::Accounts for #name {
-            const SPECS: &'static [#k::idl::AccountSpec] = &[ #( #specs ),* ];
-            const STATES: &'static [::core::option::Option<#k::idl::StateSpec>] = &[ #( #states ),* ];
 
-            #[allow(unused_variables)]
-            unsafe fn load_into(ctx: &#k::Ctx, dst: *mut Self) -> #k::Result {
-                const REQ: &[u8] = &[ #( #bits ),* ];
-                #k::idl::check_accounts(ctx, REQ)?;
-                // SAFETY: the caller guarantees `dst`; every field is written before it is read.
-                let Self { #( #names ),* } = unsafe {
-                    #( #loads )*
-                    &*dst
-                };
-                #( #checks )*
-                ::core::result::Result::Ok(())
+    let load_body = if init_loads.is_empty() && reallocs.is_empty() {
+        quote! {
+            const REQ: &[u8] = &[ #( #bits ),* ];
+            #k::idl::check_accounts(ctx, REQ)?;
+            // SAFETY: the caller guarantees `dst`; every field is written before it is read.
+            let Self { #( #names ),* } = unsafe {
+                #( #normal_loads )*
+                &*dst
+            };
+            #( #checks )*
+            ::core::result::Result::Ok(())
+        }
+    } else {
+        quote! {
+            const REQ: &[u8] = &[ #( #bits ),* ];
+            #k::idl::check_accounts(ctx, REQ)?;
+            // SAFETY: the caller guarantees `dst`; non-init fields are loaded first so init seeds can reference them.
+            unsafe {
+                #( #normal_loads )*
+                {
+                    #( #normal_bindings )*
+                    #( #init_loads )*
+                }
+                {
+                    let Self { #( #names ),* } = &*dst;
+                    #( #checks )*
+                }
+                #( #reallocs )*
+            }
+            ::core::result::Result::Ok(())
+        }
+    };
+
+    let finalize_impl = if closes.is_empty() {
+        quote!()
+    } else {
+        quote! {
+            impl #k::FinalizeAccounts for #name {
+                #[allow(unused_variables)]
+                fn finalize(&mut self, ctx: &#k::Ctx) -> #k::Result {
+                    #( #closes )*
+                    ::core::result::Result::Ok(())
+                }
             }
         }
-    })
+    };
+
+    if ix_args.is_empty() {
+        Ok(quote! {
+            impl #k::Accounts for #name {
+                const SPECS: &'static [#k::idl::AccountSpec] = &[ #( #specs ),* ];
+                const STATES: &'static [::core::option::Option<#k::idl::StateSpec>] = &[ #( #states ),* ];
+
+                #[allow(unused_variables)]
+                unsafe fn load_into(ctx: &#k::Ctx, dst: *mut Self) -> #k::Result {
+                    #load_body
+                }
+            }
+
+            #finalize_impl
+        })
+    } else {
+        let arg_params = ix_args.iter().map(|a| {
+            let id = &a.ident;
+            let ty = &a.ty;
+            quote!(#id: #ty)
+        });
+        Ok(quote! {
+            impl #name {
+                #[doc(hidden)]
+                #[allow(unused_variables, clippy::too_many_arguments)]
+                pub unsafe fn __bombyx_load_with_args(ctx: &#k::Ctx, dst: *mut Self, #( #arg_params ),*) -> #k::Result {
+                    #load_body
+                }
+            }
+
+            impl #k::Accounts for #name {
+                const SPECS: &'static [#k::idl::AccountSpec] = &[ #( #specs ),* ];
+                const STATES: &'static [::core::option::Option<#k::idl::StateSpec>] = &[ #( #states ),* ];
+
+                #[allow(unused_variables)]
+                unsafe fn load_into(_ctx: &#k::Ctx, _dst: *mut Self) -> #k::Result {
+                    ::core::result::Result::Err(#k::Error::BAD_INSTRUCTION)
+                }
+            }
+
+            #finalize_impl
+        })
+    }
 }
 
 /// The contract. Every `pub fn` in the module is an instruction, numbered from 0 in declaration order (`#[ix(n)]` sets
@@ -628,10 +824,31 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
     let mut errors = Vec::new();
     let mut states = Vec::new();
     let mut accounts_of = std::collections::HashMap::new();
+    let mut ix_args_of: std::collections::HashMap<String, Vec<Ident>> = std::collections::HashMap::new();
+    let mut has_close_of: std::collections::HashSet<String> = std::collections::HashSet::new();
     for it in items.iter_mut() {
         match it {
             Item::Struct(s) if derives(&s.attrs, "Accounts") => {
                 accounts_of.insert(s.ident.to_string(), named_fields(s)?.into_iter().map(|(f, _)| f).collect::<Vec<_>>());
+                let extra = parse_instruction_args(&s.attrs)?;
+                if !extra.is_empty() {
+                    ix_args_of.insert(s.ident.to_string(), extra.into_iter().map(|a| a.ident).collect());
+                }
+                if let Fields::Named(fs) = &s.fields {
+                    let mut uses_close = false;
+                    for f in &fs.named {
+                        for a in f.attrs.iter().filter(|a| a.path().is_ident("account")) {
+                            if let Ok(rules) = a.parse_args_with(Punctuated::<Rule, Token![,]>::parse_terminated)
+                                && rules.iter().any(|r| matches!(r, Rule::Close(_) | Rule::CloseWithdraw(_)))
+                            {
+                                uses_close = true;
+                            }
+                        }
+                    }
+                    if uses_close {
+                        has_close_of.insert(s.ident.to_string());
+                    }
+                }
             }
             Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => {
                 let n = ixs.len();
@@ -674,16 +891,44 @@ fn expand_program(mut item: ItemMod) -> Result<Tokens> {
         let ids: Vec<_> = args.iter().map(|(i, _)| format_ident!("__{}", i)).collect();
         let tys = args.iter().map(|(_, t)| t);
         let call = match accounts {
-            Some(t) => quote! {
-                let mut __accounts = ::core::mem::MaybeUninit::<#t>::uninit();
-                // SAFETY: `load_into` initializes the accounts when it succeeds; they are dropped once, after the handler.
-                unsafe {
-                    <#t as #k::Accounts>::load_into(__ctx, __accounts.as_mut_ptr())?;
-                    let __res = #name(__ctx, __accounts.assume_init_mut() #( , #ids )*);
-                    __accounts.assume_init_drop();
-                    __res
+            Some(t) => {
+                let key = match t {
+                    Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    _ => None,
+                };
+                let load_call = match key.as_deref().and_then(|k_name| ix_args_of.get(k_name)) {
+                    Some(req_args) => {
+                        let pass: Vec<_> = req_args.iter().map(|id| format_ident!("__{}", id)).collect();
+                        quote!(<#t>::__bombyx_load_with_args(__ctx, __accounts.as_mut_ptr() #( , #pass )*)?;)
+                    }
+                    None => quote!(<#t as #k::Accounts>::load_into(__ctx, __accounts.as_mut_ptr())?;),
+                };
+                let needs_finalize = key.as_ref().is_some_and(|k_name| has_close_of.contains(k_name));
+                let body = if needs_finalize {
+                    quote! {
+                        let mut __res = #name(__ctx, __accounts.assume_init_mut() #( , #ids )*);
+                        if __res.is_ok() {
+                            __res = <#t as #k::FinalizeAccounts>::finalize(__accounts.assume_init_mut(), __ctx);
+                        }
+                        __accounts.assume_init_drop();
+                        __res
+                    }
+                } else {
+                    quote! {
+                        let __res = #name(__ctx, __accounts.assume_init_mut() #( , #ids )*);
+                        __accounts.assume_init_drop();
+                        __res
+                    }
+                };
+                quote! {
+                    let mut __accounts = ::core::mem::MaybeUninit::<#t>::uninit();
+                    // SAFETY: `load_into` initializes the accounts when it succeeds; they are dropped once, after the handler.
+                    unsafe {
+                        #load_call
+                        #body
+                    }
                 }
-            },
+            }
             None => quote! {
                 #name(__ctx #( , #ids )*)
             },

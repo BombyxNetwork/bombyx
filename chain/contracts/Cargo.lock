@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombyx-example-anchor_vault"
+version = "0.1.0"
+dependencies = [
+ "bombyx-contract",
+]
+
+[[package]]
 name = "bombyx-example-auction"
 version = "0.1.0"
 dependencies = [
