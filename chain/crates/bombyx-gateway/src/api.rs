@@ -75,6 +75,7 @@ pub struct App {
     manifest_body_slots: Arc<tokio::sync::Semaphore>,
     order_probe_slots: Arc<tokio::sync::Semaphore>,
     large_body_by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    large_body_by_order: std::sync::Mutex<std::collections::HashMap<(Hash48, bool), usize>>,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
     results_delivered: AtomicU64,
@@ -98,6 +99,7 @@ impl App {
             manifest_body_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             order_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             large_body_by_ip: std::sync::Mutex::default(),
+            large_body_by_order: std::sync::Mutex::default(),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -210,18 +212,24 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .is_some();
-    let auth_ok = req
+    let caller = req
         .headers()
         .get(HDR_AUTH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.len() >= 128 && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()));
-    if !time_ok || !nonce_ok || !auth_ok {
+        .filter(|s| s.len() >= 128 && s.len() <= 32_768 && s.len().is_multiple_of(2))
+        .and_then(|s| hex::decode(s).ok())
+        .and_then(|raw| bombyx_tx::Authorization::from_bytes(&raw).ok())
+        .map(|a| a.policy.address());
+    let Some(caller) = caller else {
+        return ApiError(StatusCode::UNAUTHORIZED, "missing or malformed auth headers".into()).into_response();
+    };
+    if !time_ok || !nonce_ok {
         return ApiError(StatusCode::UNAUTHORIZED, "missing or malformed auth headers".into()).into_response();
     }
     enum BodyPool {
         Manifest,
-        Batch,
-        Result,
+        Batch(Hash48),
+        Result(Hash48),
     }
     let body_pool = if path == "/v1/provider/manifests" {
         BodyPool::Manifest
@@ -236,37 +244,79 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
         let seg3 = segs.next();
         let seg4 = segs.next();
         if seg1 == Some("batches") && seg2.is_some() && seg3 == Some("result") && seg4.is_none() {
-            // Result uploads must reference an already-accepted batch in the store before acquiring a body slot.
+            // Result uploads must reference an already-accepted batch in the store and match the order's provider.
             let Ok(seq) = seg2.unwrap_or("").parse::<u64>() else {
                 return bad("invalid batch seq").into_response();
             };
             if app.store.batch(&order, seq).ok().flatten().is_none() {
                 return not_found(format!("no batch {seq} for order {order}")).into_response();
             }
-            BodyPool::Result
+            if let Some(o) = app.store.order(&order).ok().flatten()
+                && caller != o.provider
+            {
+                return ApiError(StatusCode::FORBIDDEN, "caller is not the order provider".into()).into_response();
+            }
+            BodyPool::Result(order)
         } else if seg1 == Some("batches") && seg2.is_none() {
-            // Batch uploads must reference a known order (in local store, proposal, or on-chain)
-            // before acquiring a multi-MB body slot or buffering any payload bytes.
-            let known_local = app.store.order(&order).ok().flatten().is_some()
-                || app.store.proposal(&order).ok().flatten().is_some();
-            if !known_local {
+            // Batch uploads must reference a known order and match its customer before acquiring a body slot.
+            let customer = if let Some(o) = app.store.order(&order).ok().flatten() {
+                o.customer
+            } else if let Some(p) = app.store.proposal(&order).ok().flatten() {
+                p.customer
+            } else {
                 let Ok(_probe_permit) = app.order_probe_slots.clone().try_acquire_owned() else {
                     return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway busy".into()).into_response();
                 };
                 let probe_app = app.clone();
                 match tokio::task::spawn_blocking(move || probe_app.chain.order(&order)).await {
-                    Ok(Ok((_, Some(_), _))) => {}
+                    Ok(Ok((_, Some(es), _))) => es.terms.customer,
                     Ok(Ok((_, None, _))) => return not_found(format!("unknown order {order}")).into_response(),
                     Ok(Err(e)) => return ApiError(StatusCode::BAD_GATEWAY, e).into_response(),
                     Err(_) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "order lookup task failed".into()).into_response(),
                 }
+            };
+            if caller != customer {
+                return ApiError(StatusCode::FORBIDDEN, "caller is not the order customer".into()).into_response();
             }
-            BodyPool::Batch
+            BodyPool::Batch(order)
         } else {
             return not_found("unknown upload route").into_response();
         }
     } else {
         return not_found("unknown upload route").into_response();
+    };
+    struct OrderUploadGuard {
+        app: Arc<App>,
+        key: (Hash48, bool),
+    }
+    impl Drop for OrderUploadGuard {
+        fn drop(&mut self) {
+            if let Ok(mut m) = self.app.large_body_by_order.lock()
+                && let Some(c) = m.get_mut(&self.key)
+            {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    m.remove(&self.key);
+                }
+            }
+        }
+    }
+    let _order_guard = match body_pool {
+        BodyPool::Batch(oid) | BodyPool::Result(oid) => {
+            let key = (oid, matches!(body_pool, BodyPool::Result(_)));
+            let Ok(mut m) = app.large_body_by_order.lock() else {
+                return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
+            };
+            let cur = m.get(&key).copied().unwrap_or(0);
+            if cur >= 1 {
+                app.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::TOO_MANY_REQUESTS, "err concurrent upload already in progress for this order\n")
+                    .into_response();
+            }
+            m.insert(key, cur + 1);
+            Some(OrderUploadGuard { app: app.clone(), key })
+        }
+        BodyPool::Manifest => None,
     };
     struct IpUploadGuard {
         app: Arc<App>,
@@ -302,8 +352,8 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
         None
     };
     let pool_sem = match body_pool {
-        BodyPool::Result => app.result_body_slots.clone(),
-        BodyPool::Batch => app.batch_body_slots.clone(),
+        BodyPool::Result(_) => app.result_body_slots.clone(),
+        BodyPool::Batch(_) => app.batch_body_slots.clone(),
         BodyPool::Manifest => app.manifest_body_slots.clone(),
     };
     let Ok(_permit) = pool_sem.try_acquire_owned() else {
@@ -311,7 +361,7 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     };
     let max_len = match body_pool {
         BodyPool::Manifest => rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10),
-        BodyPool::Batch | BodyPool::Result => body_limit(&app.store),
+        BodyPool::Batch(_) | BodyPool::Result(_) => body_limit(&app.store),
     };
     let (parts, body) = req.into_parts();
     let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, max_len)).await {

@@ -69,7 +69,7 @@ pub struct Checked {
     policies: HashMap<Address, SpendPolicy>,
     owners: Vec<Option<Address>>,
     refs: Vec<bool>,
-    zero_fee_order: Option<Hash48>,
+    zero_fee_order: Option<(Hash48, u64)>,
 }
 
 fn with_refs_from(
@@ -99,7 +99,9 @@ pub struct Mempool {
     txs: HashMap<Hash48, Entry>,
     wtx: HashMap<Hash48, (Hash48, Vec<bool>)>,
     spends: HashMap<OutPoint, Hash48>,
-    zero_fee_order_ops: HashMap<Hash48, u32>,
+    /// Tracks `(settled_atoms, count)` of under-minimum-fee `Deliver`/`Checkpoint` ops per order
+    /// at the same on-chain `settled` level; automatically resets whenever `es.settled` advances.
+    zero_fee_order_ops: HashMap<Hash48, (u64, u32)>,
     bytes: usize,
     max_bytes: usize,
     seq: u64,
@@ -179,12 +181,22 @@ impl Mempool {
             }
         }
         if memo.is_none()
-            && let Some(oid) = c.zero_fee_order
+            && let Some((oid, settled)) = c.zero_fee_order
         {
             if self.zero_fee_order_ops.len() >= 4_096 && !self.zero_fee_order_ops.contains_key(&oid) {
                 self.zero_fee_order_ops.clear();
             }
-            *self.zero_fee_order_ops.entry(oid).or_insert(0) += 1;
+            self.zero_fee_order_ops
+                .entry(oid)
+                .and_modify(|(prev_settled, count)| {
+                    if *prev_settled != settled {
+                        *prev_settled = settled;
+                        *count = 1;
+                    } else {
+                        *count = count.saturating_add(1);
+                    }
+                })
+                .or_insert((settled, 1));
         }
         self.txs.insert(
             c.txid,
@@ -257,21 +269,27 @@ impl Mempool {
             }
         } else if let Transaction::Order { action, funding, outputs, .. } = &canonical {
             // Keep zero-fee liveness strictly for compact unfunded order transitions (no funding inputs,
-            // <= 4 outputs, <= 24 KiB). Require normal byte fees for optional Checkpoints (preventing
-            // +1 atom permanent UTXO bloat), padded/funded txs, tiny-delta Challenge loops, and
-            // zero-deposit / repeated Deliver -> Dispute -> Ruling(penalty=0) spam loops.
-            const MAX_ZERO_FEE_ORDER_OPS: u32 = 8;
+            // <= 4 outputs, <= 24 KiB). Always relay customer `Dispute` and arbitrator `Ruling`
+            // (including orders with `dispute_deposit == 0`), while blocking +1 atom `Checkpoint` UTXO
+            // bloat, tiny-delta repeated `Challenge` loops, and infinite `Deliver -> Dispute -> Ruling(penalty=0)`
+            // loops where `es.settled` never advances.
+            const MAX_UNSETTLED_ZERO_FEE_OPS: u32 = 4;
             let escrow = spent.first().and_then(|e| match &e.out.lock {
                 bombyx_tx::Lock::Escrow(es) => Some(es.as_ref()),
                 _ => None,
             });
-            let order_ops = escrow.and_then(|es| self.zero_fee_order_ops.get(&es.order_id).copied()).unwrap_or(0);
+            let same_settled_ops = escrow
+                .and_then(|es| {
+                    self.zero_fee_order_ops
+                        .get(&es.order_id)
+                        .filter(|(s, _)| *s == es.settled.atoms())
+                        .map(|(_, c)| *c)
+                })
+                .unwrap_or(0);
             let spam_blocked = match action {
                 bombyx_tx::OrderAction::Checkpoint { receipt, .. } => {
-                    escrow.is_none_or(|es| {
-                        es.terms.budget.atoms() < 100_000
-                            || receipt.cumulative.atoms().saturating_sub(es.settled.atoms()) < 1_000
-                    }) || order_ops >= MAX_ZERO_FEE_ORDER_OPS
+                    escrow.is_none_or(|es| receipt.cumulative.atoms().saturating_sub(es.settled.atoms()) < 1_000)
+                        || same_settled_ops >= MAX_UNSETTLED_ZERO_FEE_OPS
                 }
                 bombyx_tx::OrderAction::Challenge { receipt, .. } => escrow
                     .and_then(|es| {
@@ -283,21 +301,8 @@ impl Mempool {
                         })
                     })
                     .unwrap_or(false),
-                bombyx_tx::OrderAction::Deliver { batch, .. } => {
-                    batch.price.atoms() < 10_000
-                        || escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000)
-                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
-                }
-                bombyx_tx::OrderAction::Dispute { .. } => {
-                    escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000 || es.terms.dispute_deposit.atoms() == 0)
-                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
-                }
-                bombyx_tx::OrderAction::Ruling { for_provider, penalty, .. } => {
-                    (!*for_provider
-                        && penalty.atoms() == 0
-                        && escrow.is_none_or(|es| es.terms.budget.atoms() < 100_000 || es.terms.dispute_deposit.atoms() == 0))
-                        || order_ops >= MAX_ZERO_FEE_ORDER_OPS
-                }
+                bombyx_tx::OrderAction::Deliver { .. } => same_settled_ops >= MAX_UNSETTLED_ZERO_FEE_OPS,
+                // Always allow customer Dispute and arbitrator Ruling at zero fee while compact.
                 _ => false,
             };
             let funding_ok = match action {
@@ -316,13 +321,10 @@ impl Mempool {
                 && pre_fee.atoms() < min
                 && matches!(
                     action,
-                    bombyx_tx::OrderAction::Checkpoint { .. }
-                        | bombyx_tx::OrderAction::Deliver { .. }
-                        | bombyx_tx::OrderAction::Dispute { .. }
-                        | bombyx_tx::OrderAction::Ruling { .. }
+                    bombyx_tx::OrderAction::Checkpoint { .. } | bombyx_tx::OrderAction::Deliver { .. }
                 )
             {
-                zero_fee_order = escrow.map(|es| es.order_id);
+                zero_fee_order = escrow.map(|es| (es.order_id, es.settled.atoms()));
             }
         }
         // Rank Call txs by their non-refundable fee (byte_fee + min_gas_limit * gas_price)
