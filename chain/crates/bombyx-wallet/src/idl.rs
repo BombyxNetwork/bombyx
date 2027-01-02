@@ -441,6 +441,32 @@ impl Idl {
         Some((&ev.name, out))
     }
 
+    /// Decodes instruction calldata (`tag:u8 ‖ encoded args`) using this IDL.
+    pub fn decode_instruction(&self, data: &[u8]) -> Option<(&str, Vec<(&str, String)>)> {
+        let (&tag, mut rest) = data.split_first()?;
+        let ix = self.instructions.iter().find(|i| i.tag == tag)?;
+        let mut out = Vec::with_capacity(ix.args.len());
+        for f in &ix.args {
+            let take = match f.ty {
+                Ty::Bytes(n) => {
+                    let len = usize::from(*rest.first()?);
+                    if len > n {
+                        return None;
+                    }
+                    1 + len
+                }
+                other => other.fixed_len()?,
+            };
+            let (b, t) = rest.split_at_checked(take)?;
+            rest = t;
+            out.push((f.name.as_str(), value(f.ty, b)?));
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        Some((&ix.name, out))
+    }
+
     pub fn error_name(&self, code: i32) -> Option<&str> {
         self.errors
             .iter()

@@ -341,7 +341,14 @@ fn mine(svc: &Service, stop: &Stop) -> Result<()> {
     Ok(())
 }
 
-pub fn run(host: IpAddr, port: u16, data: Option<&Path>, allow: &[rpc::Cidr], json: bool) -> Result<()> {
+pub fn run(
+    host: IpAddr,
+    port: u16,
+    data: Option<&Path>,
+    allow: &[rpc::Cidr],
+    block_time: Option<u64>,
+    json: bool,
+) -> Result<()> {
     if !host.is_loopback() && allow.is_empty() {
         return Err(format!("refusing to bind RPC on non-loopback {host} without explicit --allow <CIDR>"));
     }
@@ -437,7 +444,7 @@ pub fn run(host: IpAddr, port: u16, data: Option<&Path>, allow: &[rpc::Cidr], js
                 .map(|(_, u)| u.out.value)
                 .collect())
         })?;
-        let interval = Duration::from_secs(svc.node.params().ledger.slot_secs);
+        let interval = Duration::from_secs(block_time.unwrap_or(svc.node.params().ledger.slot_secs).max(1));
         let mut next = Instant::now();
         while !stop.requested() && !svc.stop.requested() {
             if server.is_finished() {

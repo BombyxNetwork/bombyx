@@ -378,6 +378,7 @@ dependencies = [
  "bombyx-primitives",
  "bombyx-tx",
  "bombyx-vm",
+ "bombyx-wallet",
 ]
 
 [[package]]

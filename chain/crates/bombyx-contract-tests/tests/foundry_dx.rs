@@ -284,3 +284,56 @@ fn invariant_shrinker_reduces_counterexample_to_minimal_steps() {
     assert!(msg.contains("Minimal sequence (2 steps):"), "expected shrunk 2-step sequence, got:\n{msg}");
     assert!(msg.contains("Inc") && msg.contains("TriggerBug"));
 }
+
+#[test]
+fn lazy_fork_loader_fetches_remote_programs_and_isolates_local_writes() {
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Build a "remote" state with initialized wbomx + brc1 + user0 account.
+    let remote = WrappedEnv::new();
+    let brc1 = remote.brc1;
+    let wbomx = remote.wbomx;
+    let vault = remote.vault;
+    let mint = remote.mint;
+    let u0 = remote.users[0];
+    let a0 = remote.accts[0];
+    let remote_accounts: Arc<std::collections::HashMap<Hash32, bombyx_vm::Account>> = Arc::new(
+        [brc1, wbomx, vault, mint, a0]
+            .into_iter()
+            .map(|id| (id, remote.sb.account(&id).unwrap().clone()))
+            .collect(),
+    );
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let mut forked = Sandbox::new();
+    let map = Arc::clone(&remote_accounts);
+    let f_cnt = Arc::clone(&fetches);
+    let s_log = Arc::clone(&seen);
+    forked.set_loader(move |id| {
+        f_cnt.fetch_add(1, Ordering::Relaxed);
+        s_log.lock().unwrap().push(*id);
+        map.get(id).cloned()
+    });
+
+    // Execute a real CPI wrap on the empty forked Sandbox: all 4 accounts + brc1 are fetched lazily on demand!
+    let rep = forked.call(
+        &call(wbomx, vec![w(vault), w(mint), w(a0), r(brc1)], Ix::op(1).u64(4_000).0, Some((0, 4_000))),
+        &[u0],
+    );
+    assert_ok(&rep);
+    assert_eq!(fetches.load(Ordering::Relaxed), 5, "all 5 remote accounts fetched exactly once");
+    assert_eq!(u64::from_le_bytes(forked.account(&a0).unwrap().data[65..73].try_into().unwrap()), 4_000);
+
+    // Second call uses local cache (0 extra remote fetches!).
+    let rep2 = forked.call(
+        &call(wbomx, vec![w(vault), w(mint), w(a0), r(brc1)], Ix::op(1).u64(1_000).0, Some((0, 1_000))),
+        &[u0],
+    );
+    assert_ok(&rep2);
+    assert_eq!(fetches.load(Ordering::Relaxed), 5, "cached accounts must not refetch");
+    assert_eq!(u64::from_le_bytes(forked.account(&a0).unwrap().data[65..73].try_into().unwrap()), 5_000);
+    // Remote state remains completely untouched.
+    assert_eq!(remote.amount(0), 0);
+}

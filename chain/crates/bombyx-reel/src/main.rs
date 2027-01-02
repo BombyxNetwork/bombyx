@@ -1,9 +1,11 @@
 mod client;
 mod config;
 mod gas;
+mod inspect;
 mod journal;
 mod resolve;
 mod script;
+mod trace;
 use bombyx_wallet::{address_of, parse_id};
 use client::Client;
 use journal::Journal;
@@ -125,6 +127,46 @@ enum Cmd {
         #[arg(long)]
         idl: Option<PathBuf>,
     },
+    #[command(about = "Replay a confirmed contract transaction locally with full CPI trace")]
+    Trace {
+        txid: String,
+        #[arg(long)]
+        idl: Option<PathBuf>,
+        #[arg(short = 'v', long = "verbose", action = ArgAction::Count, help = "Trace verbosity (-v..-vvvv, default 4)")]
+        verbosity: u8,
+    },
+    #[command(about = "Inspect Wasm binary size, section breakdown, deploy deposit, and embedded IDL")]
+    Inspect {
+        contract: Option<String>,
+        #[arg(long, conflicts_with = "contract", help = "Path to a compiled .wasm file")]
+        wasm: Option<PathBuf>,
+    },
+    #[command(about = "Encode instruction calldata to hex using an IDL (cast calldata equivalent)")]
+    Encode {
+        instruction: String,
+        #[arg(help = "Instruction arguments as name=value")]
+        args: Vec<String>,
+        #[arg(long, conflicts_with_all = ["program", "contract"])]
+        idl: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["idl", "contract"])]
+        program: Option<String>,
+        #[arg(long, conflicts_with_all = ["idl", "program"])]
+        contract: Option<String>,
+    },
+    #[command(about = "Decode hex calldata, account state, or event log using an IDL")]
+    Decode {
+        hex: String,
+        #[arg(long, conflicts_with = "event", help = "Decode as account state bytes instead of instruction calldata")]
+        state: bool,
+        #[arg(long, conflicts_with = "state", help = "Decode as EVT... log bytes instead of instruction calldata")]
+        event: bool,
+        #[arg(long, conflicts_with_all = ["program", "contract"])]
+        idl: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["idl", "contract"])]
+        program: Option<String>,
+        #[arg(long, conflicts_with_all = ["idl", "program"])]
+        contract: Option<String>,
+    },
     #[command(about = "Show a spendable balance")]
     Balance { address: Option<String> },
     #[command(about = "Send a decimal amount of BOMX")]
@@ -139,6 +181,8 @@ enum Cmd {
         data: Option<PathBuf>,
         #[arg(long = "allow", help = "Allow RPC access from this CIDR when --host is non-loopback (repeatable)")]
         allow: Vec<bombyxd::rpc::Cidr>,
+        #[arg(long, help = "Auto-mining interval in seconds (default: network slot_secs)")]
+        block_time: Option<u64>,
     },
     #[command(about = "List public local test addresses and balances")]
     Accounts,
@@ -268,9 +312,9 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         reject_resume(&resume, "reel init")?;
         return init(&dir, sdk_path).map(Some);
     }
-    if let Cmd::Node { host, port, data, allow } = cmd {
+    if let Cmd::Node { host, port, data, allow, block_time } = cmd {
         reject_resume(&resume, "reel node")?;
-        node::run(host, port, data.as_deref(), &allow, cli.json)?;
+        node::run(host, port, data.as_deref(), &allow, block_time, cli.json)?;
         return Ok(None);
     }
     if matches!(cmd, Cmd::Accounts) && !cwd.ancestors().any(|p| p.join("reel.toml").is_file()) {
@@ -290,6 +334,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         Cmd::Show { .. }
             | Cmd::Pda { .. }
             | Cmd::Logs { .. }
+            | Cmd::Trace { .. }
+            | Cmd::Inspect { wasm: Some(_), .. }
+            | Cmd::Encode { idl: Some(_), .. }
+            | Cmd::Encode { program: Some(_), .. }
+            | Cmd::Decode { idl: Some(_), .. }
+            | Cmd::Decode { program: Some(_), .. }
             | Cmd::Balance { .. }
             | Cmd::Simulate { .. }
             | Cmd::Idl { set: None, clear: false, .. }
@@ -397,6 +447,83 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             let c = Client::new(&s)?;
             let j = Journal::read_only(&c)?;
             c.logs(&j, &txid, idl.as_deref())?
+        }
+        Cmd::Trace { txid, idl, verbosity } => {
+            reject_resume(&resume, "reel trace")?;
+            let c = Client::new(&s)?;
+            let j = Journal::read_only(&c)?;
+            let v = if verbosity == 0 { 4 } else { verbosity.min(4) };
+            trace::run(&c, &j, &txid, idl.as_deref(), v, cli.json)?
+        }
+        Cmd::Inspect { contract: target_contract, wasm } => {
+            reject_resume(&resume, "reel inspect")?;
+            let path = if let Some(p) = wasm {
+                s.cli_path(&p)
+            } else {
+                let name = target_contract.as_deref().unwrap_or(&s.name);
+                config::name(name)?;
+                s.wasm(name)
+            };
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}. Run `reel build` or supply --wasm.", path.display()))?;
+            let rep = inspect::analyze(&bytes)?;
+            if !cli.json {
+                eprint!("{}", inspect::render(&rep));
+            }
+            inspect::to_json(&rep)
+        }
+        Cmd::Encode {
+            instruction,
+            args,
+            idl,
+            program,
+            contract: target_contract,
+        } => {
+            reject_resume(&resume, "reel encode")?;
+            let loaded = load_idl_for_cmd(&s, idl.as_deref(), program.as_deref(), target_contract.as_deref())?;
+            let mut pairs = Vec::with_capacity(args.len());
+            for a in &args {
+                let (k, v) = a
+                    .split_once('=')
+                    .ok_or_else(|| format!("argument {a:?} must be formatted as name=value"))?;
+                pairs.push((k.to_string(), v.to_string()));
+            }
+            let raw = loaded.encode(&instruction, &pairs, &|v| Ok(parse_id(v)?.0))?;
+            json!({
+                "instruction": instruction,
+                "hex": hex::encode(&raw),
+                "bytes": raw.len(),
+            })
+        }
+        Cmd::Decode {
+            hex: raw_hex,
+            state,
+            event,
+            idl,
+            program,
+            contract: target_contract,
+        } => {
+            reject_resume(&resume, "reel decode")?;
+            let loaded = load_idl_for_cmd(&s, idl.as_deref(), program.as_deref(), target_contract.as_deref())?;
+            let trimmed = raw_hex.strip_prefix("0x").or_else(|| raw_hex.strip_prefix("0X")).unwrap_or(&raw_hex);
+            let bytes = bombyx_wallet::hex_bytes(trimmed)?;
+            if state {
+                let (name, fields) = loaded.decode_account(&bytes).ok_or("bytes do not match any #[state] layout in IDL")?;
+                let map: serde_json::Map<String, Value> =
+                    fields.into_iter().map(|(k, v)| (k.to_string(), Value::String(v))).collect();
+                json!({ "kind": "state", "name": name, "fields": map })
+            } else if event {
+                let (name, fields) = loaded.decode_event(&bytes).ok_or("bytes do not match any #[event] layout in IDL")?;
+                let map: serde_json::Map<String, Value> =
+                    fields.into_iter().map(|(k, v)| (k.to_string(), Value::String(v))).collect();
+                json!({ "kind": "event", "name": name, "fields": map })
+            } else {
+                let (name, fields) = loaded
+                    .decode_instruction(&bytes)
+                    .ok_or("bytes do not match any instruction in IDL")?;
+                let map: serde_json::Map<String, Value> =
+                    fields.into_iter().map(|(k, v)| (k.to_string(), Value::String(v))).collect();
+                json!({ "kind": "instruction", "name": name, "args": map })
+            }
         }
         Cmd::Balance { address } => {
             reject_resume(&resume, "reel balance")?;
@@ -569,6 +696,30 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
     Ok(Some(v))
 }
 
+fn load_idl_for_cmd(
+    s: &Settings,
+    idl: Option<&Path>,
+    program: Option<&str>,
+    target_contract: Option<&str>,
+) -> Result<bombyx_wallet::idl::Idl> {
+    if let Some(path) = idl {
+        contract::load_idl(&s.cli_path(path)).map_err(|e| format!("{e}. Supply a valid IDL JSON or Wasm file."))
+    } else if let Some(prog) = program {
+        let c = Client::new(s)?;
+        let j = Journal::read_only(&c)?;
+        let programs = c.programs(&j)?;
+        let pid = c
+            .names(&programs, bombyx_crypto::Address(bombyx_primitives::Hash32([0; 32])))
+            .program(prog)?;
+        c.idl(&j, pid, None)?.ok_or_else(|| format!("No IDL found on chain for program {pid}."))
+    } else {
+        let name = target_contract.unwrap_or(&s.name);
+        config::name(name)?;
+        let file = s.wasm(name);
+        contract::load_idl(&file).map_err(|e| format!("{e}. Run reel build or supply --idl."))
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -638,4 +789,9 @@ fn foundry_test_and_snapshot_flags_parse() {
         }
         _ => panic!("expected Cmd::Snapshot"),
     }
+    let _ = Cli::try_parse_from(["reel", "trace", &"00".repeat(48), "-vvvv"]).expect("reel trace");
+    let _ = Cli::try_parse_from(["reel", "inspect", "--wasm", "a.wasm"]).expect("reel inspect");
+    let _ = Cli::try_parse_from(["reel", "encode", "transfer", "amount=100", "--idl", "a.json"]).expect("reel encode");
+    let _ = Cli::try_parse_from(["reel", "decode", "0x036400000000000000", "--idl", "a.json"]).expect("reel decode");
+    let _ = Cli::try_parse_from(["reel", "node", "--block-time", "1"]).expect("reel node --block-time");
 }

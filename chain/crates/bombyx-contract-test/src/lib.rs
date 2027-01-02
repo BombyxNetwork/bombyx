@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
+pub mod fork;
 pub mod fuzz;
 
 pub use bombyx_chain::sandbox::{Report, Sandbox, SandboxSnapshot};
@@ -36,6 +37,7 @@ pub use bombyx_crypto::{Address, Keypair, SpendPolicy};
 pub use bombyx_primitives::{Amount, Hash32};
 pub use bombyx_tx::{AccountMeta, CallBody, Deposit};
 pub use bombyx_vm::{Account, AccountDiff, Env, ExecutionTrace, Failure, FrameTrace, min_balance, system_program_id};
+pub use fork::{fork, fork_rpc};
 pub use fuzz::{FuzzConfig, FuzzRng, InvariantConfig, fuzz, fuzz_with, invariant, invariant_with};
 
 use bombyx_vm::{encode_seeds, pda};

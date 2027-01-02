@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
+use std::sync::Arc;
 
 use bombyx_crypto::Address;
 use bombyx_primitives::{Hash32, tagged_hash};
@@ -15,10 +16,13 @@ enum Prank {
     Active(Vec<Address>),
 }
 
+type AccountLoader = Arc<dyn Fn(&Hash32) -> Option<Account> + Send + Sync>;
+
 /// Captured sandbox state that can be restored via [`Sandbox::revert`].
 #[derive(Clone, Debug)]
 pub struct SandboxSnapshot {
     accounts: BTreeMap<Hash32, Account>,
+    fetched: HashSet<Hash32>,
     env: Env,
     deploys: u64,
     labels: HashMap<Hash32, String>,
@@ -26,6 +30,8 @@ pub struct SandboxSnapshot {
 
 pub struct Sandbox {
     accounts: BTreeMap<Hash32, Account>,
+    fetched: HashSet<Hash32>,
+    loader: Option<AccountLoader>,
     pub env: Env,
     deploys: u64,
     labels: HashMap<Hash32, String>,
@@ -58,10 +64,23 @@ impl Report {
 
 impl Accounts for Sandbox {
     fn load(&mut self, id: &Hash32) -> Result<Option<Account>, ChainError> {
-        Ok(self.accounts.get(id).cloned())
+        if let Some(a) = self.accounts.get(id) {
+            return Ok(Some(a.clone()));
+        }
+        if !self.fetched.contains(id)
+            && let Some(loader) = &self.loader
+        {
+            self.fetched.insert(*id);
+            if let Some(a) = loader(id) {
+                self.accounts.insert(*id, a.clone());
+                return Ok(Some(a));
+            }
+        }
+        Ok(None)
     }
 
     fn put(&mut self, id: Hash32, a: Option<Account>) {
+        self.fetched.insert(id);
         match a {
             Some(a) => self.accounts.insert(id, a),
             None => self.accounts.remove(&id),
@@ -97,6 +116,8 @@ impl Sandbox {
         labels.insert(loader_id(), "loader".to_string());
         Self {
             accounts: BTreeMap::new(),
+            fetched: HashSet::new(),
+            loader: None,
             env: Env::default(),
             deploys: 0,
             labels,
@@ -104,6 +125,18 @@ impl Sandbox {
             verbosity: env_verbosity(),
             last_trace: None,
         }
+    }
+
+    /// Installs a lazy remote-state loader (e.g. for live RPC forking).
+    /// Accounts not yet in local state are fetched once on first access and cached locally.
+    pub fn set_loader(&mut self, loader: impl Fn(&Hash32) -> Option<Account> + Send + Sync + 'static) {
+        self.loader = Some(Arc::new(loader));
+    }
+
+    /// Lazily fetches account `id` via the installed loader if not already cached locally.
+    pub fn fetch_account(&mut self, id: &Hash32) -> Option<&Account> {
+        let _ = <Self as Accounts>::load(self, id);
+        self.accounts.get(id)
     }
 
     /// Creates a sandbox preloaded with the genesis system programs (`brc1`, `multisig`, `escrow`, `airdrop`, `wbomx`).
@@ -176,6 +209,7 @@ impl Sandbox {
     pub fn snapshot(&self) -> SandboxSnapshot {
         SandboxSnapshot {
             accounts: self.accounts.clone(),
+            fetched: self.fetched.clone(),
             env: self.env,
             deploys: self.deploys,
             labels: self.labels.clone(),
@@ -185,6 +219,7 @@ impl Sandbox {
     /// Restores the sandbox to a previously captured [`SandboxSnapshot`] (Foundry `vm.revertTo`).
     pub fn revert(&mut self, snap: SandboxSnapshot) {
         self.accounts = snap.accounts;
+        self.fetched = snap.fetched;
         self.env = snap.env;
         self.deploys = snap.deploys;
         self.labels = snap.labels;
@@ -218,6 +253,7 @@ impl Sandbox {
 
     /// Sets an account's balance to an exact atom value, creating an unowned account if absent (Foundry `vm.deal`).
     pub fn deal(&mut self, id: Hash32, balance: u64) {
+        self.fetched.insert(id);
         let a = self.accounts.entry(id).or_insert_with(|| Account::unowned(0));
         a.balance = balance;
     }
@@ -229,12 +265,14 @@ impl Sandbox {
 
     /// Removes an account from sandbox state.
     pub fn delete_account(&mut self, id: &Hash32) -> Option<Account> {
+        self.fetched.insert(*id);
         self.accounts.remove(id)
     }
 
     /// Replaces the Wasm bytecode at `program_id` in place (Foundry `vm.etch`), creating or updating the executable account.
     pub fn etch(&mut self, program_id: Hash32, code: &[u8]) -> Result<(), Failure> {
         validate_code(code)?;
+        self.fetched.insert(program_id);
         let balance = self.accounts.get(&program_id).map_or(0, |a| a.balance).max(min_balance(code.len()));
         self.accounts.insert(
             program_id,
@@ -340,11 +378,13 @@ impl Sandbox {
     }
 
     pub fn airdrop(&mut self, id: Hash32, atoms: u64) {
+        self.fetched.insert(id);
         let a = self.accounts.entry(id).or_insert_with(|| Account::unowned(0));
         a.balance = a.balance.checked_add(atoms).expect("sandbox airdrop overflows balance");
     }
 
     pub fn set_account(&mut self, id: Hash32, a: Account) {
+        self.fetched.insert(id);
         self.accounts.insert(id, a);
     }
 }

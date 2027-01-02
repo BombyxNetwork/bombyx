@@ -15,6 +15,7 @@ bombyx-tx = { workspace = true }
 bombyx-vm = { workspace = true }
 bombyx-chain = { workspace = true }
 bombyx-contract = { workspace = true }
+bombyx-wallet = { workspace = true }
 
 [lints]
 workspace = true
