@@ -87,11 +87,15 @@ impl RpcConfig {
     }
 }
 
+pub type DevFn = dyn Fn(&str, Option<&Value>) -> Option<Result<Value, RpcError>> + Send + Sync;
+pub type DevHandler = Arc<DevFn>;
+
 #[derive(Clone)]
 struct Ctx {
     cfg: Arc<RpcConfig>,
     svc: Arc<Service>,
     rpc_requests: Arc<AtomicU64>,
+    dev: Option<DevHandler>,
 }
 
 #[derive(Clone)]
@@ -145,12 +149,23 @@ fn try_acquire_ip(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr, cap: 
 }
 
 pub async fn serve(listener: TcpListener, cfg: Arc<RpcConfig>, svc: Arc<Service>) -> std::io::Result<()> {
+    serve_with_dev(listener, cfg, svc, None).await
+}
+
+/// Serves JSON-RPC with an optional local-only `dev_*` method hook (used exclusively by `reel node`).
+/// Production `bombyxd` always calls [`serve`] (`dev: None`).
+pub async fn serve_with_dev(
+    listener: TcpListener,
+    cfg: Arc<RpcConfig>,
+    svc: Arc<Service>,
+    dev: Option<DevHandler>,
+) -> std::io::Result<()> {
     let max_conns = cfg.limits.max_conns.max(1);
     let slots = Arc::new(Semaphore::new(max_conns));
     let rejects = Arc::new(Semaphore::new(32));
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let max_per_ip = MAX_CONNS_PER_IP.min(max_conns);
-    let ctx = Ctx { cfg: cfg.clone(), svc, rpc_requests: Arc::new(AtomicU64::new(0)) };
+    let ctx = Ctx { cfg: cfg.clone(), svc, rpc_requests: Arc::new(AtomicU64::new(0)), dev };
     let router = Router::new()
         .route("/", post(http_rpc).get(ws_rpc))
         .route("/metrics", get(http_metrics))
@@ -342,10 +357,15 @@ async fn ws_session(mut socket: WebSocket, ctx: Ctx, _slot: Slot) {
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
                     Some(Ok(_)) => continue,
                 };
-                let (svc, max_batch, bytes) = (ctx.svc.clone(), ctx.cfg.limits.max_batch, text.as_bytes().to_vec());
+                let (svc, max_batch, bytes, dev) = (
+                    ctx.svc.clone(),
+                    ctx.cfg.limits.max_batch,
+                    text.as_bytes().to_vec(),
+                    ctx.dev.clone(),
+                );
                 let mut s = std::mem::take(&mut subs);
                 let r = tokio::task::spawn_blocking(move || {
-                    let v = handle_payload(&svc, &bytes, max_batch, Some(&mut s));
+                    let v = handle_payload(&svc, &bytes, max_batch, Some(&mut s), dev.as_deref());
                     (v, s)
                 })
                 .await;
@@ -388,7 +408,7 @@ async fn handle_blocking(ctx: Ctx, bytes: Vec<u8>, slot: Slot) -> Option<Value> 
     let max_batch = ctx.cfg.limits.max_batch;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        handle_payload(&ctx.svc, &bytes, max_batch, None)
+        handle_payload(&ctx.svc, &bytes, max_batch, None, ctx.dev.as_deref())
     })
     .await
     .unwrap_or_else(|_| Some(response(Value::Null, Err(RpcError::internal("handler panicked")))))
@@ -402,10 +422,16 @@ fn response(id: Value, r: Result<Value, RpcError>) -> Value {
 }
 
 pub fn handle_http_payload(svc: &Service, bytes: &[u8], max_batch: usize) -> Option<Value> {
-    handle_payload(svc, bytes, max_batch, None)
+    handle_payload(svc, bytes, max_batch, None, None)
 }
 
-fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Option<&mut Subs>) -> Option<Value> {
+fn handle_payload(
+    svc: &Service,
+    bytes: &[u8],
+    max_batch: usize,
+    mut subs: Option<&mut Subs>,
+    dev: Option<&DevFn>,
+) -> Option<Value> {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return Some(response(Value::Null, Err(RpcError::parse())));
     };
@@ -417,7 +443,7 @@ fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Optio
             let mut out = Vec::with_capacity(a.len());
             let mut approx_bytes = 2usize;
             for r in &a {
-                if let Some(item) = handle_one(svc, r, subs.as_deref_mut(), true) {
+                if let Some(item) = handle_one(svc, r, subs.as_deref_mut(), true, dev) {
                     approx_bytes = approx_bytes.saturating_add(item.to_string().len() + 1);
                     if approx_bytes > MAX_BATCH_RESPONSE_BYTES {
                         return Some(response(Value::Null, Err(RpcError::invalid_request("batch response exceeds size limit"))));
@@ -427,11 +453,17 @@ fn handle_payload(svc: &Service, bytes: &[u8], max_batch: usize, mut subs: Optio
             }
             (!out.is_empty()).then_some(Value::Array(out))
         }
-        v => handle_one(svc, &v, subs, false),
+        v => handle_one(svc, &v, subs, false, dev),
     }
 }
 
-fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>, in_batch: bool) -> Option<Value> {
+fn handle_one(
+    svc: &Service,
+    v: &Value,
+    subs: Option<&mut Subs>,
+    in_batch: bool,
+    dev: Option<&DevFn>,
+) -> Option<Value> {
     let Some(o) = v.as_object() else {
         return Some(response(Value::Null, Err(RpcError::invalid_request("request must be an object"))));
     };
@@ -447,23 +479,31 @@ fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>, in_batch: bool)
         }
     };
     if in_batch
-        && matches!(
-            method.as_str(),
-            "simulatecall"
-                | "getutxos"
-                | "getordersof"
-                | "getmultipleaccounts"
-                | "getprogramaccounts"
-                | "getlogs"
-                | "getrecentpriorityfees"
-        )
+        && (method.starts_with("dev_")
+            || matches!(
+                method.as_str(),
+                "simulatecall"
+                    | "getutxos"
+                    | "getordersof"
+                    | "getmultipleaccounts"
+                    | "getprogramaccounts"
+                    | "getlogs"
+                    | "getrecentpriorityfees"
+            ))
     {
         let e = RpcError::invalid_request(format!("{method} is not allowed inside a batch request"));
         return id.map(|id| response(id.clone(), Err(e)));
     }
-    let r = match subs {
-        Some(s) if WS_ONLY.contains(&method.as_str()) => s.call(svc, method, o.get("params")),
-        _ => methods::dispatch(svc, method, o.get("params")),
+    let r = if method.starts_with("dev_")
+        && let Some(handler) = dev
+        && let Some(res) = handler(method, o.get("params"))
+    {
+        res
+    } else {
+        match subs {
+            Some(s) if WS_ONLY.contains(&method.as_str()) => s.call(svc, method, o.get("params")),
+            _ => methods::dispatch(svc, method, o.get("params")),
+        }
     };
     id.map(|id| response(id.clone(), r))
 }

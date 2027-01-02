@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 pub use auth::{COOKIE_USER, Credentials};
 pub use methods::{METHODS, RpcError, WS_ONLY, dispatch};
-pub use server::{Cidr, Limits, RpcConfig, handle_http_payload, serve};
+pub use server::{Cidr, DevHandler, Limits, RpcConfig, handle_http_payload, serve, serve_with_dev};
 
 use crate::{Result, Service};
 

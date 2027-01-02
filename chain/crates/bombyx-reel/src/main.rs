@@ -6,6 +6,7 @@ mod journal;
 mod resolve;
 mod script;
 mod trace;
+mod watch;
 use bombyx_wallet::{address_of, parse_id};
 use client::Client;
 use journal::Journal;
@@ -183,6 +184,21 @@ enum Cmd {
         allow: Vec<bombyxd::rpc::Cidr>,
         #[arg(long, help = "Auto-mining interval in seconds (default: network slot_secs)")]
         block_time: Option<u64>,
+        #[arg(long, help = "Disable auto-mining on startup (advance manually via dev_mine RPC)")]
+        no_auto_mine: bool,
+        #[arg(long, help = "Remote RPC URL to enable dev_forkAccount inspection")]
+        fork_url: Option<String>,
+    },
+    #[command(about = "Watch contract source files and re-run tests on change (forge test --watch equivalent)")]
+    Watch {
+        #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
+        verbosity: u8,
+        #[arg(long)]
+        match_test: Option<String>,
+        #[arg(long, default_value_t = 500, help = "Filesystem polling interval in milliseconds (200..=10000)")]
+        poll_ms: u64,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     #[command(about = "List public local test addresses and balances")]
     Accounts,
@@ -312,9 +328,27 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         reject_resume(&resume, "reel init")?;
         return init(&dir, sdk_path).map(Some);
     }
-    if let Cmd::Node { host, port, data, allow, block_time } = cmd {
+    if let Cmd::Node {
+        host,
+        port,
+        data,
+        allow,
+        block_time,
+        no_auto_mine,
+        fork_url,
+    } = cmd
+    {
         reject_resume(&resume, "reel node")?;
-        node::run(host, port, data.as_deref(), &allow, block_time, cli.json)?;
+        node::run(
+            host,
+            port,
+            data.as_deref(),
+            &allow,
+            block_time,
+            no_auto_mine,
+            fork_url.as_deref(),
+            cli.json,
+        )?;
         return Ok(None);
     }
     if matches!(cmd, Cmd::Accounts) && !cwd.ancestors().any(|p| p.join("reel.toml").is_file()) {
@@ -537,6 +571,16 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             c.send(&mut j, &address, &amount)?
         }
         Cmd::Init { .. } | Cmd::Node { .. } => unreachable!(),
+        Cmd::Watch {
+            verbosity,
+            match_test,
+            poll_ms,
+            args,
+        } => {
+            reject_resume(&resume, "reel watch")?;
+            watch::run(&s, verbosity, match_test.as_deref(), poll_ms, &args)?;
+            return Ok(None);
+        }
         Cmd::Accounts => {
             reject_resume(&resume, "reel accounts")?;
             node::accounts(&s.chain, &s.rpc, cli.json)?;
@@ -793,5 +837,7 @@ fn foundry_test_and_snapshot_flags_parse() {
     let _ = Cli::try_parse_from(["reel", "inspect", "--wasm", "a.wasm"]).expect("reel inspect");
     let _ = Cli::try_parse_from(["reel", "encode", "transfer", "amount=100", "--idl", "a.json"]).expect("reel encode");
     let _ = Cli::try_parse_from(["reel", "decode", "0x036400000000000000", "--idl", "a.json"]).expect("reel decode");
-    let _ = Cli::try_parse_from(["reel", "node", "--block-time", "1"]).expect("reel node --block-time");
+    let _ = Cli::try_parse_from(["reel", "node", "--block-time", "1", "--no-auto-mine", "--fork-url", "https://rpc.bombyx.network"])
+        .expect("reel node flags");
+    let _ = Cli::try_parse_from(["reel", "watch", "-vv", "--match-test", "dex"]).expect("reel watch");
 }

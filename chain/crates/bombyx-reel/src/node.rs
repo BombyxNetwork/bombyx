@@ -3,6 +3,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bombyx_chain::{Chain, guard::VoteGuard};
@@ -326,9 +327,9 @@ fn isolated() -> Config {
     }
 }
 
-fn mine(svc: &Service, stop: &Stop) -> Result<()> {
+fn mine_to(svc: &Service, stop: &Stop, payee: Address) -> Result<()> {
     let n = &svc.node;
-    let mut h = svc.templates.issue(n, n.params().dev_fund)?.header;
+    let mut h = svc.templates.issue(n, payee)?.header;
     let mut start = 0;
     let batch = 1 << 16;
     while !stop.requested() && !svc.stop.requested() {
@@ -341,17 +342,176 @@ fn mine(svc: &Service, stop: &Stop) -> Result<()> {
     Ok(())
 }
 
+fn mine(svc: &Service, stop: &Stop) -> Result<()> {
+    mine_to(svc, stop, svc.node.params().dev_fund)
+}
+
+const MAX_DEV_MINE_BLOCKS: u64 = 100;
+const MAX_DEV_INTERVAL_SECS: u64 = 3_600;
+
+struct DevState {
+    svc: Arc<Service>,
+    stop: Arc<Stop>,
+    auto_mine: Arc<AtomicBool>,
+    interval_secs: Arc<AtomicU64>,
+    fork_url: Option<String>,
+    fork_rpc: Option<Rpc>,
+}
+
+fn parse_dev_address(s: &str) -> std::result::Result<Address, rpc::RpcError> {
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let id = bombyx_wallet::parse_id(s).map_err(|_| rpc::RpcError::params("invalid 64-hex address"))?;
+        return Ok(Address(id));
+    }
+    let (net, addr) = Address::from_text(s).map_err(|e| rpc::RpcError::params(format!("invalid address: {e}")))?;
+    if net != NetClass::Dev {
+        return Err(rpc::RpcError::params("address network does not match local devnet"));
+    }
+    Ok(addr)
+}
+
+fn dev_dispatch(st: &DevState, method: &str, params: Option<&serde_json::Value>) -> Option<std::result::Result<serde_json::Value, rpc::RpcError>> {
+    let arr: &[serde_json::Value] = match params {
+        Some(serde_json::Value::Array(a)) => a.as_slice(),
+        None | Some(serde_json::Value::Null) => &[],
+        Some(_) => return Some(Err(rpc::RpcError::params("dev_* parameters must be a JSON array"))),
+    };
+    match method {
+        "dev_mine" => {
+            if arr.len() > 2 {
+                return Some(Err(rpc::RpcError::params("dev_mine accepts at most [count, payee]")));
+            }
+            let count = match arr.first() {
+                None | Some(serde_json::Value::Null) => 1u64,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=MAX_DEV_MINE_BLOCKS).contains(&n) => n,
+                    _ => return Some(Err(rpc::RpcError::params(format!("count must be in 1..={MAX_DEV_MINE_BLOCKS}")))),
+                },
+            };
+            let payee = match arr.get(1) {
+                None | Some(serde_json::Value::Null) => st.svc.node.params().dev_fund,
+                Some(v) => match v.as_str() {
+                    Some(s) => match parse_dev_address(s) {
+                        Ok(a) => a,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => return Some(Err(rpc::RpcError::params("payee must be an address string"))),
+                },
+            };
+            for _ in 0..count {
+                if let Err(e) = mine_to(&st.svc, &st.stop, payee) {
+                    return Some(Err(rpc::RpcError::internal(e)));
+                }
+            }
+            let info = match st.svc.node.info() {
+                Ok(i) => i,
+                Err(e) => return Some(Err(rpc::RpcError::internal(e.to_string()))),
+            };
+            Some(Ok(json!({
+                "mined": count,
+                "height": info.height,
+                "mining_height": info.mining_height,
+                "tip": info.tip.to_string(),
+            })))
+        }
+        "dev_setAutoMine" => {
+            if arr.len() != 1 {
+                return Some(Err(rpc::RpcError::params("dev_setAutoMine requires [bool]")));
+            }
+            let Some(enabled) = arr[0].as_bool() else {
+                return Some(Err(rpc::RpcError::params("dev_setAutoMine requires a boolean")));
+            };
+            st.auto_mine.store(enabled, Ordering::Relaxed);
+            Some(Ok(json!({ "auto_mine": enabled, "interval_secs": st.interval_secs.load(Ordering::Relaxed) })))
+        }
+        "dev_setIntervalMining" => {
+            if arr.len() != 1 {
+                return Some(Err(rpc::RpcError::params("dev_setIntervalMining requires [seconds]")));
+            }
+            let Some(secs) = arr[0].as_u64() else {
+                return Some(Err(rpc::RpcError::params("seconds must be an unsigned integer")));
+            };
+            if secs > MAX_DEV_INTERVAL_SECS {
+                return Some(Err(rpc::RpcError::params(format!("seconds must be <= {MAX_DEV_INTERVAL_SECS}"))));
+            }
+            if secs == 0 {
+                st.auto_mine.store(false, Ordering::Relaxed);
+            } else {
+                st.interval_secs.store(secs, Ordering::Relaxed);
+                st.auto_mine.store(true, Ordering::Relaxed);
+            }
+            Some(Ok(json!({ "auto_mine": st.auto_mine.load(Ordering::Relaxed), "interval_secs": st.interval_secs.load(Ordering::Relaxed) })))
+        }
+        "dev_status" => {
+            let info = match st.svc.node.info() {
+                Ok(i) => i,
+                Err(e) => return Some(Err(rpc::RpcError::internal(e.to_string()))),
+            };
+            Some(Ok(json!({
+                "auto_mine": st.auto_mine.load(Ordering::Relaxed),
+                "interval_secs": st.interval_secs.load(Ordering::Relaxed),
+                "height": info.height,
+                "mining_height": info.mining_height,
+                "fork_url": st.fork_url,
+            })))
+        }
+        "dev_forkAccount" => {
+            let Some(fork_rpc) = &st.fork_rpc else {
+                return Some(Err(rpc::RpcError::params("reel node was not started with --fork-url")));
+            };
+            if arr.len() != 1 {
+                return Some(Err(rpc::RpcError::params("dev_forkAccount requires [account_id]")));
+            }
+            let Some(id_str) = arr[0].as_str() else {
+                return Some(Err(rpc::RpcError::params("account_id must be a 64-hex string")));
+            };
+            let id = match bombyx_wallet::parse_id(id_str) {
+                Ok(id) => id,
+                Err(_) => return Some(Err(rpc::RpcError::params("account_id must be 64 hex characters"))),
+            };
+            match bombyx_wallet::rpc::account(fork_rpc, id) {
+                Ok(Some(a)) => Some(Ok(json!({
+                    "id": id.to_string(),
+                    "owner": a.owner.to_string(),
+                    "balance": a.balance.to_string(),
+                    "executable": a.executable,
+                    "data_hex": hex::encode(&a.data),
+                }))),
+                Ok(None) => Some(Ok(serde_json::Value::Null)),
+                Err(e) => Some(Err(rpc::RpcError::internal(format!("fork rpc error: {e}")))),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     host: IpAddr,
     port: u16,
     data: Option<&Path>,
     allow: &[rpc::Cidr],
     block_time: Option<u64>,
+    no_auto_mine: bool,
+    fork_url: Option<&str>,
     json: bool,
 ) -> Result<()> {
     if !host.is_loopback() && allow.is_empty() {
         return Err(format!("refusing to bind RPC on non-loopback {host} without explicit --allow <CIDR>"));
     }
+    let fork_rpc = match fork_url {
+        Some(url) => {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!("--fork-url must start with http:// or https:// (got {url:?})"));
+            }
+            let client = Rpc::public(url)?;
+            let remote = bombyx_wallet::rpc::info(&client)
+                .map_err(|e| format!("cannot reach --fork-url {url}: {e}"))?;
+            eprintln!("Fork reference connected: {url} (network={}, height={})", remote.network, remote.height);
+            Some(client)
+        }
+        None => None,
+    };
     let bind_addr = SocketAddr::from((host, port));
     let mut addr = {
         let probe = TcpListener::bind(bind_addr)
@@ -435,7 +595,19 @@ pub fn run(
         let socket = rt
             .block_on(async { tokio::net::TcpListener::from_std(listener) })
             .map_err(err)?;
-        let server = rt.spawn(rpc::serve(socket, cfg.clone(), svc.clone()));
+        let auto_mine = Arc::new(AtomicBool::new(!no_auto_mine));
+        let default_secs = block_time.unwrap_or(svc.node.params().ledger.slot_secs).clamp(1, MAX_DEV_INTERVAL_SECS);
+        let interval_secs = Arc::new(AtomicU64::new(default_secs));
+        let dev_state = Arc::new(DevState {
+            svc: svc.clone(),
+            stop: stop.clone(),
+            auto_mine: auto_mine.clone(),
+            interval_secs: interval_secs.clone(),
+            fork_url: fork_url.map(ToOwned::to_owned),
+            fork_rpc,
+        });
+        let dev_handler: rpc::DevHandler = Arc::new(move |m, p| dev_dispatch(&dev_state, m, p));
+        let server = rt.spawn(rpc::serve_with_dev(socket, cfg.clone(), svc.clone(), Some(dev_handler)));
         display(&format!("http://{addr}"), json, |a| {
             Ok(svc
                 .node
@@ -444,15 +616,15 @@ pub fn run(
                 .map(|(_, u)| u.out.value)
                 .collect())
         })?;
-        let interval = Duration::from_secs(block_time.unwrap_or(svc.node.params().ledger.slot_secs).max(1));
         let mut next = Instant::now();
         while !stop.requested() && !svc.stop.requested() {
             if server.is_finished() {
                 return rt.block_on(server).map_err(err)?.map_err(err);
             }
-            if Instant::now() >= next {
+            if auto_mine.load(Ordering::Relaxed) && Instant::now() >= next {
                 mine(&svc, &stop)?;
-                next = Instant::now() + interval;
+                let secs = interval_secs.load(Ordering::Relaxed).max(1);
+                next = Instant::now() + Duration::from_secs(secs);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -464,6 +636,7 @@ pub fn run(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     const LOCAL: &str = "http://127.0.0.1:18545";
@@ -535,5 +708,41 @@ mod tests {
             Err("snapshot checksum mismatch".into())
         );
         Ok(())
+    }
+
+    #[test]
+    fn dev_rpc_mine_and_interval_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, voter) = open(dir.path()).unwrap();
+        let n = bombyx_net::start_with(c, isolated(), Some(voter)).unwrap();
+        let svc = Arc::new(Service::new(Arc::new(n)));
+        let st = DevState {
+            svc: svc.clone(),
+            stop: Arc::new(Stop::default()),
+            auto_mine: Arc::new(AtomicBool::new(false)),
+            interval_secs: Arc::new(AtomicU64::new(2)),
+            fork_url: None,
+            fork_rpc: None,
+        };
+        let status = dev_dispatch(&st, "dev_status", None).unwrap().unwrap();
+        assert_eq!(status["auto_mine"], false);
+        assert_eq!(status["height"], 0);
+
+        // Bounds checks reject 0 and > 100 blocks.
+        assert!(dev_dispatch(&st, "dev_mine", Some(&json!([0]))).unwrap().is_err());
+        assert!(dev_dispatch(&st, "dev_mine", Some(&json!([101]))).unwrap().is_err());
+
+        // Instant manual mining submits mined blocks cleanly and returns tip summary.
+        let mined = dev_dispatch(&st, "dev_mine", Some(&json!([2]))).unwrap().unwrap();
+        assert_eq!(mined["mined"], 2);
+        assert!(mined["tip"].as_str().is_some_and(|s| s.len() == 96));
+
+        let on = dev_dispatch(&st, "dev_setAutoMine", Some(&json!([true]))).unwrap().unwrap();
+        assert_eq!(on["auto_mine"], true);
+        let off = dev_dispatch(&st, "dev_setIntervalMining", Some(&json!([0]))).unwrap().unwrap();
+        assert_eq!(off["auto_mine"], false);
+        let set = dev_dispatch(&st, "dev_setIntervalMining", Some(&json!([5]))).unwrap().unwrap();
+        assert_eq!((set["auto_mine"].as_bool(), set["interval_secs"].as_u64()), (Some(true), Some(5)));
+        assert!(dev_dispatch(&st, "dev_setIntervalMining", Some(&json!([99999]))).unwrap().is_err());
     }
 }
