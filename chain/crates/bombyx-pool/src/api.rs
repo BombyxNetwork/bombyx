@@ -65,6 +65,8 @@ pub struct App {
     verify_slots: Arc<tokio::sync::Semaphore>,
     web_verify_slots: Arc<tokio::sync::Semaphore>,
     by_miner: Limiter<Address>,
+    stats_cache: std::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    blocks_cache: std::sync::Mutex<Option<(std::time::Instant, usize, Value)>>,
     shares_accepted: AtomicU64,
     shares_rejected: AtomicU64,
     blocks_found: AtomicU64,
@@ -94,6 +96,8 @@ impl App {
             verify_slots: Arc::new(tokio::sync::Semaphore::new(cpus)),
             web_verify_slots: Arc::new(tokio::sync::Semaphore::new((cpus / 4).max(1))),
             by_miner: Limiter::new(l.rate, l.burst),
+            stats_cache: std::sync::Mutex::default(),
+            blocks_cache: std::sync::Mutex::default(),
             shares_accepted: AtomicU64::new(0),
             shares_rejected: AtomicU64::new(0),
             blocks_found: AtomicU64::new(0),
@@ -534,12 +538,6 @@ async fn web_share(State(app): State<Arc<App>>, req: Request<Body>) -> Response 
 
 async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
-    const SHARE_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    let body = match tokio::time::timeout(SHARE_BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_SHARE_BODY)).await {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large"),
-        Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "share body read timed out"),
-    };
     if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>()
         && !app.by_ip.allow(&rate_limit_ip(peer.ip()))
     {
@@ -549,6 +547,12 @@ async fn share(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let worker = match worker_of(parts.uri.query()) {
         Ok(w) => w,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+    };
+    const SHARE_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let body = match tokio::time::timeout(SHARE_BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_SHARE_BODY)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "share body too large"),
+        Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "share body read timed out"),
     };
     blocking(move || {
         let t = now();
@@ -634,6 +638,8 @@ async fn miner(State(app): State<Arc<App>>, Path(addr): Path<String>) -> Respons
     .await
 }
 
+const PUBLIC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
 async fn blocks(State(app): State<Arc<App>>, uri: Uri) -> Response {
     blocking(move || {
         let q = params(&uri);
@@ -641,6 +647,15 @@ async fn blocks(State(app): State<Arc<App>>, uri: Uri) -> Response {
             Ok(v) => v,
             Err(r) => return r,
         };
+        let now_i = std::time::Instant::now();
+        if before == u64::MAX
+            && let Ok(cache) = app.blocks_cache.lock()
+            && let Some((at, cached_limit, val)) = cache.as_ref()
+            && *cached_limit == limit
+            && now_i.duration_since(*at) < PUBLIC_CACHE_TTL
+        {
+            return ok(val);
+        }
         let s = &app.pool.store;
         let net = app.pool.net;
         let list = match s.blocks() {
@@ -670,7 +685,13 @@ async fn blocks(State(app): State<Arc<App>>, uri: Uri) -> Response {
             }));
         }
         let more = last.is_some_and(|h| list.iter().any(|b| b.height < h));
-        ok(&json!({"blocks": out, "next_before": if more { last } else { None }}))
+        let val = json!({"blocks": out, "next_before": if more { last } else { None }});
+        if before == u64::MAX
+            && let Ok(mut cache) = app.blocks_cache.lock()
+        {
+            *cache = Some((now_i, limit, val.clone()));
+        }
+        ok(&val)
     })
     .await
 }
@@ -709,6 +730,13 @@ async fn payouts(State(app): State<Arc<App>>, uri: Uri) -> Response {
 
 async fn stats(State(app): State<Arc<App>>) -> Response {
     blocking(move || {
+        let now_i = std::time::Instant::now();
+        if let Ok(cache) = app.stats_cache.lock()
+            && let Some((at, val)) = cache.as_ref()
+            && now_i.duration_since(*at) < PUBLIC_CACHE_TTL
+        {
+            return ok(val);
+        }
         let s = &app.pool.store;
         let (hr, blocks, shares) = match (s.pool_hashrate(now()), s.blocks(), s.share_count()) {
             (Ok(h), Ok(b), Ok(n)) => (h, b, n),
@@ -716,11 +744,15 @@ async fn stats(State(app): State<Arc<App>>) -> Response {
         };
         let count = |st: BlockStatus| blocks.iter().filter(|b| b.status == st).count();
         let (miners, recent, work, rate) = hr;
-        ok(&json!({
+        let val = json!({
             "hashrate": {"window_secs": crate::store::HASHRATE_WINDOW_SECS, "miners": miners, "shares": recent, "work": hex256(work), "rate": hex256(rate)},
             "shares": shares,
             "blocks": {"pending": count(BlockStatus::Pending), "matured": count(BlockStatus::Matured), "orphaned": count(BlockStatus::Orphaned), "burned": count(BlockStatus::Burned)},
-        }))
+        });
+        if let Ok(mut cache) = app.stats_cache.lock() {
+            *cache = Some((now_i, val.clone()));
+        }
+        ok(&val)
     })
     .await
 }

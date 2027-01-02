@@ -819,6 +819,10 @@ impl Store {
             st.matured = Amount::from_atoms(matured).map_err(|_| corrupt())?;
             let owe = matured.checked_sub(committed).ok_or_else(|| format!("pool store: committed exceeds matured for {}", a.0))?;
             st.owed = Amount::from_atoms(owe).map_err(|_| corrupt())?;
+            // Unknown/never-seen addresses cannot have block credits or payouts; avoid full-table scans.
+            if st.shares == 0 && matured == 0 && committed == 0 {
+                return Ok(st);
+            }
         }
         {
             let blocks = txn.open_table(BLOCKS).map_err(se)?;

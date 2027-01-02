@@ -359,11 +359,26 @@ impl Bridge {
         if p.total > cap {
             return Err(format!("quote {} exceeds the price limit {cap}", p.total));
         }
-        if let Some(ak) = api_key {
+        let reserved_atoms = if let Some(ak) = api_key {
             keys::reserve_spend(&self.cfg.data, ak, &p.model, p.total.atoms())?;
-        }
+            p.total.atoms()
+        } else {
+            0
+        };
+        let refund = |dir: &std::path::Path| {
+            if let Some(ak) = api_key {
+                let _ = keys::release_spend(dir, ak, reserved_atoms);
+            }
+        };
+        let id = match new_id("batch_") {
+            Ok(id) => id,
+            Err(e) => {
+                refund(&self.cfg.data);
+                return Err(e);
+            }
+        };
         let b = BatchRec {
-            id: new_id("batch_")?,
+            id,
             input_file_id: input_file_id.into(),
             endpoint: endpoint.into(),
             completion_window: window.into(),
@@ -390,9 +405,16 @@ impl Bridge {
             cancelling_at: None,
             cancelled_at: None,
         };
-        match self.store.insert_batch(&b, key)? {
-            Ok(()) => Ok((b, false)),
-            Err(prior) => replay(prior, input_file_id, &b.endpoint, &b.completion_window, &b.metadata),
+        match self.store.insert_batch(&b, key) {
+            Ok(Ok(())) => Ok((b, false)),
+            Ok(Err(prior)) => {
+                refund(&self.cfg.data);
+                replay(prior, input_file_id, &b.endpoint, &b.completion_window, &b.metadata)
+            }
+            Err(e) => {
+                refund(&self.cfg.data);
+                Err(e)
+            }
         }
     }
 

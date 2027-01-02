@@ -186,6 +186,25 @@ pub fn reserve_spend(dir: &Path, key: &KeyEntry, model: &str, quote_atoms: u64) 
     write_private(&p, &bytes)
 }
 
+pub fn release_spend(dir: &Path, key: &KeyEntry, quote_atoms: u64) -> Result<()> {
+    if key.scope.max_spend.is_none() || quote_atoms == 0 {
+        return Ok(());
+    }
+    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = spend_path(dir);
+    let mut map: BTreeMap<String, u64> = match std::fs::read_to_string(&p) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("read api-key-spend: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read api-key-spend: {e}")),
+    };
+    let k = hex::encode(key.hash);
+    if let Some(used) = map.get_mut(&k) {
+        *used = used.saturating_sub(quote_atoms);
+    }
+    let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
+    write_private(&p, &bytes)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -228,6 +247,8 @@ mod tests {
         reserve_spend(&dir, &k, "qwen3.5-2b", 600).unwrap();
         reserve_spend(&dir, &k, "qwen3.5-2b", 400).unwrap();
         assert!(reserve_spend(&dir, &k, "qwen3.5-2b", 1).unwrap_err().contains("spend limit exceeded"));
+        release_spend(&dir, &k, 400).unwrap();
+        reserve_spend(&dir, &k, "qwen3.5-2b", 400).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

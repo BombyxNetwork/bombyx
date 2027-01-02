@@ -21,6 +21,7 @@ pub const MAX_QUEUED_BYTES: usize = 48 * 1024 * 1024;
 pub const INBOUND_PERMIT_UNIT: usize = 64 * 1024;
 pub const INBOUND_PEER_PERMITS: usize = 256; // 16 MiB per peer via async backpressure
 pub const INBOUND_GLOBAL_PERMITS: usize = 1024; // 64 MiB global via async backpressure
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -88,7 +89,14 @@ async fn handshake(rd: &mut OwnedReadHalf, wr: &mut OwnedWriteHalf, inbound: boo
     let mut s = if inbound {
         let mut ek = [0u8; EK_LEN];
         rd.read_exact(&mut ek).await?;
-        let (ct, s) = respond(&sh.chain_id, &ek, random())?;
+        let slot = sh.handshake_sem.clone().acquire_owned().await.map_err(|_| NetError::Closed)?;
+        let chain_id = sh.chain_id;
+        let (ct, s) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            respond(&chain_id, &ek, random())
+        })
+        .await
+        .map_err(|_| NetError::Closed)??;
         wr.write_all(&ct).await?;
         s
     } else {

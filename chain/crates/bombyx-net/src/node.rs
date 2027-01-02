@@ -143,6 +143,7 @@ pub(crate) struct Shared {
     pub next_peer: AtomicU64,
     pub inbound: AtomicUsize,
     pub inbound_sem: Arc<tokio::sync::Semaphore>,
+    pub handshake_sem: Arc<tokio::sync::Semaphore>,
     pub metrics: NetMetrics,
     bans: Mutex<HashMap<IpAddr, Instant>>,
     notify: broadcast::Sender<NodeEvent>,
@@ -1540,9 +1541,15 @@ impl Drop for PreIpDrop {
 
 async fn accept_loop(l: TcpListener, sh: Arc<Shared>, events: mpsc::Sender<Event>, max_inbound: usize) {
     const MAX_PRE_HANDSHAKE_PER_IP: usize = 2;
+    const HS_PER_MIN: u64 = 30;
+    const HS_BURST: u64 = 10;
+    const HS_BUCKETS_CAP: usize = 65_536;
+    const MIN_MS: u128 = 60_000;
     let pre_handshakes = Arc::new(tokio::sync::Semaphore::new((max_inbound + INBOUND_SLACK).max(16)));
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let pre_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hs_start = Instant::now();
+    let mut hs_buckets: HashMap<IpAddr, (u128, u64)> = HashMap::new();
     loop {
         let Ok((s, addr)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1557,6 +1564,29 @@ async fn accept_loop(l: TcpListener, sh: Arc<Shared>, events: mpsc::Sender<Event
         // slots are saturated, and track pre-handshake sockets separately from established inbound slots.
         if !private && sh.inbound.load(Ordering::Relaxed) >= max_inbound + INBOUND_SLACK {
             continue;
+        }
+        if !private {
+            let now_ms = u64::try_from(hs_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let cap = u128::from(HS_BURST) * MIN_MS;
+            let refill = |(tokens, last): (u128, u64)| {
+                tokens.saturating_add(u128::from(now_ms.saturating_sub(last)).saturating_mul(u128::from(HS_PER_MIN))).min(cap)
+            };
+            if !hs_buckets.contains_key(&ip) && hs_buckets.len() >= HS_BUCKETS_CAP {
+                hs_buckets.retain(|_, b| refill(*b) < cap);
+                if hs_buckets.len() >= HS_BUCKETS_CAP {
+                    let drop_keys: Vec<IpAddr> = hs_buckets.keys().take(HS_BUCKETS_CAP / 8).copied().collect();
+                    for k in drop_keys {
+                        hs_buckets.remove(&k);
+                    }
+                }
+            }
+            let entry = hs_buckets.entry(ip).or_insert((cap, now_ms));
+            let tokens = refill(*entry);
+            if tokens < MIN_MS {
+                *entry = (tokens, now_ms);
+                continue;
+            }
+            *entry = (tokens - MIN_MS, now_ms);
         }
         let pre_guard: Option<Box<dyn Send>> = if private {
             None
@@ -1691,6 +1721,7 @@ pub fn start_with(chain: Chain, cfg: Config, voter: Option<Voter>) -> std::io::R
         next_peer: AtomicU64::new(1),
         inbound: AtomicUsize::new(0),
         inbound_sem: Arc::new(tokio::sync::Semaphore::new(crate::peer::INBOUND_GLOBAL_PERMITS)),
+        handshake_sem: Arc::new(tokio::sync::Semaphore::new(crate::peer::MAX_CONCURRENT_HANDSHAKES)),
         metrics: NetMetrics::default(),
         bans: Mutex::new(HashMap::new()),
         notify: broadcast::channel(EVENT_BACKLOG).0,

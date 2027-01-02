@@ -74,8 +74,9 @@ pub struct App {
     batch_body_slots: Arc<tokio::sync::Semaphore>,
     manifest_body_slots: Arc<tokio::sync::Semaphore>,
     order_probe_slots: Arc<tokio::sync::Semaphore>,
+    stats_slots: Arc<tokio::sync::Semaphore>,
     large_body_by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
-    large_body_by_order: std::sync::Mutex<std::collections::HashMap<(Hash48, bool), usize>>,
+    large_body_cooldown: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, std::time::Instant>>,
     rate_limited: AtomicU64,
     batches_uploaded: AtomicU64,
     results_delivered: AtomicU64,
@@ -98,8 +99,9 @@ impl App {
             batch_body_slots: Arc::new(tokio::sync::Semaphore::new(12)),
             manifest_body_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             order_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            stats_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             large_body_by_ip: std::sync::Mutex::default(),
-            large_body_by_order: std::sync::Mutex::default(),
+            large_body_cooldown: std::sync::Mutex::default(),
             rate_limited: AtomicU64::new(0),
             batches_uploaded: AtomicU64::new(0),
             results_delivered: AtomicU64::new(0),
@@ -188,17 +190,98 @@ async fn channel_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, nex
     next.run(req).await
 }
 
+const UPLOAD_COOLDOWN_CAP: usize = 65_536;
+const UPLOAD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn is_upload_cooled(app: &App, ip: std::net::IpAddr, now_inst: std::time::Instant) -> bool {
+    let Ok(mut map) = app.large_body_cooldown.lock() else { return false };
+    match map.get(&ip).copied() {
+        Some(until) if now_inst < until => true,
+        Some(_) => {
+            map.remove(&ip);
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_upload_failure(app: &App, ip: std::net::IpAddr) {
+    let now_inst = std::time::Instant::now();
+    let Ok(mut map) = app.large_body_cooldown.lock() else { return };
+    if !map.contains_key(&ip) && map.len() >= UPLOAD_COOLDOWN_CAP {
+        map.retain(|_, until| *until > now_inst);
+        if map.len() >= UPLOAD_COOLDOWN_CAP {
+            let drop_keys: Vec<_> = map.keys().take(UPLOAD_COOLDOWN_CAP / 4).copied().collect();
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+    }
+    map.insert(ip, now_inst + UPLOAD_COOLDOWN);
+}
+
+enum BodyReadErr {
+    TooLarge,
+    Timeout,
+    Stream,
+}
+
+async fn read_body_bounded(
+    body: Body,
+    max_len: usize,
+    total_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+) -> Result<Bytes, BodyReadErr> {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut buf = Vec::new();
+    loop {
+        let now_i = tokio::time::Instant::now();
+        if now_i >= deadline {
+            return Err(BodyReadErr::Timeout);
+        }
+        let step_wait = idle_timeout.min(deadline.saturating_duration_since(now_i));
+        match tokio::time::timeout(step_wait, stream.next()).await {
+            Err(_) => return Err(BodyReadErr::Timeout),
+            Ok(None) => return Ok(Bytes::from(buf)),
+            Ok(Some(Err(_))) => return Err(BodyReadErr::Stream),
+            Ok(Some(Ok(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_len {
+                    return Err(BodyReadErr::TooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+    }
+}
+
 async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
     const MAX_LARGE_BODY_PER_IP: usize = 1;
     const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     if req.method() == Method::GET {
         return next.run(req).await;
+    }
+    let remote_ip = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip())
+        .filter(|ip| !bombyx_channel::server::is_private(*ip))
+        .map(bombyx_channel::server::rate_limit_ip);
+    if let Some(ip) = remote_ip
+        && is_upload_cooled(&app, ip, std::time::Instant::now())
+    {
+        app.rate_limited.fetch_add(1, Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, "err upload temporarily rate-limited after failed request\n").into_response();
     }
     let path = req.uri().path();
     if path == "/v1/provider/manifests" && !app.store.gw.allow_provider_manifests {
         return bad("provider manifest registration is disabled on this gateway").into_response();
     }
     // Pre-validate auth header syntax & clock skew before reserving any upload slot or reading multi-MB bodies.
+    // Note: Authorization::from_bytes does not verify the body signature yet, so NEVER acquire a per-order
+    // or per-caller lock here (an attacker with a victim's public key from chain could lock out the victim).
     let t = now();
     let time_ok = req
         .headers()
@@ -228,8 +311,8 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     }
     enum BodyPool {
         Manifest,
-        Batch(Hash48),
-        Result(Hash48),
+        Batch,
+        Result,
     }
     let body_pool = if path == "/v1/provider/manifests" {
         BodyPool::Manifest
@@ -256,7 +339,7 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
             {
                 return ApiError(StatusCode::FORBIDDEN, "caller is not the order provider".into()).into_response();
             }
-            BodyPool::Result(order)
+            BodyPool::Result
         } else if seg1 == Some("batches") && seg2.is_none() {
             // Batch uploads must reference a known order and match its customer before acquiring a body slot.
             let customer = if let Some(o) = app.store.order(&order).ok().flatten() {
@@ -278,45 +361,12 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
             if caller != customer {
                 return ApiError(StatusCode::FORBIDDEN, "caller is not the order customer".into()).into_response();
             }
-            BodyPool::Batch(order)
+            BodyPool::Batch
         } else {
             return not_found("unknown upload route").into_response();
         }
     } else {
         return not_found("unknown upload route").into_response();
-    };
-    struct OrderUploadGuard {
-        app: Arc<App>,
-        key: (Hash48, bool),
-    }
-    impl Drop for OrderUploadGuard {
-        fn drop(&mut self) {
-            if let Ok(mut m) = self.app.large_body_by_order.lock()
-                && let Some(c) = m.get_mut(&self.key)
-            {
-                *c = c.saturating_sub(1);
-                if *c == 0 {
-                    m.remove(&self.key);
-                }
-            }
-        }
-    }
-    let _order_guard = match body_pool {
-        BodyPool::Batch(oid) | BodyPool::Result(oid) => {
-            let key = (oid, matches!(body_pool, BodyPool::Result(_)));
-            let Ok(mut m) = app.large_body_by_order.lock() else {
-                return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
-            };
-            let cur = m.get(&key).copied().unwrap_or(0);
-            if cur >= 1 {
-                app.rate_limited.fetch_add(1, Ordering::Relaxed);
-                return (StatusCode::TOO_MANY_REQUESTS, "err concurrent upload already in progress for this order\n")
-                    .into_response();
-            }
-            m.insert(key, cur + 1);
-            Some(OrderUploadGuard { app: app.clone(), key })
-        }
-        BodyPool::Manifest => None,
     };
     struct IpUploadGuard {
         app: Arc<App>,
@@ -334,10 +384,7 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
             }
         }
     }
-    let _ip_guard = if let Some(peer) = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip())
-        && !bombyx_channel::server::is_private(peer)
-    {
-        let ip = bombyx_channel::server::rate_limit_ip(peer);
+    let _ip_guard = if let Some(ip) = remote_ip {
         let Ok(mut m) = app.large_body_by_ip.lock() else {
             return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway upload busy".into()).into_response();
         };
@@ -352,8 +399,8 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
         None
     };
     let pool_sem = match body_pool {
-        BodyPool::Result(_) => app.result_body_slots.clone(),
-        BodyPool::Batch(_) => app.batch_body_slots.clone(),
+        BodyPool::Result => app.result_body_slots.clone(),
+        BodyPool::Batch => app.batch_body_slots.clone(),
         BodyPool::Manifest => app.manifest_body_slots.clone(),
     };
     let Ok(_permit) = pool_sem.try_acquire_owned() else {
@@ -361,15 +408,40 @@ async fn gate_large_body(State(app): State<Arc<App>>, req: Request<Body>, next: 
     };
     let max_len = match body_pool {
         BodyPool::Manifest => rules::MAX_TOKENIZER_BYTES.saturating_mul(2) + (256 << 10),
-        BodyPool::Batch(_) | BodyPool::Result(_) => body_limit(&app.store),
+        BodyPool::Batch | BodyPool::Result => body_limit(&app.store),
     };
     let (parts, body) = req.into_parts();
-    let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, max_len)).await {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()).into_response(),
-        Err(_) => return ApiError(StatusCode::REQUEST_TIMEOUT, "request body read timed out".into()).into_response(),
+    let bytes = match read_body_bounded(body, max_len, BODY_READ_TIMEOUT, BODY_IDLE_TIMEOUT).await {
+        Ok(b) => b,
+        Err(BodyReadErr::TooLarge) => {
+            if let Some(ip) = remote_ip {
+                note_upload_failure(&app, ip);
+            }
+            return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()).into_response();
+        }
+        Err(BodyReadErr::Timeout) => {
+            if let Some(ip) = remote_ip {
+                note_upload_failure(&app, ip);
+            }
+            return ApiError(StatusCode::REQUEST_TIMEOUT, "request body read timed out".into()).into_response();
+        }
+        Err(BodyReadErr::Stream) => {
+            if let Some(ip) = remote_ip {
+                note_upload_failure(&app, ip);
+            }
+            return ApiError(StatusCode::BAD_REQUEST, "failed reading request body".into()).into_response();
+        }
     };
-    next.run(Request::from_parts(parts, Body::from(bytes))).await
+    let resp = next.run(Request::from_parts(parts, Body::from(bytes))).await;
+    if let Some(ip) = remote_ip
+        && matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE
+        )
+    {
+        note_upload_failure(&app, ip);
+    }
+    resp
 }
 
 async fn public_rate_limit(State(app): State<Arc<App>>, req: Request<Body>, next: Next) -> Response {
@@ -932,6 +1004,8 @@ fn declared_models(app: &App, v: Option<&Value>) -> Result<Option<Vec<Hash48>>, 
 }
 
 pub const MAX_STATS_ORDERS: usize = 10_000;
+const MAX_STATS_CHAIN_LOOKUPS: usize = 64;
+const MAX_DISPUTES_PAGE: usize = 50;
 
 pub fn provider_stats(app: &App, who: &Address) -> Result<Value, String> {
     let add = |a: &mut Amount, b: Amount| -> Result<(), String> {
@@ -940,7 +1014,7 @@ pub fn provider_stats(app: &App, who: &Address) -> Result<Value, String> {
     };
     let tip = app.chain.tip()?;
     let (mut receipted, mut executing, mut awaiting, mut disputed) = (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
-    let (mut orders, mut after, mut truncated) = (0usize, None::<Hash48>, false);
+    let (mut orders, mut chain_lookups, mut after, mut truncated) = (0usize, 0usize, None::<Hash48>, false);
     'pages: loop {
         let page = app.store.orders_of(Party::Provider, who, after.as_ref(), MAX_PAGE)?;
         for (o, rec) in &page {
@@ -963,6 +1037,11 @@ pub fn provider_stats(app: &App, who: &Address) -> Result<Value, String> {
                 }
                 continue;
             }
+            if chain_lookups >= MAX_STATS_CHAIN_LOOKUPS {
+                truncated = true;
+                continue;
+            }
+            chain_lookups += 1;
             let (_, e, _) = app.chain.order(o)?;
             let Some(e) = e else { continue };
             match e.pending {
@@ -992,16 +1071,26 @@ pub fn provider_stats(app: &App, who: &Address) -> Result<Value, String> {
 }
 
 async fn get_provider_stats(State(app): State<Arc<App>>, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
-    run(app, m, u, h, body, |app, who, _, _| Ok(json_resp(provider_stats(app, &who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?))).await
+    let Ok(_permit) = app.stats_slots.clone().try_acquire_owned() else {
+        return ApiError(StatusCode::SERVICE_UNAVAILABLE, "gateway stats busy".into()).into_response();
+    };
+    run(app, m, u, h, body, |app, who, _, _| {
+        Ok(json_resp(provider_stats(app, &who).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?))
+    })
+    .await
+}
+
+fn page_capped(q: &std::collections::HashMap<String, String>, max_page: usize) -> Result<(Option<Hash48>, usize), ApiError> {
+    let after = q.get("after").map(|s| oid(s)).transpose()?;
+    let limit = match q.get("limit") {
+        Some(s) => s.parse::<usize>().ok().filter(|&n| (1..=max_page).contains(&n)).ok_or_else(|| bad(format!("limit must be 1..={max_page}")))?,
+        None => 100.min(max_page),
+    };
+    Ok((after, limit))
 }
 
 fn page(q: &std::collections::HashMap<String, String>) -> Result<(Option<Hash48>, usize), ApiError> {
-    let after = q.get("after").map(|s| oid(s)).transpose()?;
-    let limit = match q.get("limit") {
-        Some(s) => s.parse::<usize>().ok().filter(|&n| (1..=MAX_PAGE).contains(&n)).ok_or_else(|| bad(format!("limit must be 1..={MAX_PAGE}")))?,
-        None => 100,
-    };
-    Ok((after, limit))
+    page_capped(q, MAX_PAGE)
 }
 
 fn order_summary(order: &Hash48, rec: &OrderRecord) -> Value {
@@ -1036,7 +1125,7 @@ async fn provider_orders(State(app): State<Arc<App>>, Query(q): QueryMap, m: Met
 
 async fn arbitrator_disputes(State(app): State<Arc<App>>, Query(q): QueryMap, m: Method, u: Uri, h: HeaderMap, body: Bytes) -> Response {
     run(app, m, u, h, body, move |app, who, _, _| {
-        let (after, limit) = page(&q)?;
+        let (after, limit) = page_capped(&q, MAX_DISPUTES_PAGE)?;
         let list = app.store.orders_of(Party::Arbitrator, &who, after.as_ref(), limit).map_err(bad)?;
         let mut out = Vec::new();
         for (o, _) in &list {
@@ -2498,5 +2587,33 @@ mod tests {
         }
         assert_eq!(allowed, 80, "non-loopback IP burst must be capped at 80");
         assert!(!t.app.channel_rate.allow(remote));
+    }
+
+    #[test]
+    fn spoofed_pubkey_cannot_lock_order_and_triggers_ip_cooldown() {
+        let t = setup("spoof-lock", Limits::default());
+        let remote: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        assert!(!is_upload_cooled(&t.app, remote, std::time::Instant::now()));
+        // Simulating a failed/timed-out upload from a remote IP places it in cooldown.
+        note_upload_failure(&t.app, remote);
+        assert!(is_upload_cooled(&t.app, remote, std::time::Instant::now()));
+
+        // A spoofed header carrying the honest customer's public key with an invalid signature
+        // is rejected with 401 and must never prevent the real customer from uploading a batch.
+        let cust = t.client(1);
+        let real_body = t.batch_body(1, Q, Q);
+        let fake_auth = bombyx_tx::authorize(&kp(1), &Hash48([0xaa; 48])).unwrap();
+        let mut fake_bytes = fake_auth.to_bytes();
+        let last = fake_bytes.len() - 1;
+        fake_bytes[last] ^= 0xff;
+        let spoof_headers = vec![
+            (HDR_TIME, now().to_string()),
+            (HDR_NONCE, "777".to_string()),
+            (HDR_AUTH, hex::encode(fake_bytes)),
+        ];
+        let spoof = http(t.addr, "POST", &t.p("/batches"), &spoof_headers, b"{}").unwrap();
+        assert_eq!(spoof.status, 401);
+        let ok_resp = cust.call("POST", &t.p("/batches"), &real_body).unwrap();
+        assert_eq!(ok_resp.status, 200);
     }
 }

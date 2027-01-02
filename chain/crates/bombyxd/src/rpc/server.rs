@@ -446,8 +446,8 @@ fn handle_one(svc: &Service, v: &Value, subs: Option<&mut Subs>, in_batch: bool)
             return Some(response(id.cloned().unwrap_or(Value::Null), Err(e)));
         }
     };
-    if in_batch && method == "simulatecall" {
-        let e = RpcError::invalid_request("simulatecall is not allowed inside a batch request");
+    if in_batch && matches!(method.as_str(), "simulatecall" | "getutxos" | "getordersof") {
+        let e = RpcError::invalid_request(format!("{method} is not allowed inside a batch request"));
         return id.map(|id| response(id.clone(), Err(e)));
     }
     let r = match subs {
